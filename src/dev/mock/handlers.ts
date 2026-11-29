@@ -1118,7 +1118,7 @@ export const handlers: Record<string, Handler> = {
     const name = ctx.state.teamServers?.[id]?.name ?? host.split(".")[0].replace(/^./, (c) => c.toUpperCase()) + " team";
     // The server answers who the token is: the admin, or one of its members.
     joinTeamServer(ctx.state, id, name, tok, admin);
-    ctx.state.teams = [...teams, { id, name, server: url, admin }];
+    ctx.state.teams = [...teams, { id, name, server: u.href.replace(/\/+$/, ""), admin }];
     // Joined to work there: the launcher moves into it at once.
     ctx.state.space = { kind: "team", team_id: id };
     settle(ctx.state, ctx.emit);

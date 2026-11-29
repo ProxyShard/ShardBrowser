@@ -37,9 +37,10 @@ export const useTeamAdmin = create<{
   // overview read before an add must not put the list back without it.
   let seq = 0;
   const patch = (teamId: string, fn: (o: TeamOverview) => TeamOverview) => {
+    const current = get();
+    if (current.teamId !== teamId || !current.overview) return;
     seq++;
-    const { overview } = get();
-    if (overview && get().teamId === teamId) set({ overview: fn(overview) });
+    set({ overview: fn(current.overview), status: current.status === "loading" ? "ready" : current.status });
   };
   const putMember = (m: TeamMember) => (o: TeamOverview) => ({ ...o, members: o.members.map((x) => (x.id === m.id ? m : x)) });
   // The rules that name a folder follow its new name, and go with it.
