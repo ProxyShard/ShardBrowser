@@ -13,7 +13,7 @@ export const useSpace = create<{
   state: SpaceState | null;
   load: () => Promise<void>;
   choose: (space: Space) => Promise<boolean>;
-  join: (server: string, token: string) => Promise<boolean>;
+  join: (server: string, token: string) => Promise<SpaceState | null>;
   leave: (teamId: string) => Promise<boolean>;
 }>((set, get) => {
   // The state first, then its edition: the stores reset for it read the new space.
@@ -44,9 +44,10 @@ export const useSpace = create<{
       return true;
     },
     join: async (server, token) => {
-      if (!(await confirmLeave())) return false;
-      take(await invoke<SpaceState>("team_join", { server, token }));
-      return true;
+      if (!(await confirmLeave())) return null;
+      const joined = await invoke<SpaceState>("team_join", { server, token });
+      take(joined);
+      return joined;
     },
     leave: async (teamId) => {
       // Leaving the team in use moves the launcher to the personal space.

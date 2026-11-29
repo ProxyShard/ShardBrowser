@@ -10,7 +10,7 @@ import { SYNC_STOPS } from "../../entities/sync/model/types.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
-const rust = (path: string) => read(join("src-tauri/src", path));
+const rust = (path: string) => read(join("src-tauri/src", path)).replace(/\\\r?\n\s*/g, "");
 
 /** A `pub const NAME: &str = "…";` of a Rust source. */
 function rustConst(src: string, name: string): string {
@@ -83,7 +83,7 @@ test("the refusals of steps 5 to 10 are the backend's words, and the app says ea
 });
 
 test("a sync's stops are the backend's words, and the app says each in its own", () => {
-  const cycle = read("src-tauri/src/space/sync/cycle.rs").replace(/\\\n\s*/g, "");
+  const cycle = rust("space/sync/cycle.rs");
   const vanished = /const VANISHED: &str = "([^"]*)";/.exec(cycle);
   assert.equal(vanished?.[1], SYNC_STOPS.vanished);
   assert.ok(cycle.includes(`"${SYNC_STOPS.unread("{what}", "{e:#}")}"`), "the unread stop moved");

@@ -152,17 +152,18 @@ test("a team server the person runs says so, and the guide connects sync with th
   await expect.poll(() => focused(page)).not.toBe("BODY");
 });
 
-test("Join a team from the Sync tab keeps the personal space and picks that team", async ({ page }) => {
+test("Join a team from the Sync tab picks that team even when the server address is normalized", async ({ page }) => {
   await openApp(page, { section: "settings" });
   await tab(page, "Sync").click();
   await page.locator("[data-sync-connect='team']").getByRole("button", { name: "Join a team…" }).click();
   const join = page.getByRole("dialog");
-  await join.getByRole("textbox", { name: "Invite or server address" }).fill(MEMBER_INVITE);
+  await join.getByRole("textbox", { name: "Invite or server address" }).fill(MEMBER_INVITE.replace("#", "/#"));
   await join.getByRole("button", { name: "Join" }).click();
   await expect(join).toHaveCount(0);
   await expect.poll(async () => (await page.evaluate(() => (window as unknown as Mock).__shardxMock.state.space))?.kind).toBe("personal");
   const picker = page.locator("[data-sync-connect='team']");
   await expect(picker.getByRole("combobox", { name: "Team" })).toContainText("Shops team");
+  await expect(picker.getByRole("button", { name: "Use this server" })).toBeEnabled();
   await expect(picker.locator("[data-sync-owner='other']")).toBeVisible();
 });
 

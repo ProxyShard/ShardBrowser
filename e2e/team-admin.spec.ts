@@ -233,6 +233,53 @@ test("switching a member off and on again shows in their status and stays after 
   await expect(memberRow(page, "m-dana").locator("[data-member-status]")).toHaveText("Active");
 });
 
+test("a member update in one team does not interrupt loading another team's access", async ({ page }) => {
+  await openApp(page, { section: "profiles" });
+  await joinTeam(page, MEMBER_INVITE);
+  await joinTeam(page, ADMIN_INVITE);
+  await openTeamPage(page);
+
+  type Command = "team_admin_member_set_active" | "team_my_access";
+  type Reply = { ready: boolean; release: () => void };
+  type TestWindow = {
+    __TAURI_INTERNALS__: { invoke: (cmd: string, ...args: unknown[]) => Promise<unknown> };
+    __teamReplies: Record<Command, Reply>;
+  };
+  await page.evaluate(() => {
+    const w = window as unknown as TestWindow;
+    const hold = () => {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      return { ready: false, release, released };
+    };
+    const replies = { team_admin_member_set_active: hold(), team_my_access: hold() };
+    w.__teamReplies = replies;
+    const invoke = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd, ...args) => {
+      const result = await invoke(cmd, ...args);
+      if (cmd === "team_admin_member_set_active" || cmd === "team_my_access") {
+        replies[cmd].ready = true;
+        await replies[cmd].released;
+      }
+      return result;
+    };
+  });
+  const ready = (cmd: Command) => page.waitForFunction((c) => (window as unknown as TestWindow).__teamReplies[c].ready, cmd);
+  const release = (cmd: Command) => page.evaluate((c) => (window as unknown as TestWindow).__teamReplies[c].release(), cmd);
+
+  await rowMenu(page, memberRow(page, "m-dana"));
+  await menu(page).getByRole("menuitem", { name: "Switch off" }).click();
+  await ready("team_admin_member_set_active");
+  await space(page).click();
+  await menu(page).getByRole("menuitemradio", { name: /Shops team/ }).click();
+  await ready("team_my_access");
+
+  await release("team_admin_member_set_active");
+  await expect(toast(page, "Switched off “Dana Kim”")).toBeVisible();
+  await release("team_my_access");
+  await expect(page.getByRole("heading", { name: "Your access" })).toBeVisible();
+});
+
 test("a refused switch is said over the list in words to act on, not only in a toast", async ({ page }) => {
   await openApp(page, { section: "profiles" });
   await joinTeam(page, ADMIN_INVITE);
