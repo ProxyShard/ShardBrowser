@@ -556,6 +556,9 @@ export async function saveProfileForm(): Promise<boolean> {
   let name = draft.form.name.trim();
   // A protected profile is read again with the password it was opened with.
   const reread = (id: string) => (s.unlocked !== null ? useProfile.getState().unlockForm(id, s.unlocked) : useProfile.getState().loadForm(id));
+  const readSavedDraft = (id: string) => team
+    ? profileGetForEdit(id, epoch).then((stored) => draftOf(fromStored(stored), stored._meta?.folder))
+    : reread(id).then((form) => draftOf(form));
   // Closed: the password goes with the form.
   const close = () => { if (here()) closeProfileForm(); };
   const failed = (error: string, title: string, detail?: unknown) => {
@@ -564,15 +567,29 @@ export async function saveProfileForm(): Promise<boolean> {
     return false;
   };
 
+  const tagsFailed = async (id: string, baseline: ProfileFormDraft, error: unknown) => {
+    if (!here()) return false;
+    const latest = await readSavedDraft(id).catch(() => null);
+    if (!here()) return false;
+    // Keep the original tag baseline so retry still sends only the requested changes.
+    const saved = { ...(latest ?? { ...baseline, form: draft.form }), tagIds: baseline.tagIds };
+    const folder = draft.folder === baseline.folder ? saved.folder : draft.folder;
+    set({
+      mode: "edit", id, saved, draft: { ...draft, form: saved.form, folder },
+      status: "error", error: t("profileForm.tagsSaveFailed"), errorDetail: explainError(error) ?? null, theirs: null,
+    });
+    return false;
+  };
+
   // A partial create continues as an edit of the profile that already exists.
   const partlyCreated = async (id: string, line: string, why: unknown) => {
     const stored = await reread(id).catch(() => null);
     if (!here()) return false;
     if (!stored) { closeProfileForm(); return false; }
-    const opened = draftOf(stored);
+    const opened = { ...draftOf(stored), tagIds: [] };
     set({
       mode: "edit", id, saved: opened,
-      draft: { ...draft, form: { ...draft.form, name, id: stored.id, rev: stored.rev }, tagIds: opened.tagIds, newTags: [] },
+      draft: { ...draft, form: { ...draft.form, name, id: stored.id, rev: stored.rev } },
       status: "error", error: line, errorDetail: explainError(why) ?? null, theirs: null,
     });
     return false;
@@ -598,6 +615,7 @@ export async function saveProfileForm(): Promise<boolean> {
 
   if (s.mode === "create") {
     const made = await useProfile.getState().createProfile({ ...draft, form: { ...draft.form, name } });
+    if (!here()) return false;
     if (!made.meta) return failed(t("profileForm.createFailed"), t("useProfile.createFailed"), made.error);
     const meta = made.meta;
     if (made.failed) {
@@ -608,6 +626,15 @@ export async function saveProfileForm(): Promise<boolean> {
         : t("profileForm.createdNoFingerprint");
       toast.fail({ title: t("profileForm.createdPartly", { name: meta.name }), detail: made.failed.error, subject: meta.name });
       return partlyCreated(meta.id, line, made.failed.error);
+    }
+    if (draft.tagIds.length > 0 || draft.newTags.length > 0) {
+      try {
+        await useTags.getState().saveSelection(meta.id, draft.tagIds, draft.newTags, []);
+      } catch (error) {
+        draft = { ...draft, folder: meta.folder, form: { ...draft.form, name: meta.name, id: meta.id, proxy_id: meta.proxy_id } };
+        return tagsFailed(meta.id, { ...draftOf(draft.form, meta.folder), tagIds: [] }, error);
+      }
+      if (!here()) return false;
     }
     await importPickedCookies(meta.id, meta.name, draft.cookies);
     if (s.password) await protectNew(meta.id, meta.name, s.password);
@@ -643,12 +670,14 @@ export async function saveProfileForm(): Promise<boolean> {
   }
   draft = { ...draft, form: { ...form, name, rev } };
 
-  // 3 and 4. Its tags and its Folder, only what changed.
+  // Finish the tag write before moving the profile out of its current Folder.
   if (!sameTags(draft, opened)) {
-    // A name typed in becomes a tag only now.
-    const tags = useTags.getState();
-    const made = draft.newTags.map((n) => tags.create(n)?.id).filter((x): x is string => !!x);
-    tags.setTags(id, [...draft.tagIds, ...made], opened.tagIds);
+    try {
+      await useTags.getState().saveSelection(id, draft.tagIds, draft.newTags, opened.tagIds);
+    } catch (error) {
+      return tagsFailed(id, opened, error);
+    }
+    if (!here()) return false;
   }
   if (draft.folder !== opened.folder) {
     const store = useProfile.getState();
@@ -657,10 +686,7 @@ export async function saveProfileForm(): Promise<boolean> {
     // already; the form stays open with the Folder still to save.
     if (!(await store.moveMany([id], draft.folder, { quiet: true }))) {
       if (!here()) return false;
-      const read = team
-        ? profileGetForEdit(id, epoch).then((stored) => draftOf(fromStored(stored), stored._meta?.folder))
-        : reread(id).then((form) => draftOf(form));
-      const latest = await read.catch(() => null);
+      const latest = await readSavedDraft(id).catch(() => null);
       if (!here()) return false;
       if (latest?.folder !== draft.folder) {
         // The settings step already settled. Keep its version on both sides

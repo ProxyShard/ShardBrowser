@@ -1735,6 +1735,7 @@
   "profileForm.close": "Close",
   "profileForm.conflict": "This profile was changed somewhere else. Reload it or save your version.",
   "profileForm.conflictReadFailed": "Couldn’t read the latest version. Your edits are still here.",
+  "profileForm.tagsSaveFailed": "Couldn’t save the tags. Save tries again.",
   "profileForm.teamConflict": "A teammate changed this profile. Reload to open the latest version, or save your edits.",
   "profileForm.create": "Create profile",
   "profileForm.created": "{name} created",

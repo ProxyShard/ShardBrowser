@@ -249,9 +249,9 @@ export type ProfileStore = {
   /** Creates the profile the profile form describes (Create profile): the
    *  backend creates it from the form, the form's values go over what the
    *  backend rolls for a new profile, then it goes in its Folder, on its
-   *  proxy and gets its tags (`newTags` are made now); its row is in the list
-   *  on return. Once the backend has it, it is returned whatever fails after:
-   *  a retry must never make it twice. Nothing is shown here; the form says it. */
+   *  proxy. Its row is in the list when the form finishes saving its tags.
+   *  Once the backend creates the profile, this returns its id so a retry
+   *  can finish the same profile. */
   createProfile: (draft: { form: ProfileForm; folder: string; tagIds: string[]; newTags: string[] }) => Promise<CreateResult>;
 
   /** Renames a profile; false when it failed (the error is already shown). */
@@ -1308,11 +1308,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     });
     const filed = !!folder && (saved.folder === folder || await step("folder", () => profileSetFolder(saved.id, folder)));
     const bound = !!form.proxy_id && ((team && saved.proxy_id === form.proxy_id) || await step("proxy", () => profileBindProxy(saved.id, form.proxy_id)));
-    // Tags live in this app, not the backend: the new ones are made now that the profile is.
-    const tags = useTags.getState();
-    const made = newTags.map((name) => tags.create(name)?.id).filter((id): id is string => !!id);
-    if (tagIds.length + made.length > 0) tags.setTags(saved.id, [...tagIds, ...made]);
     const meta = { ...saved, folder: filed ? folder : saved.folder, proxy_id: bound ? form.proxy_id : saved.proxy_id };
+    if (asked !== spaceEpoch()) return { meta, failed };
     // In the list at once, where the backend lists it; no reload (PERF-13).
     insertRows(set, get, [meta], newRowIndex(get));
     markArrived(set, get, [meta.id]);

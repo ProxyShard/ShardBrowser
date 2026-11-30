@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { appModule, openApp, row, seedATag, storedTags, waitForIdle } from "./support/app";
+import { appModule, openApp, row, seedATag, storedTags, waitForIdle, type StoredTags } from "./support/app";
 import { pickOption } from "./support/select";
 import { ADMIN_INVITE, joinTeam } from "./support/team";
 
@@ -19,6 +19,10 @@ type Mock = {
     state: { order: string[]; profiles: Record<string, Stored>; proxies: { id: string; host: string }[] };
     save: () => void;
   };
+};
+type TeamTagMock = Mock & {
+  __shardxMock: { state: { tags: StoredTags }; emit: (event: string, topic: string) => void };
+  __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> };
 };
 const SANDBOX = "f62a9d43";
 const ETSY_MAIN = "tp-shop-1";
@@ -333,6 +337,74 @@ test("Folder and tag picks change nothing until Save; Cancel and Discard leave t
   await expect.poll(names).toEqual(["Fresh tag", "Warm-up"]);
 });
 
+test("a team profile waits for its label assignment and can retry without rewriting its settings", async ({ page }) => {
+  await openApp(page);
+  await joinTeam(page, ADMIN_INVITE);
+  await page.evaluate(() => {
+    const mock = (window as unknown as TeamTagMock).__shardxMock;
+    mock.state.tags = {
+      tags: [
+        { id: "t-review", name: "Needs review", color: "orange" },
+        { id: "t-handoff", name: "Handoff", color: "violet" },
+      ],
+      by_profile: {},
+    };
+    mock.emit("store-changed", "tags");
+  });
+  const form = await openEdit(page, "Etsy main");
+  const notes = form.getByRole("textbox", { name: "Notes" });
+  await notes.fill("Updated here");
+  const tags = form.locator("[data-property='tags']");
+  await tags.getByRole("button").click();
+  const picker = dialog(page, "Tags");
+  await picker.getByRole("option", { name: "Needs review" }).click();
+  await form.getByRole("textbox", { name: "Name" }).click();
+  await expect(picker).toHaveCount(0);
+  await expect(tags).toContainText("Needs review");
+
+  type HeldAssign = TeamTagMock & { assignmentStarted?: boolean; releaseAssignment: () => void };
+  await page.evaluate(() => {
+    const w = window as unknown as HeldAssign;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const held = new Promise<void>((resolve) => { w.releaseAssignment = resolve; });
+    ipc.invoke = async (cmd, args, options) => {
+      if (cmd !== "tag_assign") return invoke(cmd, args, options);
+      ipc.invoke = invoke;
+      w.assignmentStarted = true;
+      await held;
+      throw "Mock label assignment refused once";
+    };
+  });
+
+  const writes = await calls(page, "profile_save");
+  const save = form.getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await page.waitForFunction(() => (window as unknown as HeldAssign).assignmentStarted);
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(form).toBeVisible();
+  await expect(toastText(page, "Etsy main saved")).toHaveCount(0);
+  expect((await stored(page, ETSY_MAIN)).notes).toBe("Updated here");
+
+  await page.evaluate(() => (window as unknown as HeldAssign).releaseAssignment());
+  await expect(form.getByRole("alert")).toBeVisible();
+  await expect(tags).toContainText("Needs review");
+  await expect(notes).toHaveValue("Updated here");
+  await expect(save).toBeEnabled();
+  await expect(toastText(page, "Etsy main saved")).toHaveCount(0);
+  expect(await calls(page, "profile_save")).toBe(writes + 1);
+  expect((await storedTags(page)).by_profile[ETSY_MAIN] ?? []).toEqual([]);
+
+  await page.evaluate((id) => {
+    (window as unknown as TeamTagMock).__shardxMock.state.tags.by_profile[id] = ["t-handoff"];
+  }, ETSY_MAIN);
+  await save.click();
+  await expect(form).toHaveCount(0);
+  await expect(toastText(page, "Etsy main saved")).toBeVisible();
+  expect(await calls(page, "profile_save")).toBe(writes + 1);
+  expect((await storedTags(page)).by_profile[ETSY_MAIN]?.slice().sort()).toEqual(["t-handoff", "t-review"]);
+});
+
 // ---- Create (Task 4) -------------------------------------------------------
 
 test("New profile opens \"New profile\" with Create profile; Cancel creates nothing", async ({ page }) => {
@@ -416,6 +488,68 @@ test("create failure keeps the form open with the error", async ({ page }) => {
   await expect(d.getByRole("textbox", { name: "Name" })).toHaveValue("Not made");
   await expect(page.locator("[data-toast]").filter({ hasText: "Couldn’t create a profile" })).toContainText("No space left on device (os error 28)");
   expect(await count(page)).toBe(8);
+});
+
+test("a new team profile can retry creating its label on the profile already saved", async ({ page }) => {
+  await openApp(page);
+  await joinTeam(page, ADMIN_INVITE);
+  const before = await count(page);
+  await page.getByRole("button", { name: "New profile" }).first().click();
+  const form = dialog(page, "New profile");
+  const name = "New team profile with label";
+  const label = "Pending team label";
+  await form.getByRole("textbox", { name: "Name" }).fill(name);
+  await form.locator("[data-property='tags'] button").click();
+  const picker = dialog(page, "Tags");
+  await picker.getByRole("combobox", { name: "Find or create a tag" }).fill(label);
+  await picker.getByRole("option", { name: /Create/ }).click();
+  await form.getByRole("textbox", { name: "Name" }).click();
+  await expect(picker).toHaveCount(0);
+
+  // A team server can assign its own ID to a successful tag_save.
+  const confirmedTagId = "server-confirmed-label";
+  await page.evaluate(({ label, confirmedTagId }) => {
+    const w = window as unknown as TeamTagMock & { tagSaveIds: string[] };
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    w.tagSaveIds = [];
+    ipc.invoke = (cmd, args, options) => {
+      const tag = args?.tag as { id?: string; name?: string } | undefined;
+      if (cmd === "tag_save" && tag?.name === label && tag.id) {
+        w.tagSaveIds.push(tag.id);
+        return invoke(cmd, { ...args, tag: { ...tag, id: confirmedTagId } }, options);
+      }
+      return invoke(cmd, args, options);
+    };
+  }, { label, confirmedTagId });
+  await knob(page, "__shardxMockFailWith", { tag_save: "Mock label creation refused once" });
+  const assignments = await calls(page, "tag_assign");
+  await form.getByRole("button", { name: "Create profile", exact: true }).click();
+
+  const edit = dialog(page, `Edit ${name}`);
+  await expect(edit.getByRole("alert")).toBeVisible();
+  await expect(edit.locator("[data-property='tags']")).toContainText(label);
+  await expect(edit.getByRole("textbox", { name: "Name" })).toHaveValue(name);
+  expect(await count(page)).toBe(before + 1);
+  const id = await page.evaluate((name) =>
+    Object.values((window as unknown as Mock).__shardxMock.state.profiles)
+      .find((profile) => profile.name === name)?._meta.id, name);
+  expect(id).toBeTruthy();
+  expect((await storedTags(page)).tags).toEqual([]);
+  expect(await calls(page, "tag_assign")).toBe(assignments);
+  const saves = await calls(page, "profile_save");
+
+  await edit.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(edit).toHaveCount(0);
+  expect(await count(page)).toBe(before + 1);
+  expect(await calls(page, "profile_save")).toBe(saves);
+  expect(await calls(page, "tag_assign")).toBe(assignments + 1);
+  const proposed = await page.evaluate(() => (window as unknown as { tagSaveIds: string[] }).tagSaveIds);
+  expect(proposed).toHaveLength(2);
+  expect(proposed[1]).toBe(proposed[0]);
+  const actual = await storedTags(page);
+  expect(actual.tags.map(({ id, name }) => ({ id, name }))).toEqual([{ id: confirmedTagId, name: label }]);
+  expect(actual.by_profile).toEqual({ [id!]: [confirmedTagId] });
 });
 
 test("a create whose Folder step fails keeps the profile once, and Save finishes it", async ({ page }) => {

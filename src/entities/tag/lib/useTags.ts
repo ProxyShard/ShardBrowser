@@ -2,7 +2,8 @@ import { create } from "zustand";
 import { LABEL_COLORS, type LabelColorId } from "../../../shared/constants";
 import { handOver, windowStorage } from "../../../shared/lib/handOver";
 import { writeQueue } from "../../../shared/lib/writeQueue";
-import { onSpaceMoved } from "../../../shared/api/invoke";
+import { onSpaceMoved, spaceEpoch, withEpoch } from "../../../shared/api/invoke";
+import { SPACE_REFUSALS } from "../../../shared/api/epochWrites";
 import { toast } from "../../../shared/model/toast";
 import { t } from "../../../shared/i18n";
 import type { Tag } from "../model/types";
@@ -18,6 +19,10 @@ export function setTagAssignGuard(fn: AssignGuard): void { assignGuard = fn; }
 
 /** A tag a team's server saved under another id than sent (tag_save in a team): the new one. */
 const renamed = new Map<string, string>();
+// A save can commit without its answer reaching us. A retry uses the same ID.
+const proposed = new Map<string, Tag>();
+// Keep acknowledged names until the assignment lands, even through a stale tag list.
+const confirmedNames = new Map<string, Tag>();
 const finalId = (id: string) => renamed.get(id) ?? id;
 const remapped = (byProfile: Record<string, string[]>) =>
   Object.fromEntries(Object.entries(byProfile).map(([pid, ids]) => [pid, ids.map(finalId)]));
@@ -46,6 +51,10 @@ function changedLists(before: Record<string, string[]>, after: Record<string, st
     if (next.length !== prev.length || next.some((x, i) => x !== prev[i])) out[pid] = next;
   }
   return out;
+}
+
+function tagDelta(before: readonly string[], after: readonly string[]): TagChange {
+  return { add: after.filter((id) => !before.includes(id)), remove: before.filter((id) => !after.includes(id)) };
 }
 
 /** Trims, collapses internal whitespace and caps the length: the one
@@ -82,6 +91,8 @@ export type TagStore = {
   untag: (profileId: string, tagId: string) => void;
   /** Gives a profile the chosen tags. An open team form passes the tags it started with. */
   setTags: (profileId: string, tagIds: string[], openedTagIds?: readonly string[]) => void;
+  /** Saves a form's selection, including new names, and reports a failure to the form. */
+  saveSelection: (profileId: string, tagIds: readonly string[], newNames: readonly string[], openedTagIds?: readonly string[]) => Promise<void>;
   /** Drops the tags of profiles deleted for good. */
   forgetProfiles: (profileIds: string[]) => void;
   /** A profile got another id (one being created got its real one): its tags follow. */
@@ -92,8 +103,9 @@ let loading: Promise<void> | null = null;
 
 export const useTags = create<TagStore>((set, get) => {
   let queue: ReturnType<typeof writeQueue> | null = null;
-  const read = async () => {
+  const read = async (epoch?: number) => {
     const s = await tagList();
+    if (epoch !== undefined && epoch !== spaceEpoch()) return;
     set(whole(s.tags, s.by_profile, COLOR_IDS));
     // A change made while this read was out shows again after it is sent.
     queue?.shown();
@@ -107,10 +119,8 @@ export const useTags = create<TagStore>((set, get) => {
     }
   })();
   // Sent after the first read, in order: a change can never land before the handed-over copy.
-  const send = (call: () => Promise<unknown>) => {
-    queue ??= writeQueue(load(), (e) => toast.fail({ title: t("useTags.saveFailed"), detail: e }), read);
-    void queue(call);
-  };
+  const writes = () => queue ??= writeQueue(load(), (e) => toast.fail({ title: t("useTags.saveFailed"), detail: e }), read);
+  const send = (call: () => Promise<unknown>) => { void writes()(call); };
   /** Shows the new lists and sends the profiles whose list changed. A profile a
    *  team does not let this person tag keeps its list, and the toast says why. */
   const assign = (wanted: Record<string, string[]>, touched: Iterable<string>, opened?: Record<string, readonly string[]>) => {
@@ -126,8 +136,7 @@ export const useTags = create<TagStore>((set, get) => {
         const current = before[pid] ?? [];
         const base = opened?.[pid] ?? current;
         const next = wanted[pid] ?? [];
-        const add = next.filter((id) => !base.includes(id));
-        const remove = base.filter((id) => !next.includes(id));
+        const { add, remove } = tagDelta(base, next);
         if (add.length === 0 && remove.length === 0) continue;
         changes[pid] = { add, remove };
         const kept = current.filter((id) => !remove.includes(id));
@@ -260,6 +269,71 @@ export const useTags = create<TagStore>((set, get) => {
       const opened = openedTagIds ? { [profileId]: openedTagIds.map(finalId) } : undefined;
       assign(byProfile, [profileId], opened);
     },
+    saveSelection: (profileId, tagIds, newNames, openedTagIds) => {
+      const team = inTeam();
+      const wanted = [...tagIds];
+      const opened = [...(openedTagIds ?? get().byProfile[profileId] ?? [])];
+      const names = [...newNames].map(clean).filter(Boolean);
+      return writes().confirmed(async (epoch) => {
+        const here = () => (epoch === undefined || epoch === spaceEpoch()) && inTeam() === team;
+        const check = () => { if (!here()) throw new Error(SPACE_REFUSALS.spaceChanged); };
+        check();
+        // The optimistic store may contain tags from another queued write. Only a
+        // backend read or an acknowledged create can supply IDs for this save.
+        const current = await tagList();
+        check();
+        const { refused, reason } = assignGuard([profileId]);
+        if (refused.length) throw new Error(reason ?? t("useTags.saveFailed"));
+        const tags = [...current.tags];
+        const selected = new Set(wanted.map(finalId));
+        for (const name of names) {
+          const key = name.toLocaleLowerCase();
+          const remembered = confirmedNames.get(key);
+          const existing = tags.find((tag) => same(tag.name, name))
+            ?? (remembered && !tags.some((tag) => tag.id === remembered.id) ? remembered : undefined);
+          if (existing) {
+            proposed.delete(key);
+            confirmedNames.set(key, existing);
+            selected.add(existing.id);
+            if (!tags.some((tag) => tag.id === existing.id)) tags.push(existing);
+            continue;
+          }
+          const why = teamRefusal("create");
+          if (why) throw new Error(why);
+          const tag = proposed.get(key) ?? { id: newId(), name, color: nextTagColor(tags) };
+          proposed.set(key, tag);
+          const saved = await withEpoch(epoch, () => tagSave(tag));
+          check();
+          if (!saved?.id) throw new Error(t("useTags.saveFailed"));
+          proposed.delete(key);
+          confirmedNames.set(key, saved);
+          selected.add(saved.id);
+          tags.push(saved);
+          // Keep the acknowledged tag even if another create or assignment fails.
+          set((state) => ({ tags: [...state.tags.filter((tag) => tag.id !== saved.id), saved] }));
+        }
+
+        const known = new Set(tags.map((tag) => tag.id));
+        const next = [...selected];
+        const base = team ? opened.map(finalId) : current.by_profile[profileId] ?? [];
+        const { add, remove } = tagDelta(base, next);
+        if ((team ? add : next).some((id) => !known.has(id))) throw new Error(t("useTags.saveFailed"));
+        if (team) {
+          if (add.length || remove.length) await withEpoch(epoch, () => tagChange({ [profileId]: { add, remove } }));
+        } else if (next.length !== base.length || next.some((id, i) => id !== base[i])) {
+          await withEpoch(epoch, () => tagAssign({ [profileId]: next }));
+        }
+        if (!here()) return;
+        for (const name of names) confirmedNames.delete(name.toLocaleLowerCase());
+        set((state) => {
+          const byProfile = { ...state.byProfile };
+          const current = byProfile[profileId] ?? [];
+          const kept = team ? [...new Set([...current.filter((id) => !remove.includes(id)), ...add])] : next;
+          if (kept.length) byProfile[profileId] = kept; else delete byProfile[profileId];
+          return { byProfile };
+        });
+      });
+    },
     forgetProfiles: (profileIds) => {
       const byProfile = { ...get().byProfile };
       for (const pid of profileIds) delete byProfile[pid];
@@ -278,6 +352,8 @@ export const useTags = create<TagStore>((set, get) => {
 
 // Another space: none of the old tags show while its own are read.
 onSpaceMoved(() => {
+  proposed.clear();
+  confirmedNames.clear();
   if (!loading) return;
   useTags.setState({ tags: [], byProfile: {} });
   void useTags.getState().reload();

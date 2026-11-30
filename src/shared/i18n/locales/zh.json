@@ -1735,6 +1735,7 @@
   "profileForm.close": "关闭",
   "profileForm.conflict": "此配置已在别处更改。请重新加载，或保存你的版本。",
   "profileForm.conflictReadFailed": "无法读取最新版本。你的更改仍然保留。",
+  "profileForm.tagsSaveFailed": "无法保存标签。点击“保存”可重试。",
   "profileForm.teamConflict": "队友已更改此配置。可以重新加载最新版本，或保存你编辑的字段。",
   "profileForm.create": "创建配置",
   "profileForm.created": "“{name}”已创建",
