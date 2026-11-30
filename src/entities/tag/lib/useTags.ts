@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { LABEL_COLORS, type LabelColorId } from "../../../shared/constants";
 import { handOver, windowStorage } from "../../../shared/lib/handOver";
 import { writeQueue } from "../../../shared/lib/writeQueue";
-import { onSpaceMoved } from "../../../shared/api/invoke";
+import { onSpaceMoved, spaceEpoch } from "../../../shared/api/invoke";
 import { toast } from "../../../shared/model/toast";
 import { t } from "../../../shared/i18n";
 import type { Tag } from "../model/types";
@@ -19,8 +19,33 @@ export function setTagAssignGuard(fn: AssignGuard): void { assignGuard = fn; }
 /** A tag a team's server saved under another id than sent (tag_save in a team): the new one. */
 const renamed = new Map<string, string>();
 const finalId = (id: string) => renamed.get(id) ?? id;
-const remapped = (byProfile: Record<string, string[]>) =>
-  Object.fromEntries(Object.entries(byProfile).map(([pid, ids]) => [pid, ids.map(finalId)]));
+type TagCreation = { saved: boolean };
+const remapped = (byProfile: Record<string, string[]>, creations: ReadonlyMap<string, TagCreation>) =>
+  Object.fromEntries(Object.entries(byProfile).map(([pid, ids]) => [
+    pid, ids.filter((id) => creations.get(id)?.saved !== false).map(finalId),
+  ]));
+
+export type TagToggle = {
+  tagId: string;
+  profileIds: string[];
+  adding: boolean;
+  saved: Promise<boolean>;
+};
+
+/** Opposite picks cancel, including when a newly created tag received its server ID. */
+export function tagsChanged(picks: readonly TagToggle[]): boolean {
+  const changes = new Map<string, { before: boolean; after: boolean }>();
+  for (const { tagId, profileIds, adding } of picks) {
+    const id = finalId(tagId);
+    for (const pid of profileIds) {
+      const key = JSON.stringify([pid, id]);
+      const change = changes.get(key);
+      if (change) change.after = adding;
+      else changes.set(key, { before: !adding, after: adding });
+    }
+  }
+  return [...changes.values()].some(({ before, after }) => before !== after);
+}
 
 /// Tags, and tag ids by profile id. The backend keeps them (tags.rs); this
 /// store shows each change at once and sends it after.
@@ -77,7 +102,7 @@ export type TagStore = {
    *  a tag made since with its name gets those profiles instead. */
   restoreTag: (tag: Tag, byProfile: Record<string, string[]>, at?: number) => void;
   /** Gives the tag to every profile, or takes it off all when all have it. */
-  toggle: (profileIds: string[], tagId: string) => void;
+  toggle: (profileIds: string[], tagId: string) => TagToggle | null;
   /** Takes one tag off one profile. */
   untag: (profileId: string, tagId: string) => void;
   /** Gives one profile exactly these tags (the profile form's Save). */
@@ -92,6 +117,7 @@ let loading: Promise<void> | null = null;
 
 export const useTags = create<TagStore>((set, get) => {
   let queue: ReturnType<typeof writeQueue> | null = null;
+  const creating = new Map<string, TagCreation>();
   const read = async () => {
     const s = await tagList();
     set(whole(s.tags, s.by_profile, COLOR_IDS));
@@ -107,13 +133,19 @@ export const useTags = create<TagStore>((set, get) => {
     }
   })();
   // Sent after the first read, in order: a change can never land before the handed-over copy.
-  const send = (call: () => Promise<unknown>) => {
+  const send = (call: () => Promise<unknown>, creation?: TagCreation): Promise<boolean> => {
     queue ??= writeQueue(load(), (e) => toast.fail({ title: t("useTags.saveFailed"), detail: e }), read);
-    void queue(call);
+    let saved = false;
+    return queue(async () => {
+      // The creation was queued first and has already reported any failure.
+      if (creation?.saved === false) return;
+      await call();
+      saved = true;
+    }).then(() => saved);
   };
   /** Shows the new lists and sends the profiles whose list changed. A profile a
    *  team does not let this person tag keeps its list, and the toast says why. */
-  const assign = (wanted: Record<string, string[]>, touched: Iterable<string>) => {
+  const assign = (wanted: Record<string, string[]>, touched: Iterable<string>, creation?: TagCreation) => {
     const asked = [...touched];
     const { refused, reason } = assignGuard(asked);
     const byProfile = { ...wanted };
@@ -125,7 +157,9 @@ export const useTags = create<TagStore>((set, get) => {
     const changes = changedLists(get().byProfile, byProfile, asked.filter((pid) => !refused.includes(pid)));
     set({ byProfile });
     // Ids read as it goes: a tag the team saved under another id is sent by that one.
-    if (Object.keys(changes).length) send(() => tagAssign(remapped(changes)));
+    const pending = new Map(creating);
+    const saved = Object.keys(changes).length ? send(() => tagAssign(remapped(changes, pending)), creation) : Promise.resolve(true);
+    return saved.then((ok) => ok && refused.length === 0);
   };
   /** A team's server answered a new tag with its own id: everything that names it follows. */
   const settleId = (sent: Tag, saved: Tag | null | undefined) => {
@@ -135,6 +169,33 @@ export const useTags = create<TagStore>((set, get) => {
       tags: get().tags.map((x) => (x.id === sent.id ? { ...x, id: saved.id } : x)),
       byProfile: Object.fromEntries(Object.entries(get().byProfile).map(([pid, ids]) => [pid, ids.map((x) => (x === sent.id ? saved.id : x))])),
     });
+  };
+  const forgetTag = (id: string) => {
+    const byProfile: Record<string, string[]> = {};
+    for (const [pid, ids] of Object.entries(get().byProfile)) {
+      const kept = ids.filter((x) => x !== id);
+      if (kept.length) byProfile[pid] = kept;
+    }
+    set({ tags: get().tags.filter((t) => t.id !== id), byProfile });
+  };
+  const saveNewTag = (tag: Tag, at?: number): TagCreation => {
+    const epoch = spaceEpoch();
+    const here = () => epoch === undefined || epoch === spaceEpoch();
+    const creation: TagCreation = { saved: false };
+    creating.set(tag.id, creation);
+    // A team can return a different ID, which also follows its assignments.
+    void send(async () => {
+      const saved = await tagSave(tag, at);
+      if (!saved?.id) throw new Error(t("useTags.saveFailed"));
+      if (here()) settleId(tag, saved);
+      creation.saved = true;
+    }).then((saved) => {
+      if (creating.get(tag.id) !== creation) return;
+      // A fresh list may already have replaced the optimistic tag.
+      if (!saved && here() && get().tags.includes(tag)) forgetTag(tag.id);
+      creating.delete(tag.id);
+    });
+    return creation;
   };
   /** Why a team does not take this tag change, said once; null when it does. */
   const refuse = (action: "create" | "edit" | "delete"): boolean => {
@@ -158,8 +219,7 @@ export const useTags = create<TagStore>((set, get) => {
       if (refuse("create")) return null;
       const tag: Tag = { id: newId(), name: n, color: color ?? nextTagColor(get().tags) };
       set({ tags: [...get().tags, tag] });
-      // A team lists its tags by name and may answer another id: the reply's is kept.
-      send(async () => settleId(tag, await tagSave(tag)));
+      saveNewTag(tag);
       return tag;
     },
     rename: (id, name) => {
@@ -183,23 +243,19 @@ export const useTags = create<TagStore>((set, get) => {
     },
     remove: (id) => {
       if (refuse("delete")) return;
-      const byProfile: Record<string, string[]> = {};
-      for (const [pid, ids] of Object.entries(get().byProfile)) {
-        const kept = ids.filter((x) => x !== id);
-        if (kept.length) byProfile[pid] = kept;
-      }
-      set({ tags: get().tags.filter((t) => t.id !== id), byProfile });
+      forgetTag(id);
       send(() => tagDelete(id));
     },
     restoreTag: (tag, byProfile, at) => {
       // A tag made since under its name takes its profiles: no two tags share a name.
       const twin = get().tags.find((x) => x.id !== tag.id && same(x.name, tag.name));
+      let creation: TagCreation | undefined;
       if (!twin) {
         if (refuse("create")) return;
         const tags = [...get().tags];
         if (!tags.some((x) => x.id === tag.id)) tags.splice(at ?? tags.length, 0, tag);
         set({ tags });
-        send(async () => settleId(tag, await tagSave(tag, at)));
+        creation = saveNewTag(tag, at);
       }
       const back = twin?.id ?? tag.id;
       const merged = { ...get().byProfile };
@@ -209,18 +265,22 @@ export const useTags = create<TagStore>((set, get) => {
         merged[pid] = [...new Set([...(merged[pid] ?? []), back])];
         touched.push(pid);
       }
-      assign(merged, touched);
+      assign(merged, touched, creation);
     },
     toggle: (profileIds, tagId) => {
+      const id = finalId(tagId);
       const cur = get().byProfile;
-      const all = profileIds.every((pid) => cur[pid]?.includes(tagId));
+      const all = profileIds.every((pid) => cur[pid]?.includes(id));
+      const touched = all ? profileIds : profileIds.filter((pid) => !cur[pid]?.includes(id));
+      if (touched.length === 0) return null;
       const byProfile = { ...cur };
-      for (const pid of profileIds) {
+      for (const pid of touched) {
         const ids = cur[pid] ?? [];
-        const next = all ? ids.filter((x) => x !== tagId) : ids.includes(tagId) ? ids : [...ids, tagId];
+        const next = all ? ids.filter((x) => x !== id) : [...ids, id];
         if (next.length) byProfile[pid] = next; else delete byProfile[pid];
       }
-      assign(byProfile, profileIds);
+      const saved = assign(byProfile, touched, creating.get(id));
+      return { tagId: id, profileIds: touched, adding: !all, saved };
     },
     untag: (profileId, tagId) => {
       const ids = (get().byProfile[profileId] ?? []).filter((x) => x !== tagId);
