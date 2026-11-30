@@ -4,16 +4,14 @@ import type { CreatedMember, Grant, TeamFolder, TeamMember, TeamOverview } from 
 
 type Status = "idle" | "loading" | "ready" | "error";
 
-/// The Team page's data: the admin's overview, or a member's own rules.
+/// The Team page's admin overview.
 /// Each change answers with what the server now holds, which replaces the row.
 export const useTeamAdmin = create<{
   teamId: string | null;
   status: Status;
   error: string | null;
   overview: TeamOverview | null;
-  /** A member's own rules (`team_my_access`). */
-  access: Grant[] | null;
-  load: (teamId: string, admin: boolean) => Promise<void>;
+  load: (teamId: string) => Promise<void>;
   createMember: (name: string) => Promise<CreatedMember>;
   setActive: (memberId: string, active: boolean) => Promise<void>;
   removeMember: (memberId: string) => Promise<void>;
@@ -37,9 +35,10 @@ export const useTeamAdmin = create<{
   // overview read before an add must not put the list back without it.
   let seq = 0;
   const patch = (teamId: string, fn: (o: TeamOverview) => TeamOverview) => {
+    const current = get();
+    if (current.teamId !== teamId || !current.overview) return;
     seq++;
-    const { overview } = get();
-    if (overview && get().teamId === teamId) set({ overview: fn(overview) });
+    set({ overview: fn(current.overview), status: current.status === "loading" ? "ready" : current.status });
   };
   const putMember = (m: TeamMember) => (o: TeamOverview) => ({ ...o, members: o.members.map((x) => (x.id === m.id ? m : x)) });
   // The rules that name a folder follow its new name, and go with it.
@@ -58,27 +57,29 @@ export const useTeamAdmin = create<{
     status: "idle",
     error: null,
     overview: null,
-    access: null,
-    load: async (teamId, admin) => {
+    load: async (teamId) => {
       const mine = ++seq;
-      const fresh = get().teamId !== teamId;
-      set({ teamId, status: fresh || get().status === "error" ? "loading" : get().status, error: null, ...(fresh ? { overview: null, access: null } : {}) });
+      const current = get();
+      const overview = current.teamId === teamId ? current.overview : null;
+      set({ teamId, overview, status: overview ? "ready" : "loading", error: null });
       try {
-        if (admin) {
-          const overview = await teamCall("team_admin_overview", { teamId });
-          if (mine === seq) set({ overview, access: null, status: "ready" });
-        } else {
-          const access = await teamCall("team_my_access", { teamId });
-          if (mine === seq) set({ access, overview: null, status: "ready" });
-        }
+        const overview = await teamCall("team_admin_overview", { teamId });
+        if (mine === seq) set({ overview, status: "ready" });
       } catch (e) {
-        if (mine === seq) set({ status: "error", error: String(e) });
+        if (mine === seq) set({ status: overview ? "ready" : "error", error: String(e) });
       }
     },
     createMember: async (name) => {
       const teamId = id();
       const r = await teamCall("team_admin_member_create", { teamId, name });
-      patch(teamId, (o) => ({ ...o, members: [...o.members, r.member], grants: o.grants ? { ...o.grants, [r.member.id]: [] } : o.grants }));
+      // A background read may already include the newly created row.
+      if (!get().overview?.members.some((m) => m.id === r.member.id)) {
+        patch(teamId, (o) => ({
+          ...o,
+          members: [...o.members, r.member],
+          grants: o.grants ? { ...o.grants, [r.member.id]: [] } : o.grants,
+        }));
+      }
       return r;
     },
     setActive: async (memberId, active) => {
@@ -112,7 +113,9 @@ export const useTeamAdmin = create<{
     createFolder: async (name, color) => {
       const teamId = id();
       const f = await teamCall("team_admin_folder_create", { teamId, name, color });
-      patch(teamId, (o) => ({ ...o, folders: [...o.folders, f] }));
+      if (!get().overview?.folders.some((folder) => folder.name === f.name)) {
+        patch(teamId, (o) => ({ ...o, folders: [...o.folders, f] }));
+      }
     },
     editFolder: async (name, next, color, renamed) => {
       const teamId = id();

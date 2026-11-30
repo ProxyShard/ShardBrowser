@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { t } from "../../../shared/i18n";
 import { toast } from "../../../shared/model/toast";
 import { confirmModal } from "../../../shared/model/confirm";
-import { activeTeam, useAccess, useSpace } from "../../../entities/space";
+import { activeTeam, memberAccess, useAccess, useSpace } from "../../../entities/space";
 import { useTemplates } from "../../../entities/template";
 import { decide, teamCall, trashError, useTeamAdmin, type Target, type TeamTrashKind, type TeamTrashRow } from "../../../entities/team";
 import { reloadFolders, useProfile, useProfileUi } from "../../../entities/profile";
@@ -73,9 +73,9 @@ export async function loadTeamTrash(): Promise<void> {
 export function trashActRefusal(row: TeamTrashRow): string | null {
   const now = team();
   if (!now || now.admin) return null;
-  const read = useAccess.getState().read;
+  const read = memberAccess(useAccess.getState().read, now);
   // Not read yet: the server judges.
-  if (!read?.grants || read.teamId !== now.id) return null;
+  if (!read?.grants) return null;
   const target: Target = row.kind === "profile" ? { profileId: row.id, folder: row.folder } : row.kind === "proxy" ? { profileId: row.id } : {};
   const ok = (["see", "delete"] as const).every((a) => decide(read.grants!, a, target).kind === "allowed");
   return ok ? null : t("team.trashNotAllowed", { right: t("team.actDelete") });
@@ -85,9 +85,9 @@ export function trashActRefusal(row: TeamTrashRow): string | null {
 export function deletedByName(row: TeamTrashRow): string {
   if (row.deleted_by === "admin") return t("team.trashByAdmin");
   const now = team();
-  if (now && !now.admin && now.member_id === row.deleted_by) return t("team.trashByYou");
+  if (!now?.admin) return now?.member_id === row.deleted_by ? t("team.trashByYou") : t("team.trashByMember");
   const admin = useTeamAdmin.getState();
-  const named = admin.teamId === now?.id ? admin.overview?.members.find((m) => m.id === row.deleted_by)?.name : undefined;
+  const named = admin.teamId === now.id ? admin.overview?.members.find((m) => m.id === row.deleted_by)?.name : undefined;
   return named ?? t("team.trashByMember");
 }
 

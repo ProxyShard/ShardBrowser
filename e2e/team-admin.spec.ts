@@ -409,6 +409,35 @@ test("a member sees their own access, read only, and nothing of the admin's", as
   await expect(page.locator("main header").getByRole("button", { name: "Add member" })).toHaveCount(0);
 });
 
+test("a member's open access page follows permission changes from the team server", async ({ page }) => {
+  type Mock = {
+    __shardxMock: {
+      calls: Record<string, number>;
+      teamGrants: (grants: { scope: { kind: "team" }; action: "see"; allow: true }[]) => void;
+    };
+  };
+  const accessReads = () => page.evaluate(() => (window as unknown as Mock).__shardxMock.calls.team_my_access ?? 0);
+
+  await openApp(page, { section: "profiles" });
+  await joinTeam(page, MEMBER_INVITE);
+  await expect.poll(accessReads).toBeGreaterThan(0);
+  const readsBeforeOpening = await accessReads();
+  await openTeamPage(page, "Your access");
+
+  const table = page.getByRole("table", { name: "Your access" });
+  const wholeTeam = table.locator("[data-rights-row='team']");
+  await expect(wholeTeam.getByRole("cell").nth(1)).toContainText("Start, Whole team: allowed");
+  await expect(table.getByRole("rowheader", { name: "Shops" })).toBeVisible();
+
+  await page.evaluate(() => {
+    (window as unknown as Mock).__shardxMock.teamGrants([{ scope: { kind: "team" }, action: "see", allow: true }]);
+  });
+
+  await expect(wholeTeam.getByRole("cell").nth(1)).toContainText("Start, Whole team: not set");
+  await expect(table.getByRole("rowheader")).toHaveText(["Whole team"]);
+  expect(await accessReads()).toBe(readsBeforeOpening + 1);
+});
+
 test("in the personal space the Team page offers to create a team or join one", async ({ page }) => {
   await openApp(page, { section: "team" });
   await expect(page.locator("main h1")).toHaveText("Team");

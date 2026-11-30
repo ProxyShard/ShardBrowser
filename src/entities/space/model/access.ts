@@ -2,19 +2,23 @@ import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import { t } from "../../../shared/i18n";
-import { decide, type Target } from "../../team/lib/decide";
+import { decide, sameGrants, type Target } from "../../team/lib/decide";
 import { teamCall } from "../../team/model/api";
 import type { Grant, TeamAction } from "../../team/model/types";
 import { useSpace } from "./store";
-import { activeTeam } from "./types";
+import { activeTeam, type TeamLink } from "./types";
 
 /// What this person may do in the team in use beyond one profile, whose rights
 /// come on its row: the team's proxies, folders, tags, bookmarks, extensions and
 /// projects. Read with `team_my_access`; shown, never trusted, as every write is
 /// judged again by the backend and the team server.
 
-type Read = { teamId: string; grants: Grant[] | null; failed: boolean };
+type Read = { teamId: string; memberId: string; grants: Grant[] | null; error: string | null };
 export const useAccess = create<{ read: Read | null }>(() => ({ read: null }));
+
+export function memberAccess(read: Read | null, team: TeamLink): Read | null {
+  return read?.teamId === team.id && read.memberId === team.member_id ? read : null;
+}
 
 /** Where a team-level right is asked about. */
 export type Where = { kind: "team" } | { kind: "folder"; name: string } | { kind: "proxy"; id: string };
@@ -46,8 +50,8 @@ export function teamRefusal(action: TeamAction, where: Where = TEAM): string | n
   const now = team();
   // The admin's token holds every right on the whole team.
   if (!now || now.admin) return null;
-  const read = useAccess.getState().read;
-  if (!read || read.teamId !== now.id || !read.grants) return read?.teamId === now.id && read.failed ? t("rights.unknown") : t("rights.reading");
+  const read = memberAccess(useAccess.getState().read, now);
+  if (!read?.grants) return read && read.error !== null ? t("rights.unknown") : t("rights.reading");
   const target: Target = where.kind === "team" ? {} : where.kind === "folder" ? { folder: where.name } : { profileId: where.id };
   if (decide(read.grants, action, target).kind === "allowed") return null;
   const right = rightName(action);
@@ -79,22 +83,24 @@ export function createAnywhereRefusal(folders: readonly string[]): string | null
 }
 
 let seq = 0;
-async function readAccess(): Promise<void> {
+export async function readAccess(): Promise<void> {
   const now = team();
   const mine = ++seq;
   if (!now || now.admin) { useAccess.setState({ read: null }); return; }
-  const had = useAccess.getState().read;
+  const identity = { teamId: now.id, memberId: now.member_id };
+  const had = memberAccess(useAccess.getState().read, now);
   // What was read of this team stays shown while it is read again.
-  if (had?.teamId !== now.id) useAccess.setState({ read: { teamId: now.id, grants: null, failed: false } });
+  if (!had || (had.grants === null && had.error !== null)) {
+    useAccess.setState({ read: { ...identity, grants: null, error: null } });
+  }
   try {
     const grants = await teamCall("team_my_access", { teamId: now.id });
     if (mine !== seq) return;
     // The same rules read again are no news: what was built from them stays.
-    const was = useAccess.getState().read;
-    if (was?.teamId === now.id && !was.failed && JSON.stringify(was.grants) === JSON.stringify(grants)) return;
-    useAccess.setState({ read: { teamId: now.id, grants, failed: false } });
-  } catch {
-    if (mine === seq) useAccess.setState((s) => ({ read: { teamId: now.id, grants: s.read?.teamId === now.id ? s.read.grants : null, failed: true } }));
+    if (had?.grants && had.error === null && sameGrants(had.grants, grants)) return;
+    useAccess.setState({ read: { ...identity, grants, error: null } });
+  } catch (e) {
+    if (mine === seq) useAccess.setState({ read: { ...identity, grants: had?.grants ?? null, error: String(e) } });
   }
 }
 
@@ -106,14 +112,15 @@ export function wireAccess(): void {
   wired = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const soon = () => { clearTimeout(timer); timer = setTimeout(() => void readAccess(), 300); };
-  const key = () => { const now = team(); return now ? `${now.id}|${now.admin}` : ""; };
+  const key = () => { const now = team(); return now ? `${now.id}|${now.member_id}|${now.admin}` : ""; };
   let last = key();
   if (last) void readAccess();
   useSpace.subscribe((s, prev) => {
     const k = key();
-    if (k !== last) { last = k; void readAccess(); return; }
+    if (k !== last) { last = k; clearTimeout(timer); void readAccess(); return; }
     // The server answers again after a failed read.
-    if (s.state?.team_status?.state === "ready" && prev.state?.team_status?.state !== "ready" && useAccess.getState().read?.failed) soon();
+    const read = useAccess.getState().read;
+    if (read && read.error !== null && s.state?.team_status?.state === "ready" && prev.state?.team_status?.state !== "ready") soon();
   });
   // A new permission is news for every row: the team's own rights may have moved with it.
   void listen<string>("store-changed", (e) => { if (e.payload === "profiles" && team() && !team()?.admin) soon(); });
