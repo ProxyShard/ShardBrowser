@@ -947,13 +947,19 @@ export const useProfile = create<ProfileStore>((set, get) => ({
           set({ pending: without(get().pending, [p.id]), running: without(get().running, [p.id]) });
           throw e;
         }
+        const why = reason(e);
+        if (why === TEAM_REFUSALS.localRecovery) {
+          set({ pending: without(get().pending, [p.id]), running: without(get().running, [p.id]) });
+          if (!opts?.quiet) toast.info(t("teamSession.localRecoveryTitle"), { detail: t("errors.teamLocalRecovery") });
+          return why;
+        }
         // One write: a watcher never sees the start confirmed (pending gone,
         // running still marked) on its way to failed (the star ask counts it).
-        set({ pending: without(get().pending, [p.id]), running: without(get().running, [p.id]), startFailed: { ...get().startFailed, [p.id]: Date.now() }, failReasons: { ...get().failReasons, [p.id]: reason(e) } });
+        set({ pending: without(get().pending, [p.id]), running: without(get().running, [p.id]), startFailed: { ...get().startFailed, [p.id]: Date.now() }, failReasons: { ...get().failReasons, [p.id]: why } });
         // Names the profile and closes on its own (8 s); the row keeps Failed
         // and its why line. The backend's words are the detail (WRITE-01, PC-037).
         if (!opts?.quiet) toast.fail({ title: t("useProfile.startFailed", { name: current.name }), detail: e, subject: current.name });
-        return reason(e);
+        return why;
       } finally {
         set({ startBusy: withSet(get().startBusy, p.id, false) });
         startedAt.delete(p.id);
@@ -1410,18 +1416,21 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     const errors: { p: ProfileMeta; message: string }[] = [];
     // Protected ones whose password the person did not give: left as they are.
     const unasked = new Set<string>();
+    let deferred = 0;
     let done = 0;
     // One at a time, as before: each launch probes the network first, and each
     // protected one asks its password in turn.
     for (const p of todo) {
       const message = await get().startStop(p, { directChecked: true, quiet: prog !== null, skipped: unasked });
-      if (message) { errors.push({ p, message }); failed.push(p.id); }
-      else if (unasked.has(p.id)) failed.push(p.id);
+      if (message === TEAM_REFUSALS.localRecovery) deferred++;
+      else if (message) errors.push({ p, message });
+      if (message || unasked.has(p.id)) failed.push(p.id);
       done++;
       prog?.update(done, t("useProfile.startingMany", { done, total }));
     }
     if (!prog) return failed;
-    const started = total - errors.length - unasked.size;
+    const started = total - errors.length - unasked.size - deferred;
+    if (deferred > 0) toast.info(t("teamSession.localRecoveryTitle"), { detail: t("errors.teamLocalRecovery") });
     prog.done({
       title: errors.length
         ? t("useProfile.startedManyFailed", { n: started, total, failed: errors.length })

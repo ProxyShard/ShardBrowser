@@ -33,6 +33,8 @@ const BUDGET: u64 = 252 * 1024 * 1024;
 pub const QUIT_WAIT: Duration = Duration::from_secs(120);
 /// Why a start finds the profile still busy here.
 pub const BUSY: &str = "this profile is still opening or being saved here: start it again in a moment";
+/// A legacy team copy is being kept locally without using the current membership.
+pub const LOCAL_RECOVERY: &str = "an older team session is being kept locally: start the profile again in a moment";
 /// Why Delete all data and a data move wait: an open copy lives under the data folder.
 pub const STILL_OPEN: &str = "A team profile is open or being saved here. Close it, wait until it is saved, then try again.";
 
@@ -212,13 +214,21 @@ pub struct Listed {
     pub name: String,
     /// The person's own synced profile; `team_id` is then the sync server's.
     pub mine: bool,
+    /// An older team copy with no verified owner. Its marker supplies no display details.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 /// The team and synced profiles open on this device, opening ones and closing ones too.
 pub fn listed() -> Vec<Listed> {
     open_now()
         .iter()
-        .map(|s| Listed { team_id: s.home.team.clone(), profile_id: s.id.clone(), name: s.name.clone(), mine: s.home.mine })
+        .map(|s| {
+            if s.is_unverified() {
+                return Listed { team_id: String::new(), profile_id: String::new(), name: String::new(), mine: false, local_only: true };
+            }
+            Listed { team_id: s.home.team.clone(), profile_id: s.id.clone(), name: s.name.clone(), mine: s.home.mine, local_only: false }
+        })
         .collect()
 }
 
@@ -272,12 +282,16 @@ pub async fn close_all(limit: Duration) {
     let left: Vec<_> = open_now().clone();
     for s in left {
         // A whole team copy still to be sent stays for the next start's sweep.
-        let whole = {
+        let whole = s.is_unverified() || {
             let st = s.state();
             st.base.is_some() && st.end != Some(End::Discard)
         };
         if s.own.is_none() && whole {
-            eprintln!("[launcher] {}: not saved in time; kept here and sent at the next start", s.id);
+            if s.is_unverified() {
+                eprintln!("[launcher] an older team session is kept locally for the next recovery");
+            } else {
+                eprintln!("[launcher] {}: not saved in time; kept here and sent at the next start", s.id);
+            }
             s.stop_watch().await;
             s.take_copy().keep();
             unregister(&s);
@@ -486,24 +500,32 @@ impl Session {
         let owner = if home.mine { None } else { Some(crate::team::session_owner(&home.team)?) };
         let work = root()?.join(home.folder()).join(safe(id));
         let mut all = open_now();
-        if all.iter().any(|s| s.home == home && s.id == id) {
-            bail!("{BUSY}");
+        if let Some(current) = find_in(&all, &home, id) {
+            let refusal = if current.is_unverified() { LOCAL_RECOVERY } else { BUSY };
+            bail!("{refusal}");
         }
         check_copy_path(&work, false)?;
-        if may_exist(&work.join(UNVERIFIED_MARKER)) {
+        let retained = work.join(UNVERIFIED_MARKER);
+        if may_exist(&retained) {
             move_unverified(&work)?;
         }
-        // A reaper still closing what a launcher that died left in this folder.
+        // An outside reaper may still be closing what a launcher left here.
+        // Read its marker only to explain the wait if we cannot take the lock.
         if work.join(REAPING).exists() && take_reaping(&work).is_none() {
-            bail!("{BUSY}");
+            let local_only = may_exist(&retained) || read_marker(&work).is_some_and(|m| {
+                !m.home.mine && m.owner.is_none() && m.home == home && m.id == id && m.at(&work)
+            });
+            let refusal = if local_only { LOCAL_RECOVERY } else { BUSY };
+            bail!("{refusal}");
         }
-        // A copy left unsent: it is sent first, never wiped by this opening.
+        // An existing copy is recovered under the reaping lock before another start.
         if let Some(mark) = inspect_marker(&work).context(UNREADABLE_MARKER)? {
             if mark.home != home || mark.id != id || !mark.at(&work) {
                 bail!("the existing session copy does not match this profile");
             }
+            let refusal = if !mark.home.mine && mark.owner.is_none() { LOCAL_RECOVERY } else { BUSY };
             if let Some(lock) = take_reaping(&work) {
-                let Some(m) = same_marker(&work, &mark) else { bail!("{BUSY}") };
+                let Some(m) = same_marker(&work, &mark) else { bail!("{refusal}") };
                 let left = Session::adopt(m, work, lock);
                 all.push(left.clone());
                 drop(all);
@@ -511,7 +533,12 @@ impl Session {
                     left.close_orphan(None).await;
                 });
             }
-            bail!("{BUSY}");
+            bail!("{refusal}");
+        }
+        // An outside reaper may have sealed the copy after the first check.
+        // Let it finish moving the copy before a new start clears this path.
+        if may_exist(&retained) {
+            bail!("{LOCAL_RECOVERY}");
         }
         let dir = Materialized::fresh(work.clone())?;
         let s = Arc::new(Session {
@@ -871,6 +898,8 @@ impl Session {
             st.end.unwrap_or(End::Upload)
         };
         let outcome = match end {
+            // The current membership has no authority over a legacy copy.
+            _ if self.is_unverified() => Outcome::Unverified,
             End::Upload => match self.recovery_outcome() {
                 Some(outcome) => outcome,
                 None => self.send_back(by).await,
@@ -1516,8 +1545,12 @@ impl Session {
         }
     }
 
+    fn is_unverified(&self) -> bool {
+        !self.home.mine && self.owner.is_none()
+    }
+
     fn recovery_outcome(&self) -> Option<Outcome> {
-        if !self.home.mine && self.owner.is_none() {
+        if self.is_unverified() {
             return Some(Outcome::Unverified);
         }
         match self.stored_team_end() {

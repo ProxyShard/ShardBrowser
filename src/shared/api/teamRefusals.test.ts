@@ -65,6 +65,7 @@ test("the refusals of steps 5 to 10 are the backend's words, and the app says ea
   assert.equal(TEAM_REFUSALS.switchWhileMoving, rustConst(mod, "SWITCH_WHILE_MOVING"));
   assert.equal(TEAM_REFUSALS.launchWhileSwitching, rustConst(mod, "LAUNCH_WHILE_SWITCHING"));
   assert.equal(TEAM_REFUSALS.busy, rustConst(open, "BUSY"));
+  assert.equal(TEAM_REFUSALS.localRecovery, rustConst(open, "LOCAL_RECOVERY"));
   assert.equal(TEAM_REFUSALS.stillOpen, rustConst(open, "STILL_OPEN"));
   assert.ok(open.includes(`"${TEAM_REFUSALS.guardFailed("{e}")}"`), "the guard's refusal moved");
   const error = rust("space/error.rs");

@@ -24,6 +24,7 @@ test("each warning is the backend's own format", () => {
     clockAhead: TEAM_WARNINGS.clockAhead("{}", "{}"),
     extensionsMissing: TEAM_WARNINGS.extensionsMissing("{name}", "{left}"),
     quitting: TEAM_WARNINGS.quitting,
+    localSessionKept: TEAM_WARNINGS.localSessionKept,
     withdrew: TEAM_WARNINGS.withdrew("{name}"),
     replaced: TEAM_WARNINGS.replaced("{name}"),
     permission: TEAM_WARNINGS.permission("{why}"),

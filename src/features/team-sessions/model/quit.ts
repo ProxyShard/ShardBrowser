@@ -19,8 +19,11 @@ export async function confirmOpenSessions(): Promise<boolean> {
   };
   const ok = await confirmModal({
     title: t("quitSessions.title"),
-    message: open.length === 1 ? t("quitSessions.messageOne") : t("quitSessions.messageMany"),
-    items: open.map((s) => ({ label: s.name, note: note(s) })),
+    message: open.some((s) => s.local_only) ? t("quitSessions.messageLocalRecovery")
+      : open.length === 1 ? t("quitSessions.messageOne") : t("quitSessions.messageMany"),
+    items: open.map((s) => s.local_only
+      ? { label: t("quitSessions.localRecovery"), note: t("quitSessions.localRecoveryDetail") }
+      : { label: s.name, note: note(s) }),
     confirmLabel: t("quitSessions.confirm"),
   });
   return ok === true;

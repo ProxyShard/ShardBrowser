@@ -22,6 +22,7 @@ export const TEAM_WARNINGS = {
     `${name} started without ${n} of its extensions: the team server did not give them to this launcher.`,
   /** Quit waits for the open team and synced profiles, and seals the protected ones (lib.rs exit_app). */
   quitting: "Saving the team, synced and protected profiles open here before quitting…",
+  localSessionKept: "A team session from an older version was kept locally because its original membership could not be verified.",
   withdrew: (team: string) => `${team} withdrew this launcher's access.`,
   replaced: (team: string) => `${team} replaced this launcher's invite: paste the new one from the team's admin.`,
   permission: (why: string) => `The team's permission did not check out: ${why}`,

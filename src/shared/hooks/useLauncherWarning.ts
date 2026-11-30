@@ -38,6 +38,7 @@ const KNOWN: ReadonlyArray<readonly [RegExp, Say | null]> = [
   [warningRe(TEAM_WARNINGS.closesSoon), (m) => warn(t("launcherWarning.closesSoonTitle"), t("launcherWarning.closesSoonDetail", { name: m[1], n: m[2] }))],
   [warningRe(TEAM_WARNINGS.tooBig), (m) => warn(t("launcherWarning.tooBigTitle", { name: m[1] }), t("launcherWarning.tooBigDetail", { n: m[2] }))],
   [warningRe(TEAM_WARNINGS.quitting), () => toast.info(t("launcherWarning.quitting"))],
+  [warningRe(TEAM_WARNINGS.localSessionKept), () => warn(t("launcherWarning.localSessionKeptTitle"), t("launcherWarning.localSessionKeptDetail"))],
   // The team itself (live.rs, admin.rs).
   [warningRe(TEAM_WARNINGS.withdrew), (m) => warn(
     named(m[1]) ? t("launcherWarning.withdrewTitle", { team: m[1] }) : t("launcherWarning.withdrewTitleUnnamed"),

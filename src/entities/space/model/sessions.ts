@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 /** A team or synced profile open on this device (open.rs `Listed`). `mine`: the person's
  *  own synced profile, whose `team_id` is the sync server's, not a joined team's. */
-export type OpenSession = { team_id: string; profile_id: string; name: string; mine: boolean };
+export type OpenSession = { team_id: string; profile_id: string; name: string; mine: boolean; local_only?: boolean };
 
 /** What became of a team profile's session when it closed (open.rs `Outcome`). */
 export type SessionOutcome = "saved" | "stale" | "not_saved" | "discarded" | "kept";

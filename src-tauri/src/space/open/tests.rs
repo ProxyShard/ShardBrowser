@@ -393,6 +393,45 @@ async fn a_legacy_team_copy_is_preserved_outside_automatic_recovery() {
 }
 
 #[tokio::test]
+async fn a_start_defers_while_a_legacy_team_copy_is_kept_locally() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let copy = t.copy(&id);
+    let data = Path::new("udd/Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(copy.join(data).parent().unwrap()).unwrap();
+    fs::write(copy.join(data), b"legacy start data").unwrap();
+    let marker = Marker {
+        home: Home::team(&t.team_id), owner: None, id: id.clone(), name: "Previous member’s profile".into(),
+        base: Some(0), nonce: "legacy-start".into(), own: None, browser: None,
+    };
+    fs::write(copy.join(MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+
+    // An existing reaper can hold the copy while Start sees its old marker.
+    let lock = take_reaping(&copy).unwrap();
+    let err = open_team(&t.team_id, &start, false).await.err().unwrap();
+    assert_eq!(err.to_string(), LOCAL_RECOVERY);
+    drop(lock);
+
+    let err = open_team(&t.team_id, &start, false).await.err().unwrap();
+    assert_eq!(err.to_string(), LOCAL_RECOVERY);
+    let pending = listed();
+    let legacy = pending.iter().find(|s| s.local_only).unwrap();
+    assert!(legacy.team_id.is_empty() && legacy.profile_id.is_empty() && legacy.name.is_empty());
+    assert_eq!(Session::claim(marker.home.clone(), &id, "Current profile", false, None).err().unwrap().to_string(), LOCAL_RECOVERY);
+    find(&marker.home, &id).unwrap().ask(End::Discard);
+
+    until("the legacy copy set aside", Duration::from_secs(10), || !outcomes(&id).is_empty()).await;
+    assert_eq!(outcomes(&id), [Outcome::Unverified]);
+    assert_eq!(t.session_rev(&id).await, 0);
+    let saved = fs::read_dir(root().unwrap().join(UNVERIFIED)).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read(saved.join(data)).unwrap(), b"legacy start data");
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    assert_eq!(opened.hand.finish().await, Outcome::Saved(1));
+}
+
+#[tokio::test]
 async fn a_damaged_team_session_marker_does_not_erase_the_browser_data() {
     let t = Team::new(&everything()).await;
     let id = t.profile().await;
