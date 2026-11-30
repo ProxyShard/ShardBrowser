@@ -126,9 +126,11 @@ impl Hub {
             }
         };
         if drop_it {
-            // Nobody is listening any more; forget the entry rather than
-            // keeping a channel per member who ever connected.
-            self.inner.write().await.remove(member_id);
+            // A reconnect may have subscribed between the two locks.
+            let mut g = self.inner.write().await;
+            if g.get(member_id).is_some_and(|tx| tx.receiver_count() == 0) {
+                g.remove(member_id);
+            }
         }
     }
 
@@ -153,6 +155,9 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::{poll_fn, Future};
+    use std::pin::pin;
+    use std::task::Poll;
 
     #[tokio::test]
     async fn a_member_hears_their_own_change_and_not_someone_elses() {
@@ -248,5 +253,29 @@ mod tests {
         drop(rx);
         hub.send_to("m-left", Event::Revoked).await;
         assert_eq!(hub.listener_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_keeps_hearing_news_while_an_empty_channel_is_cleaned_up() {
+        let hub = Hub::new();
+        drop(hub.subscribe("m-vera").await);
+
+        // Queue the send's read, then the reconnect's write. The send sees no
+        // listeners, and its cleanup write runs after the earlier reconnect.
+        let held = hub.inner.write().await;
+        let mut sending = pin!(hub.send_to("m-vera", Event::TokenReplaced));
+        let mut reconnecting = pin!(hub.subscribe("m-vera"));
+        poll_fn(|cx| {
+            assert!(sending.as_mut().poll(cx).is_pending());
+            assert!(reconnecting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        let ((), mut reconnected) = tokio::join!(sending, reconnecting);
+
+        let next = Event::GrantsChanged { epoch: 4 };
+        hub.send_to("m-vera", next.clone()).await;
+        assert_eq!(reconnected.try_recv().expect("notification after reconnect"), next);
     }
 }
