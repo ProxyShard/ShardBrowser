@@ -45,6 +45,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const CONFIG_ENTRIES: &[&str] = &[
     "proxies.json",
     "proxies-history.json",
+    "proxy-rotation.json",
+    "proxy-subscriptions.json",
+    "proxy-subscriptions.json.tmp",
     "bookmarks.json",
     "tags.json",
     "tags.json.tmp",
@@ -1257,6 +1260,7 @@ async fn stop_everything() -> Result<()> {
             }
         }
         if running.is_empty() && runs == 0 {
+            crate::vless::shutdown_all();
             return Ok(());
         }
         if Instant::now() >= deadline {

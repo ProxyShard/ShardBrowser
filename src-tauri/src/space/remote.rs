@@ -195,6 +195,7 @@ fn kind(raw: &str) -> Option<ProxyKind> {
         "socks5" => Some(ProxyKind::Socks5),
         "http" => Some(ProxyKind::Http),
         "https" => Some(ProxyKind::Https),
+        "vless" => Some(ProxyKind::Vless),
         _ => None,
     }
 }
@@ -218,6 +219,8 @@ pub fn proxy(row: &ProxyRow, login: Option<&str>) -> ProxyEntry {
         password: String::new(),
         country: String::new(),
         notes: String::new(),
+        vless: None,
+        subscription_id: None,
     });
     e.id = row.id.clone();
     e.name = row.name.clone();

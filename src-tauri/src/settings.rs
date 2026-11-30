@@ -8,6 +8,9 @@ use std::sync::Mutex;
 pub struct Settings {
     /// Absolute path to the ShardX executable.
     pub browser_path: Option<String>,
+    /// Optional path to a custom Xray-core executable for VLESS proxies.
+    #[serde(default)]
+    pub xray_path: Option<String>,
     /// Theme: "dark" (default) or "light".
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -108,6 +111,7 @@ static LOAD_ERROR: Mutex<Option<String>> = Mutex::new(None);
 fn defaults() -> Settings {
     Settings {
         browser_path: None,
+        xray_path: None,
         theme: default_theme(),
         geo_checker: Some("ip-api.com".into()),
         geo_custom_url: None,

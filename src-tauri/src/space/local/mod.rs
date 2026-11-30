@@ -10,6 +10,7 @@ pub(in crate::space) mod profile;
 pub(in crate::space) mod protect;
 pub(in crate::space) mod proxy;
 pub(in crate::space) mod seal;
+pub(in crate::space) mod subscriptions;
 pub(in crate::space) mod tags;
 pub(in crate::space) mod templates;
 pub(in crate::space) mod trash;

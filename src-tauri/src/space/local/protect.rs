@@ -187,7 +187,10 @@ pub(in crate::space) fn save_full(full: &StoredProfile, key: &DataKey) -> Result
     next.meta.last_launched_at = existing.meta.last_launched_at.clone();
     next.meta.total_runtime_ms = existing.meta.total_runtime_ms;
     let before = full_of(&existing, key)?;
-    next.meta.rev = if before.config == next.config && before.meta.proxy_id == next.meta.proxy_id {
+    next.meta.rev = if before.config == next.config
+        && before.meta.proxy_id == next.meta.proxy_id
+        && before.meta.inline_proxy == next.meta.inline_proxy
+    {
         existing.meta.rev
     } else {
         existing.meta.rev.wrapping_add(1)

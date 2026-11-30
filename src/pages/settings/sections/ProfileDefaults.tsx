@@ -1,6 +1,9 @@
-import { Input, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
+import { useEffect, useState } from "react";
+import { Button, Input, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
+import { vlessEnsure, vlessStatus, type VlessStatus } from "../../../entities/proxy";
 import { useT } from "../../../shared/i18n";
 import { riskyLaunchArgs, type LaunchArgRisk } from "../../../shared/lib/launchArgs";
+import { toast } from "../../../shared/model/toast";
 import { SelectField } from "../../../shared/ui/SelectField";
 import { SettingRow, SettingsGroup, type SettingsProps } from "../SettingRow";
 
@@ -33,6 +36,7 @@ export function ProfileDefaultsSection({ s, setS, p, setP }: SettingsProps) {
       <ProbeField id="geo-custom" field="geo_custom_url" kind="url" title={t("settings.geoCustomTitle")} help={t("settings.geoCustomHelp")} placeholder="https://ipinfo.io/json" s={s} setS={setS} />
       <ProbeField id="probe-host" field="probe_host" kind="host" title={t("settings.probeHostTitle")} help={t("settings.probeHostHelp")} placeholder="example.com:443" s={s} setS={setS} />
       <ProbeField id="stun-server" field="stun_server" kind="host" title={t("settings.stunServerTitle")} help={t("settings.stunServerHelp")} placeholder="stun.l.google.com:19302" s={s} setS={setS} />
+      <XrayRow s={s} setS={setS} />
       <ChangeIpKeyField s={s} setS={setS} />
       <SettingRow
         id="screen"
@@ -191,6 +195,70 @@ function ChangeIpKeyField({ s, setS }: Pick<SettingsProps, "s" | "setS">) {
               if (key) setS({ ...s, change_ip_hotkey: key });
             }}
           />
+        </div>
+      )}
+    />
+  );
+}
+
+/// Managed or custom Xray-core binary used for VLESS proxies.
+function XrayRow({ s, setS }: Pick<SettingsProps, "s" | "setS">) {
+  const t = useT();
+  const [st, setSt] = useState<VlessStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void vlessStatus(s.xray_path ?? "").then((r) => { if (alive) setSt(r); }, () => {});
+    }, 250);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [s.xray_path]);
+  const install = async () => {
+    setBusy(true);
+    try {
+      const next = await vlessEnsure();
+      setSt(next);
+      toast.ok(t("settings.xrayToastInstalled"), { detail: next.version || next.path || undefined });
+    } catch (e) {
+      toast.fail({ title: t("settings.xrayInstallFailed"), detail: e });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const missingCustom = st && !st.installed && !!st.path;
+  const help = st?.installed
+    ? t("settings.xrayInstalled", { version: st.version || st.path || "VLESS" })
+    : missingCustom
+      ? t("settings.xrayMissingPath", { path: st.path! })
+      : t("settings.xrayHelp");
+  return (
+    <SettingRow
+      id="xray-path"
+      title={t("settings.xrayTitle")}
+      help={help}
+      control={({ labelId, helpId }) => (
+        <div className="flex w-[240px] items-center gap-1.5">
+          <Input
+            aria-labelledby={labelId}
+            aria-describedby={helpId}
+            inputSize="xsmall"
+            className="mono min-w-0 flex-1"
+            spellCheck={false}
+            error={missingCustom ? t("settings.xrayMissingPathShort") : undefined}
+            value={s.xray_path ?? ""}
+            placeholder={t("settings.xrayPlaceholder")}
+            onChange={(e) => setS({ ...s, xray_path: e.target.value.trim() === "" ? null : e.target.value })}
+          />
+          <Button
+            variant="neutral"
+            mode="stroke"
+            size="xsmall"
+            isLoading={busy}
+            disabled={busy}
+            onClick={() => void install()}
+          >
+            {busy ? t("settings.xrayInstalling") : st?.installed ? t("settings.xrayReady") : t("settings.xrayInstall")}
+          </Button>
         </div>
       )}
     />

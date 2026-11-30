@@ -10,7 +10,7 @@ import type { MockSync } from "./syncServer";
 import type { SpaceData } from "./spaces";
 import type { ProfileSync } from "../../entities/sync/model/types";
 import type { ProfileMeta } from "../../entities/profile/model/types";
-import type { ProxyEntry, ProxyTestSnapshot } from "../../entities/proxy/model/types";
+import type { ProxyEntry, ProxySubscription, ProxyTestSnapshot } from "../../entities/proxy/model/types";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
 import type { ExtensionEntry, ExtensionUpdate } from "../../entities/extension/model/types";
 import type { Bookmark } from "../../entities/bookmark/model/types";
@@ -20,7 +20,7 @@ import type { ModuleInfo, Project } from "../../entities/automation/model/types"
 import type { PsOrder, PsProduct, PsActiveProxy } from "../../entities/proxyshard/model/types";
 
 /** Bump when the seed changes shape so stale localStorage state is dropped. */
-export const SEED_VERSION = 7;
+export const SEED_VERSION = 8;
 
 export const DEFAULT_BLOCKED_PORTS = [3389, 5900, 5901, 5800, 7070, 6568, 5938, 1080, 8080, 3128, 3030];
 
@@ -90,6 +90,7 @@ export type MockState = {
   /** Insertion order, which is what profile_list returns. */
   order: string[];
   proxies: ProxyEntry[];
+  subscriptions?: ProxySubscription[];
   snapshots: Record<string, ProxyTestSnapshot[]>;
   /** #162: change-IP links by proxy id, outside the proxies as in the backend. */
   rotation?: Record<string, string>;
@@ -345,7 +346,176 @@ const PROXIES: ProxyEntry[] = [
   // below, so `proxyStatus` sees no history at all — the one seed proxy
   // whose Test result is genuinely "Not tested", not just "failed".
   { id: "px-new", name: "New DC Warsaw", kind: "socks5", host: "192.0.2.44", port: 1080, username: "shard", password: "mock-pass-7", country: "PL", notes: "Not tested yet" },
+  {
+    id: "px-vless-1",
+    name: "VLESS REALITY Amsterdam",
+    kind: "vless",
+    host: "198.51.100.77",
+    port: 443,
+    username: "11111111-2222-3333-4444-555555555555",
+    password: "",
+    country: "NL",
+    notes: "Demo VLESS REALITY + Vision node",
+    vless: {
+      encryption: "none",
+      flow: "xtls-rprx-vision",
+      network: "tcp",
+      security: "reality",
+      sni: "www.cloudflare.com",
+      fingerprint: "chrome",
+      public_key: "mA1-2b3C4d5E6f7G8h9I0j1K2l3M4n5O6p7Q8r9S0tU",
+      short_id: "a1b2",
+      spider_x: "/",
+    },
+  },
 ];
+
+const DEMO_SUB_ID = "sub-shardnet";
+
+const SUB_PROXIES: ProxyEntry[] = [
+  {
+    id: "px-sub-nl-1",
+    name: "🇳🇱 Amsterdam 10G REALITY",
+    kind: "vless",
+    host: "nl1.shardnet.example",
+    port: 443,
+    username: "22222222-1111-4444-8888-111111111101",
+    password: "",
+    country: "NL",
+    notes: "",
+    subscription_id: DEMO_SUB_ID,
+    vless: {
+      encryption: "none",
+      flow: "xtls-rprx-vision",
+      network: "tcp",
+      security: "reality",
+      sni: "www.microsoft.com",
+      fingerprint: "chrome",
+      public_key: "demoPubKeyNL10G9x8y7z6w5v4u3t2s1r0q9p8o7n6m5",
+      short_id: "c4d2",
+      spider_x: "/",
+    },
+  },
+  {
+    id: "px-sub-de-1",
+    name: "🇩🇪 Frankfurt LTE Auto",
+    kind: "vless",
+    host: "de1.shardnet.example",
+    port: 443,
+    username: "22222222-1111-4444-8888-111111111102",
+    password: "",
+    country: "DE",
+    notes: "",
+    subscription_id: DEMO_SUB_ID,
+    vless: {
+      encryption: "none",
+      flow: "xtls-rprx-vision",
+      network: "tcp",
+      security: "reality",
+      sni: "www.apple.com",
+      fingerprint: "chrome",
+      public_key: "demoPubKeyDElte8x7y6z5w4v3u2t1s0r9q8p7o6n5m4",
+      short_id: "91ab",
+      spider_x: "/",
+    },
+  },
+  {
+    id: "px-sub-se-1",
+    name: "🇸🇪 Stockholm REALITY",
+    kind: "vless",
+    host: "se1.shardnet.example",
+    port: 443,
+    username: "22222222-1111-4444-8888-111111111103",
+    password: "",
+    country: "SE",
+    notes: "",
+    subscription_id: DEMO_SUB_ID,
+    vless: {
+      encryption: "none",
+      flow: "xtls-rprx-vision",
+      network: "tcp",
+      security: "reality",
+      sni: "aws.amazon.com",
+      fingerprint: "firefox",
+      public_key: "demoPubKeySE4437x6y5z4w3v2u1t0s9r8q7p6o5n4m3",
+      short_id: "7f01",
+      spider_x: "/",
+    },
+  },
+  {
+    id: "px-sub-sg-1",
+    name: "🇸🇬 Singapore XHTTP",
+    kind: "vless",
+    host: "sg1.shardnet.example",
+    port: 443,
+    username: "22222222-1111-4444-8888-111111111104",
+    password: "",
+    country: "SG",
+    notes: "",
+    subscription_id: DEMO_SUB_ID,
+    vless: {
+      encryption: "none",
+      flow: "",
+      network: "xhttp",
+      security: "reality",
+      sni: "www.cloudflare.com",
+      fingerprint: "chrome",
+      public_key: "demoPubKeySGxhttp6y5z4w3v2u1t0s9r8q7p6o5n4m2",
+      short_id: "3e19",
+      path: "/stream",
+    },
+  },
+  {
+    id: "px-sub-us-1",
+    name: "🇺🇸 Ashburn Vision",
+    kind: "vless",
+    host: "us1.shardnet.example",
+    port: 443,
+    username: "22222222-1111-4444-8888-111111111105",
+    password: "",
+    country: "US",
+    notes: "",
+    subscription_id: DEMO_SUB_ID,
+    vless: {
+      encryption: "none",
+      flow: "xtls-rprx-vision",
+      network: "tcp",
+      security: "reality",
+      sni: "www.bing.com",
+      fingerprint: "chrome",
+      public_key: "demoPubKeyUSvision5z4w3v2u1t0s9r8q7p6o5n4m1",
+      short_id: "8c04",
+      spider_x: "/",
+    },
+  },
+];
+
+function demoSubscriptions(): ProxySubscription[] {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  return [
+    {
+      id: DEMO_SUB_ID,
+      url: "https://sub.shardx.example/v1/demo-token",
+      name: "ShardNet Global",
+      name_override: false,
+      auto_update: true,
+      update_interval_hours: 3,
+      upload_bytes: 1_480_000_000,
+      download_bytes: 142_600_000_000,
+      total_bytes: 536_870_912_000,
+      expire_at: nowSecs + 42 * 86_400,
+      web_page_url: "https://shardx.com",
+      support_url: "https://shardx.com/support",
+      announce:
+        "European VLESS REALITY relays upgraded to 10 Gbps.\nAuto-routing is active for NL, DE, SE, SG and US nodes.",
+      announce_url: "https://shardx.com/status",
+      node_count: SUB_PROXIES.length,
+      skipped_count: 2,
+      last_updated: `@${nowSecs - 12 * 60}`,
+      last_error: null,
+    },
+  ];
+}
 
 function snapshot(p: ProxyEntry, minutesAgo: number, ok = true): ProxyTestSnapshot {
   const geo: Record<string, [string, string, string, string, string, number, number]> = {
@@ -354,6 +524,8 @@ function snapshot(p: ProxyEntry, minutesAgo: number, ok = true): ProxyTestSnapsh
     JP: ["Japan", "Tokyo", "Tokyo", "NTT Communications", "Asia/Tokyo", 35.6762, 139.6503],
     GB: ["United Kingdom", "England", "Manchester", "EE Limited", "Europe/London", 53.4808, -2.2426],
     NL: ["Netherlands", "North Holland", "Amsterdam", "WorldStream", "Europe/Amsterdam", 52.3676, 4.9041],
+    SE: ["Sweden", "Stockholm", "Stockholm", "Bahnhof AB", "Europe/Stockholm", 59.3293, 18.0686],
+    SG: ["Singapore", "Central Singapore", "Singapore", "M1 Fiber", "Asia/Singapore", 1.3521, 103.8198],
   };
   const g = geo[p.country] ?? geo.US;
   const t = `@${Math.floor((Date.now() - minutesAgo * 60_000) / 1000)}`;
@@ -371,8 +543,8 @@ function snapshot(p: ProxyEntry, minutesAgo: number, ok = true): ProxyTestSnapsh
     latitude: ok ? g[5] : 0,
     longitude: ok ? g[6] : 0,
     tcp_ms: ok ? 38 + base * 2 : null,
-    udp_ms: ok && p.kind === "socks5" && /proxyshard|shardx\./.test(p.host) ? 52 + base * 2 : null,
-    udp_error: ok && !(p.kind === "socks5" && /proxyshard|shardx\./.test(p.host)) ? "SOCKS5 UDP ASSOCIATE refused" : null,
+    udp_ms: ok && (p.kind === "vless" || (p.kind === "socks5" && /proxyshard|shardx\./.test(p.host))) ? 52 + base * 2 : null,
+    udp_error: ok && !(p.kind === "vless" || (p.kind === "socks5" && /proxyshard|shardx\./.test(p.host))) ? "SOCKS5 UDP ASSOCIATE refused" : null,
     geo_error: ok ? null : "connect timed out after 8000 ms",
     provider: "ip-api.com",
   };
@@ -681,7 +853,8 @@ export function seed(): MockState {
     if (s.running) running[s.id] = { pid: pid++, started: Date.now() - (s.id === "a78a0eea" ? 2 * 3600_000 + 14 * 60_000 : 27 * 60_000) };
   }
   const snapshots: Record<string, ProxyTestSnapshot[]> = {};
-  for (const p of empty ? [] : PROXIES) {
+  const allProxies = empty ? [] : [...PROXIES, ...SUB_PROXIES];
+  for (const p of allProxies) {
     if (p.id === "px-dead") snapshots[p.id] = [snapshot(p, 14 * 24 * 60, true), snapshot(p, 35, false)];
     else if (p.id === "px-new") continue;
     else snapshots[p.id] = [snapshot(p, 3 * 24 * 60), snapshot(p, 26 * 60), snapshot(p, 12)];
@@ -690,7 +863,8 @@ export function seed(): MockState {
     version: SEED_VERSION,
     profiles,
     order,
-    proxies: empty ? [] : [...PROXIES.map((p) => ({ ...p })), ...extraProxies()],
+    proxies: empty ? [] : [...PROXIES.map((p) => ({ ...p })), ...SUB_PROXIES.map((p) => ({ ...p })), ...extraProxies()],
+    subscriptions: empty ? [] : demoSubscriptions(),
     snapshots,
     fingerprints,
     extensions: empty ? [] : EXTENSIONS.map((e) => ({ ...e })),

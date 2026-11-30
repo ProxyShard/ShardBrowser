@@ -1,13 +1,15 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { Badge, Button, Checkbox, IconButton, Modal, Select, Textarea, Tooltip } from "@proxyshard/shardx-ui-kit";
-import { RefreshIcon } from "../../../shared/icons";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, Checkbox, IconButton, Modal, Select, Switch, Textarea, Tooltip } from "@proxyshard/shardx-ui-kit";
+import { GlobeIcon, RefreshIcon } from "../../../shared/icons";
 import { CountryFlag } from "../../../shared/ui/CountryFlag";
+import { Field } from "../../../shared/ui/Field";
 import { ProxyKind } from "../../../shared/ui/ProxyAddress";
 import { WindowedRows } from "../../../shared/ui/WindowedRows";
 import { toast } from "../../../shared/model/toast";
 import { useT } from "../../../shared/i18n";
+import { inTeam } from "../../../entities/space";
 import type { ProxyEntry, BulkRowState } from "../../../entities/proxy";
-import { proxyBulkParse, proxyBulkSave, proxyFullTest, proxyStatus, sameProxy, useProxy } from "../../../entities/proxy";
+import { proxyBulkParse, proxyBulkSave, proxyFullTest, proxyStatus, sameProxy, splitBulkInput, useProxy, vlessSummaryTags } from "../../../entities/proxy";
 
 /// `onClose` gets the id of the proxy saved when it was the only one, for the
 /// page to open in Peek (or not, when the setup checklist opened the importer).
@@ -17,6 +19,9 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
   const [kind, setKind] = useState<ProxyEntry["kind"]>("socks5");
   const [rows, setRows] = useState<BulkRowState[]>([]);
   const [busy, setBusy] = useState(false);
+  const [subName, setSubName] = useState("");
+  const [subAutoUpdate, setSubAutoUpdate] = useState(true);
+  const [pendingSubUrls, setPendingSubUrls] = useState<string[]>([]);
   // A second press while the first is saving would save it again.
   const adding = useRef(false);
   // Closed while Add saved (Esc, the backdrop, Cancel): the proxies are
@@ -24,13 +29,51 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
   const openRef = useRef(open);
   openRef.current = open;
 
+  const detected = useMemo(
+    () => (inTeam() ? { subscriptionUrls: [], proxyText: text } : splitBulkInput(text)),
+    [text],
+  );
+  const hasSub = rows.length === 0 && detected.subscriptionUrls.length > 0;
+  const subOnly = hasSub && !detected.proxyText.trim();
+  const mixedInput = hasSub && detected.proxyText.trim().length > 0;
+
   const parse = async () => {
     if (!text.trim()) { toast.err(t("proxyBulkImporter.nothingToParse")); return; }
+    const source = mixedInput ? detected.proxyText : text;
     try {
-      const parsed = await proxyBulkParse(text, kind);
+      const parsed = await proxyBulkParse(source, kind);
       if (parsed.length === 0) { toast.err(t("proxyBulkImporter.noValidLines")); return; }
+      setPendingSubUrls(mixedInput ? detected.subscriptionUrls : []);
       setRows(parsed.map((e) => ({ entry: e, selected: true, status: "idle" })));
     } catch (e) { toast.fail({ title: t("proxyBulkImporter.previewFailed"), detail: e }); }
+  };
+
+  const addDetectedSubscriptions = async () => {
+    if (adding.current || detected.subscriptionUrls.length === 0) return;
+    adding.current = true;
+    setBusy(true);
+    try {
+      const { addSubscription } = useProxy.getState();
+      const single = detected.subscriptionUrls.length === 1;
+      let anyAdded = false;
+      for (const url of detected.subscriptionUrls) {
+        const res = await addSubscription({
+          url,
+          name: single ? subName.trim() || null : null,
+          autoUpdate: single ? subAutoUpdate : true,
+        });
+        if (res) anyAdded = true;
+      }
+      if (anyAdded && openRef.current) {
+        setText("");
+        setSubName("");
+        setPendingSubUrls([]);
+        onClose();
+      }
+    } finally {
+      adding.current = false;
+      setBusy(false);
+    }
   };
 
   // Test results wait in a buffer and reach the rows once per frame: "Test
@@ -102,6 +145,10 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
     setBusy(true);
     try {
       const n = await proxyBulkSave(entries);
+      for (const url of pendingSubUrls) {
+        await useProxy.getState().addSubscription({ url });
+      }
+      setPendingSubUrls([]);
       await useProxy.getState().reload();
       // The entry keeps the id it was parsed with; one the save skipped (an
       // identical proxy was already there) opens that proxy instead. Never
@@ -140,11 +187,19 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
           {/* Cancel cannot stop a save that has started (Esc and the backdrop close without a Peek). */}
           <Button variant="neutral" mode="stroke" size="xsmall" disabled={busy && rows.length === 0} onClick={() => onClose()}>{t("proxyBulkImporter.cancel")}</Button>
           {rows.length === 0 ? (
-            <Button variant="primary" mode="filled" size="xsmall" disabled={busy} onClick={parse}>
-              {t("proxyBulkImporter.parse")}
-            </Button>
+            subOnly ? (
+              <Button variant="primary" mode="filled" size="xsmall" isLoading={busy} disabled={busy} onClick={() => void addDetectedSubscriptions()}>
+                {detected.subscriptionUrls.length === 1
+                  ? t("proxyBulkImporter.addSubOne")
+                  : t("proxyBulkImporter.addSubMany", { n: detected.subscriptionUrls.length })}
+              </Button>
+            ) : (
+              <Button variant="primary" mode="filled" size="xsmall" disabled={busy} onClick={parse}>
+                {t("proxyBulkImporter.parse")}
+              </Button>
+            )
           ) : (
-            <Button variant="primary" mode="filled" size="xsmall" onClick={saveSelected}>
+            <Button variant="primary" mode="filled" size="xsmall" disabled={busy} onClick={saveSelected}>
               {selCount === 1 ? t("proxyBulkImporter.importCountOne") : t("proxyBulkImporter.importCount", { n: selCount })}
             </Button>
           )}
@@ -154,31 +209,83 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
       <div className="flex min-h-0 flex-col gap-3">
         {rows.length === 0 ? (
           <>
-            <Select
-              label={t("proxyBulkImporter.defaultTypeLabel")}
-              size="xsmall"
-              value={kind}
-              onChange={(v) => setKind(v as ProxyEntry["kind"])}
-              options={[
-                { value: "socks5", label: "SOCKS5" },
-                { value: "http", label: "HTTP" },
-                { value: "https", label: "HTTPS" },
-              ]}
-            />
+            {!subOnly && (
+              <Select
+                label={t("proxyBulkImporter.defaultTypeLabel")}
+                size="xsmall"
+                value={kind}
+                onChange={(v) => setKind(v as ProxyEntry["kind"])}
+                options={[
+                  { value: "socks5", label: "SOCKS5" },
+                  { value: "http", label: "HTTP" },
+                  { value: "https", label: "HTTPS" },
+                  { value: "vless", label: "VLESS" },
+                ]}
+              />
+            )}
             <Textarea
               label={t("proxyBulkImporter.pasteLabel")}
-              rows={12}
+              rows={subOnly ? 6 : 12}
               className="mono"
               value={text}
               onChange={(e) => setText(e.target.value)}
               placeholder={t("proxyBulkImporter.pastePlaceholder")}
             />
-            <p className="m-0 text-secondary text-text-soft-400">
-              {t("proxyBulkImporter.duplicatesNote")}
-            </p>
+            {subOnly && (
+              <div data-sub-detected className="flex flex-col gap-3 rounded-control bg-bg-weak-50 p-3">
+                <div className="flex items-center gap-2 text-ui text-text-strong-950">
+                  <GlobeIcon className="size-3.5 flex-none text-primary-base" />
+                  <span>
+                    {detected.subscriptionUrls.length === 1
+                      ? t("proxyBulkImporter.subDetectedOne")
+                      : t("proxyBulkImporter.subDetectedMany", { n: detected.subscriptionUrls.length })}
+                  </span>
+                </div>
+                {detected.subscriptionUrls.length === 1 && (
+                  <>
+                    <Field
+                      label={t("proxySub.nameLabel")}
+                      placeholder={t("proxySub.namePlaceholder")}
+                      value={subName}
+                      onChange={setSubName}
+                    />
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-ui text-text-strong-950">{t("proxySub.autoUpdateLabel")}</span>
+                        <span className="text-secondary text-text-soft-400">
+                          {t("proxySub.autoUpdateHint")}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={subAutoUpdate}
+                        onChange={setSubAutoUpdate}
+                        aria-label={t("proxySub.autoUpdateLabel")}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            {mixedInput && (
+              <div className="flex items-center gap-2 rounded-control bg-bg-weak-50 px-3 py-2 text-secondary text-text-sub-600">
+                <GlobeIcon className="size-3.5 flex-none text-text-soft-400" />
+                <span>{t("proxyBulkImporter.subDetectedMixed", { n: detected.subscriptionUrls.length })}</span>
+              </div>
+            )}
+            {!subOnly && (
+              <p className="m-0 text-secondary text-text-soft-400">
+                {t("proxyBulkImporter.duplicatesNote")}
+              </p>
+            )}
           </>
         ) : (
           <>
+            {pendingSubUrls.length > 0 && (
+              <div className="flex items-center gap-2 rounded-control bg-bg-weak-50 px-3 py-2 text-secondary text-text-sub-600">
+                <GlobeIcon className="size-3.5 flex-none text-text-soft-400" />
+                <span>{t("proxyBulkImporter.subWillAdd", { n: pendingSubUrls.length })}</span>
+              </div>
+            )}
             <div className="flex items-center gap-3 pb-1.5">
               <Checkbox
                 checked={allSel}
@@ -188,7 +295,7 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
                 }
               />
               <div className="ml-auto flex gap-1.5">
-                <Button variant="neutral" mode="stroke" size="3xsmall" onClick={() => setRows([])}>{t("proxyBulkImporter.back")}</Button>
+                <Button variant="neutral" mode="stroke" size="3xsmall" onClick={() => { setPendingSubUrls([]); setRows([]); }}>{t("proxyBulkImporter.back")}</Button>
                 <Button
                   variant="neutral"
                   mode="stroke"
@@ -255,10 +362,18 @@ const ImportRow = memo(function ImportRow({ r, i, onToggle, onTest }: {
           other type+address pairing uses, not a colored badge —
           type and address stay one look everywhere they show. */}
       <ProxyKind kind={r.entry.kind} />
-      <Tooltip content={`${r.entry.host}:${r.entry.port}${r.entry.username ? " @" + r.entry.username : ""}`}>
+      <Tooltip
+        content={
+          r.entry.kind === "vless"
+            ? `${r.entry.host}:${r.entry.port} (${vlessSummaryTags(r.entry.vless, { plain: t("proxyEditor.vlessPlain") }).join(" / ")})`
+            : `${r.entry.host}:${r.entry.port}${r.entry.username ? " @" + r.entry.username : ""}`
+        }
+      >
         <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-mono text-text-sub-600">
           {r.entry.host}:{r.entry.port}
-          {r.entry.username && <span className="text-text-soft-400">, {r.entry.username}</span>}
+          {r.entry.kind === "vless"
+            ? <span className="text-text-soft-400">, {vlessSummaryTags(r.entry.vless, { plain: t("proxyEditor.vlessPlain") }).join(" / ")}</span>
+            : r.entry.username && <span className="text-text-soft-400">, {r.entry.username}</span>}
         </span>
       </Tooltip>
       <div className="inline-flex items-center justify-end gap-1.5">
@@ -267,7 +382,7 @@ const ImportRow = memo(function ImportRow({ r, i, onToggle, onTest }: {
         {r.status === "ok" && (
           <>
             <Tooltip content={t("proxyBulkImporter.tcpTime", { ms: String(r.tcp_ms) })}><Badge color="success" size="small">{t("proxyBulkImporter.active")}</Badge></Tooltip>
-            {r.entry.kind === "socks5" && r.udp_ms != null && (
+            {(r.entry.kind === "socks5" || r.entry.kind === "vless") && r.udp_ms != null && (
               <Tooltip content={t("proxyBulkImporter.udpRelayWorks", { ms: r.udp_ms })}><Badge color="primary" size="small">UDP</Badge></Tooltip>
             )}
             {r.country && (

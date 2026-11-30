@@ -590,6 +590,7 @@ struct Ready<'a> {
     icon: Option<&'a Path>,
     /// The profile as the engine reads it: no `_meta`, "auto" resolved.
     raw: &'a serde_json::Map<String, serde_json::Value>,
+    proxy_server_arg: Option<&'a str>,
     proxy_udp_ok: bool,
     proxy_public_ip: Option<&'a str>,
     use_real_screen: bool,
@@ -607,13 +608,46 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         let bin = bin.to_path_buf();
         tokio::task::spawn_blocking(move || crate::runtime::engine_loads_extensions_alone(&bin))
     });
+    // Start a local Xray SOCKS5 bridge before probing/launching VLESS profiles.
+    let (effective_proxy, vless_lease) = match input.proxy.as_ref() {
+        Some(p) => {
+            let (resolved, lease) = proxy::resolve_transport(p).await?;
+            check_cancel(&input.profile_id)?;
+            (Some(resolved), lease)
+        }
+        None => (None, None),
+    };
+    let proxy_server_arg = effective_proxy.as_ref().map(|p| p.to_proxy_server_arg());
+    let is_vless = input
+        .proxy
+        .as_ref()
+        .is_some_and(|orig| matches!(orig.kind, proxy::ProxyKind::Vless));
+    let display_host = input
+        .proxy
+        .as_ref()
+        .map(|orig| orig.host.as_str())
+        .or_else(|| effective_proxy.as_ref().map(|p| p.host.as_str()))
+        .unwrap_or("");
+    let display_target = input
+        .proxy
+        .as_ref()
+        .map(|orig| format!("{}:{}", orig.host, orig.port));
+
     // Live UDP probe; QUIC/WebRTC gating uses current capability not stale cache.
-    let proxy_udp_ok = if let Some(p) = input.proxy.as_ref() {
+    let proxy_udp_ok = if let Some(p) = effective_proxy.as_ref() {
         if matches!(p.kind, proxy::ProxyKind::Socks5) {
             match proxy::probe_udp(p).await {
                 Ok(ms) => {
-                    eprintln!("[launcher] UDP relay OK ({ms} ms) for proxy {}", p.host);
+                    eprintln!("[launcher] UDP relay OK ({ms} ms) for proxy {display_host}");
                     true
+                }
+                Err(e) if is_vless => {
+                    // For VLESS, Chromium sends UDP only over loopback to Xray; a failed
+                    // loopback probe definitively means this VLESS bridge cannot carry UDP.
+                    // Never probe direct host STUN here (it leaks host traffic and falsely
+                    // assumes a per-app VPN on censored networks).
+                    eprintln!("[launcher] UDP relay unavailable for VLESS proxy {display_host}: {e}");
+                    false
                 }
                 Err(e) => {
                     // A failed probe does not mean the proxy has no relay. Some
@@ -632,17 +666,15 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
                              launcher is not.",
                         );
                         eprintln!(
-                            "[launcher] UDP probe failed for proxy {} ({e}), and this \
-                             process cannot send UDP at all — leaving UDP enabled",
-                            p.host
+                            "[launcher] UDP probe failed for proxy {display_host} ({e}), and this \
+                             process cannot send UDP at all — leaving UDP enabled"
                         );
                         true
                     } else {
                         let cached = proxy::latest_test(&p.id).and_then(|s| s.udp_ms).is_some();
                         eprintln!(
-                            "[launcher] UDP probe failed for proxy {} ({e}) while this \
-                             process CAN send UDP, so the proxy has no relay; cached={cached}",
-                            p.host
+                            "[launcher] UDP probe failed for proxy {display_host} ({e}) while this \
+                             process CAN send UDP, so the proxy has no relay; cached={cached}"
                         );
                         cached
                     }
@@ -668,7 +700,7 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
 
     // Strip `_meta` wrapper and resolve "auto" sentinels before serialising.
     let mut raw = engine_config(&input.stored);
-    resolve_auto_fields(&mut raw, input.proxy.as_ref()).await;
+    let resolved_geo = resolve_auto_fields(&mut raw, effective_proxy.as_ref(), display_target.as_deref()).await;
     // A version Chrome could not report never reaches the engine, wherever the profile came from.
     crate::settle_platform_version(&mut raw);
     // The proxy probe and the geo lookup are the slow part: a cancel made
@@ -757,8 +789,10 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         Err(e) => eprintln!("[launcher] bookmarks skipped: {e}"),
     }
 
-    // Live geo for ICE-candidate spoofing, cached snapshot as fallback.
-    let proxy_public_ip: Option<String> = if let Some(p) = input.proxy.as_ref() {
+    // Live geo for ICE-candidate spoofing (reuse auto-field geo if available), cached snapshot as fallback.
+    let proxy_public_ip: Option<String> = if let Some(ip) = resolved_geo.and_then(|g| (!g.ip.is_empty()).then_some(g.ip)) {
+        Some(ip)
+    } else if let Some(p) = effective_proxy.as_ref() {
         match proxy::geo_check(p, None).await {
             Ok(g) if !g.ip.is_empty() => Some(g.ip),
             _ => proxy::latest_test(&p.id)
@@ -780,6 +814,7 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
             fp_file: &fp_file,
             icon: icon.as_deref(),
             raw: &raw,
+            proxy_server_arg: proxy_server_arg.as_deref(),
             proxy_udp_ok,
             proxy_public_ip: proxy_public_ip.as_deref(),
             use_real_screen,
@@ -823,7 +858,7 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         Some(_) => process::spawn_tied(cmd).await.context("start the ShardBrowser engine")?,
         None => (cmd.spawn().context("start the ShardBrowser engine")?, process::Tie::default()),
     };
-    let pid = Tracker::shared().track(profile_id.clone(), child, udd.clone(), exit, ext_ids);
+    let pid = Tracker::shared().track(profile_id.clone(), child, udd.clone(), exit, ext_ids, vless_lease);
 
     if let Some(s) = &remote {
         s.spawned(tie, pid);
@@ -972,7 +1007,12 @@ fn command_line(
     }
 
     if let Some(p) = input.proxy.as_ref() {
-        args.push(format!("--proxy-server={}", p.to_proxy_server_arg()));
+        let server_arg = match ready.proxy_server_arg {
+            Some(arg) => arg.to_string(),
+            None if matches!(p.kind, proxy::ProxyKind::Vless) => "socks5://127.0.0.1:0".to_string(),
+            None => p.to_proxy_server_arg(),
+        };
+        args.push(format!("--proxy-server={server_arg}"));
 
         // QUIC: enable only when proxy UDP relay verified; rely on Alt-Svc upgrade path.
         if ready.proxy_udp_ok {
@@ -1124,7 +1164,8 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
 async fn resolve_auto_fields(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
     proxy_opt: Option<&proxy::ProxyEntry>,
-) {
+    display_target: Option<&str>,
+) -> Option<proxy::GeoInfo> {
     let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang_auto = cfg
         .get("navigator")
@@ -1137,7 +1178,7 @@ async fn resolve_auto_fields(
     );
 
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
-        return;
+        return None;
     }
 
     eprintln!(
@@ -1145,7 +1186,10 @@ async fn resolve_auto_fields(
         want_tz_auto,
         want_lang_auto,
         want_geo_auto,
-        proxy_opt.map(|p| format!("{}:{}", p.host, p.port)).unwrap_or_else(|| "(direct)".into()),
+        display_target
+            .map(str::to_string)
+            .or_else(|| proxy_opt.map(|p| format!("{}:{}", p.host, p.port)))
+            .unwrap_or_else(|| "(direct)".into()),
     );
 
     // ---- geo source ----
@@ -1301,6 +1345,7 @@ async fn resolve_auto_fields(
             cfg.remove("geolocation");
         }
     }
+    geo
 }
 
 /// Version string as numbers, so "4.10.2891.0" sorts above "4.9.9999.0".
@@ -1831,6 +1876,7 @@ mod tests {
             fp_file: &fp,
             icon: Some(&icon),
             raw: &raw,
+            proxy_server_arg: None,
             proxy_udp_ok: false,
             proxy_public_ip: None,
             use_real_screen: false,
@@ -1851,6 +1897,7 @@ mod tests {
             fp_file: &fp,
             icon: None,
             raw: &raw,
+            proxy_server_arg: None,
             proxy_udp_ok: false,
             proxy_public_ip: None,
             use_real_screen: false,

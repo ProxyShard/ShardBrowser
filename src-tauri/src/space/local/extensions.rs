@@ -490,13 +490,13 @@ pub(crate) fn store_proxy_chosen() -> bool {
 
 /// A client for `url` through the proxy chosen for the Web Store (#154), never
 /// straight from this computer. A loopback address (tests, a local mirror) goes direct.
-fn store_client(url: &str, ua: &str) -> std::result::Result<reqwest::ClientBuilder, String> {
+async fn store_client(url: &str, ua: &str) -> std::result::Result<(reqwest::ClientBuilder, Option<crate::vless::VlessLease>), String> {
     let builder = reqwest::Client::builder().user_agent(ua);
     let loopback = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| {
         h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
     });
     if loopback {
-        return Ok(builder.no_proxy());
+        return Ok((builder.no_proxy(), None));
     }
     let id = crate::settings::load().ok().and_then(|s| s.store_proxy).filter(|id| !id.trim().is_empty());
     let id = id.ok_or_else(|| NO_STORE_PROXY.to_string())?;
@@ -505,8 +505,9 @@ fn store_client(url: &str, ua: &str) -> std::result::Result<reqwest::ClientBuild
         .map_err(|e| e.to_string())?
         .filter(|p| !p.host.is_empty())
         .ok_or_else(|| "the proxy chosen for the Web Store in Settings was deleted; choose another".to_string())?;
-    let proxy = super::proxy::reqwest_proxy(&entry).map_err(|e| e.to_string())?;
-    Ok(builder.proxy(proxy))
+    let (resolved, lease) = super::proxy::resolve_transport(&entry).await.map_err(|e| e.to_string())?;
+    let proxy = super::proxy::reqwest_proxy(&resolved).map_err(|e| e.to_string())?;
+    Ok((builder.proxy(proxy), lease))
 }
 
 /// `url` streamed into `to`: at most `cap` bytes, given up after `STALL` without
@@ -519,8 +520,10 @@ pub(in crate::space) async fn fetch(
     progress: &(dyn Fn(u64) + Send + Sync),
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let client = store_client(url, ua)
-        .map_err(|e| anyhow::anyhow!(e))?
+    let (builder, _vless_lease) = store_client(url, ua)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let client = builder
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()?;
     let resp = tokio::time::timeout(STALL, client.get(url).send())
@@ -577,7 +580,8 @@ pub(in crate::space) async fn get_small(url: &str, ua: &str, timeout: std::time:
             format!("could not reach the Web Store: {e}")
         }
     };
-    let client = store_client(url, ua)?
+    let (builder, _vless_lease) = store_client(url, ua).await?;
+    let client = builder
         .connect_timeout(std::time::Duration::from_secs(10).min(timeout))
         .timeout(timeout)
         .build()

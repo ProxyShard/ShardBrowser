@@ -94,7 +94,7 @@ async fn a_running_profile_defers_the_swap_and_its_close_lets_it_in() {
     std::fs::create_dir_all(&udd).unwrap();
     let child = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
     let tracker = crate::process::Tracker::shared();
-    tracker.track(profile.clone(), child, udd, crate::process::ExitHook::Local, vec![id.clone()]);
+    tracker.track(profile.clone(), child, udd, crate::process::ExitHook::Local, vec![id.clone()], None);
 
     let out = try_apply(&Tracked, &l.lib, &id, &Ops::quick()).unwrap();
     assert_eq!(out, Outcome::Deferred { profiles: vec![profile.clone()] });
