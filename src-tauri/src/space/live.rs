@@ -191,12 +191,16 @@ async fn connected(
         return end;
     }
     wait.reset();
+    tell_team_trash(client, team_id, tell);
     // What changed while the socket was down was not heard: read it all again.
     super::cache::heard_all(team_id, tell);
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
     let mut heard_at = Instant::now();
+    // The name is not part of the cache and may have changed while disconnected.
+    // Its read must not hold up permission and revocation messages on the socket.
+    let mut name_read = Some(Box::pin(renamed(client, team_id, tell)));
     loop {
         let due = perm::refresh_in(team_id).unwrap_or(Duration::ZERO).max(MIN_REFRESH);
         let renew = tokio::select! {
@@ -210,14 +214,12 @@ async fn connected(
                         perm::held_epoch(team_id).is_none_or(|held| held < epoch)
                     }
                     Heard::Event(LiveEvent::TeamChanged { what }) if what == "team" => {
-                        renamed(client, team_id, tell).await;
+                        name_read = Some(Box::pin(renamed(client, team_id, tell)));
                         false
                     }
                     // Nothing here keeps the trash: the Team page reads it again, for the team in use.
                     Heard::Event(LiveEvent::TeamChanged { what }) if what == "trash" => {
-                        if crate::team::active_team().as_deref() == Some(team_id) {
-                            tell("store-changed", serde_json::json!("team-trash"));
-                        }
+                        tell_team_trash(client, team_id, tell);
                         false
                     }
                     Heard::Event(LiveEvent::TeamChanged { what }) => {
@@ -231,6 +233,10 @@ async fn connected(
                     }
                     Heard::Event(LiveEvent::Other) | Heard::Alive => false,
                 }
+            }
+            _ = async { if let Some(read) = &mut name_read { read.await; } }, if name_read.is_some() => {
+                name_read = None;
+                false
             }
             n = nudges.recv() => match n {
                 None | Some(Nudge::Stop) => return Ended::Stop,
@@ -329,8 +335,17 @@ fn lose(client: &TeamClient, loss: Loss, tell: &Tell) {
     }
 }
 
+fn tell_team_trash(client: &TeamClient, team_id: &str, tell: &Tell) {
+    if crate::team::active_team().as_deref() == Some(team_id) && client.is_current() {
+        tell("store-changed", serde_json::json!("team-trash"));
+    }
+}
+
 /// The team was renamed: the name kept here follows it.
 async fn renamed(client: &TeamClient, team_id: &str, tell: &Tell) {
+    if !client.is_current() {
+        return;
+    }
     let info = match super::admin::team_info(client).await {
         Ok(info) if info.id == team_id => info,
         Ok(_) => return,
@@ -339,6 +354,9 @@ async fn renamed(client: &TeamClient, team_id: &str, tell: &Tell) {
             return;
         }
     };
+    if !client.is_current() {
+        return;
+    }
     match crate::team::rename(team_id, &info.name) {
         Ok(true) => tell_space(tell),
         Ok(false) => {}
@@ -527,6 +545,10 @@ mod tests {
         fn spoken(&self) -> Vec<(String, Value)> {
             let told = self.told.lock().unwrap();
             told.iter().filter(|(e, _)| e != "store-changed" && e != "team-status").cloned().collect()
+        }
+
+        fn trash_changes(&self) -> usize {
+            self.told.lock().unwrap().iter().filter(|(e, p)| e == "store-changed" && p == "team-trash").count()
         }
 
         fn follow(&self) {
@@ -1014,21 +1036,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnecting_refreshes_the_team_name_and_trash() {
+        let t = Joined::new(&[allow(Action::See), allow(Action::Delete)]).await;
+        t.make_profile("p1", "").await;
+        t.follow();
+        until("the first permission", Duration::from_secs(5), || perm::held_epoch(&t.team_id).is_some()).await;
+
+        // Wait for the first socket to close before changing anything on the server.
+        let first = followers().get(&t.team_id).unwrap().clone();
+        assert!(first.send(Nudge::Stop).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), first.closed()).await.expect("the follower stopped");
+        let trash_changes = t.trash_changes();
+
+        t.admin().call(Method::PATCH, "/admin/team", Some(&json!({ "name": "Growth" }))).await.unwrap();
+        t.admin().call(Method::DELETE, "/profiles/p1", None).await.unwrap();
+        let (_, trash) = t.member().call(Method::GET, "/trash", None).await.unwrap();
+        let trash: Value = serde_json::from_slice(&trash).unwrap();
+        assert_eq!(trash[0]["id"], "p1");
+        assert_eq!(t.link().name, "Team");
+        assert_eq!(t.trash_changes(), trash_changes);
+
+        t.follow();
+        until("the name missed while disconnected", Duration::from_secs(5), || t.link().name == "Growth").await;
+        until("the trash refresh after reconnecting", Duration::from_secs(5), || t.trash_changes() > trash_changes).await;
+        t.still_joined();
+    }
+
+    #[tokio::test]
     async fn the_team_page_hears_when_the_trash_changes() {
         let t = Joined::new(&[allow(Action::See), allow(Action::Delete)]).await;
         t.make_profile("p1", "").await;
         t.make_profile("p2", "").await;
         t.follow();
-        until("the first permission", Duration::from_secs(5), || perm::held_epoch(&t.team_id).is_some()).await;
-        let heard = || t.told.lock().unwrap().iter().any(|(e, p)| e == "store-changed" && p == "team-trash");
+        until("the initial trash refresh", Duration::from_secs(5), || t.trash_changes() > 0).await;
+        let trash_changes = t.trash_changes();
         // Followed but not in use (its sync, another team's page): not this page's news.
         team::set_space(Space::Personal).unwrap();
         t.admin().call(Method::DELETE, "/profiles/p2", None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!heard(), "{:?}", t.told.lock().unwrap());
+        assert_eq!(t.trash_changes(), trash_changes, "{:?}", t.told.lock().unwrap());
         team::set_space(Space::Team { team_id: t.team_id.clone() }).unwrap();
         t.admin().call(Method::DELETE, "/profiles/p1", None).await.unwrap();
-        until("the trash news", Duration::from_secs(5), heard).await;
+        until("the trash news", Duration::from_secs(5), || t.trash_changes() > trash_changes).await;
     }
 
     #[test]
