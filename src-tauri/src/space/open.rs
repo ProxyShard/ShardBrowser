@@ -142,6 +142,7 @@ struct Marker {
 }
 
 const MARKER: &str = "open.json";
+const UNREADABLE_MARKER: &str = "The existing browser session was kept because its marker could not be read.";
 const ARCHIVE: &str = "session.zip";
 /// Older copies without ownership evidence are set aside here.
 const UNVERIFIED: &str = ".unverified";
@@ -489,7 +490,7 @@ impl Session {
             bail!("{BUSY}");
         }
         check_copy_path(&work, false)?;
-        if work.join(UNVERIFIED_MARKER).is_file() {
+        if may_exist(&work.join(UNVERIFIED_MARKER)) {
             move_unverified(&work)?;
         }
         // A reaper still closing what a launcher that died left in this folder.
@@ -497,7 +498,7 @@ impl Session {
             bail!("{BUSY}");
         }
         // A copy left unsent: it is sent first, never wiped by this opening.
-        if let Some(mark) = read_marker(&work) {
+        if let Some(mark) = inspect_marker(&work).context(UNREADABLE_MARKER)? {
             if mark.home != home || mark.id != id || !mark.at(&work) {
                 bail!("the existing session copy does not match this profile");
             }
@@ -1212,7 +1213,8 @@ impl Copy {
 
 fn move_unverified(path: &Path) -> Result<()> {
     check_copy_path(path, true)?;
-    if path.join(MARKER).exists() || !path.join(UNVERIFIED_MARKER).is_file() {
+    let retained = fs::symlink_metadata(path.join(UNVERIFIED_MARKER))?.file_type().is_file();
+    if may_exist(&path.join(MARKER)) || !retained {
         bail!("the session is not marked for local retention");
     }
     let held = root()?.join(UNVERIFIED);
@@ -1306,7 +1308,13 @@ pub(super) fn retry_left() -> bool {
 
 /// A copy lives at or under `dir`: marked, or open in this process.
 fn taken(dir: &Path, open: &[Arc<Session>]) -> bool {
-    dir.join(MARKER).exists() || open.iter().any(|s| s.work.starts_with(dir))
+    may_exist(&dir.join(MARKER)) || may_exist(&dir.join(UNVERIFIED_MARKER))
+        || open.iter().any(|s| s.work.starts_with(dir))
+}
+
+/// Only a confirmed missing directory entry permits cleanup.
+fn may_exist(path: &Path) -> bool {
+    !fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Delete all data: whatever is left in `team-open` goes, sent nowhere.
@@ -1380,8 +1388,8 @@ fn sweep_where(pick: impl Fn(&Marker) -> bool, everything: bool) {
                 }
                 continue;
             }
-            match read_marker(&dir) {
-                Some(m) if m.at(&dir) && pick(&m) => {
+            match inspect_marker(&dir) {
+                Ok(Some(m)) if m.at(&dir) && pick(&m) => {
                     // A reaper on it closes it; nothing here does it twice.
                     let mut open = open_now();
                     if find_in(&open, &m.home, &m.id).is_none() {
@@ -1397,18 +1405,21 @@ fn sweep_where(pick: impl Fn(&Marker) -> bool, everything: bool) {
                         }
                     }
                 }
-                Some(_) => {}
-                None if everything => {
-                    if dir.join(UNVERIFIED_MARKER).is_file() {
-                        let _open = open_now();
+                Ok(None) if everything => {
+                    let open = open_now();
+                    if open.iter().any(|s| s.work == dir) || !matches!(inspect_marker(&dir), Ok(None)) {
+                        continue;
+                    }
+                    if may_exist(&dir.join(UNVERIFIED_MARKER)) {
                         if let Err(e) = move_unverified(&dir) {
                             eprintln!("[launcher] {} could not be set aside: {e:#}", dir.display());
                         }
-                    } else {
+                    } else if !may_exist(&dir.join(REAPING)) || take_reaping(&dir).is_some() {
                         wipe(&dir);
                     }
                 }
-                None => {}
+                Err(e) if everything => eprintln!("[launcher] {UNREADABLE_MARKER} {e:#}"),
+                _ => {}
             }
         }
         let _ = fs::remove_dir(h.path());
@@ -1519,7 +1530,21 @@ impl Session {
 }
 
 fn read_marker(dir: &Path) -> Option<Marker> {
-    fs::read(dir.join(MARKER)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    inspect_marker(dir).ok().flatten()
+}
+
+fn inspect_marker(dir: &Path) -> Result<Option<Marker>> {
+    let path = dir.join(MARKER);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result.with_context(|| format!("inspect {}", path.display()))?,
+    };
+    if !meta.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let mark = serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))?;
+    Ok(Some(mark))
 }
 
 fn same_marker(dir: &Path, expected: &Marker) -> Option<Marker> {
@@ -1573,10 +1598,11 @@ pub(super) fn nonce_at(dir: &Path) -> Option<String> {
 
 /// Whether that opening's copy is still there: gone, or made again, it is not.
 pub(super) fn still_there(dir: &Path, nonce: &str) -> bool {
-    match fs::read(dir.join(MARKER)) {
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    match inspect_marker(dir) {
+        Ok(Some(m)) => m.nonce == nonce,
+        Ok(None) => false,
         // Unreadable for a moment: looked at again.
-        Ok(b) => serde_json::from_slice::<Marker>(&b).map_or(true, |m| m.nonce == nonce),
+        Err(_) => true,
     }
 }
 

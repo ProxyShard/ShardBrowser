@@ -393,6 +393,74 @@ async fn a_legacy_team_copy_is_preserved_outside_automatic_recovery() {
 }
 
 #[tokio::test]
+async fn a_damaged_team_session_marker_does_not_erase_the_browser_data() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let copy = t.copy(&id);
+    let data = copy.join("udd/Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, b"local work").unwrap();
+    let damaged = b"{";
+    fs::write(copy.join(MARKER), damaged).unwrap();
+
+    let junk = t.copy("unmarked");
+    fs::create_dir_all(junk.join("udd")).unwrap();
+    sweep();
+    assert!(!junk.exists(), "a genuinely unmarked directory is cleaned");
+    assert!(taken(&copy, &[]), "the delayed wipe respects the damaged marker too");
+    assert!(!reap(copy.clone(), "an-earlier-opening").await);
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let err = open_team(&t.team_id, &start, false).await.err().unwrap();
+    assert_eq!(err.to_string(), UNREADABLE_MARKER);
+    assert_eq!(fs::read(copy.join(MARKER)).unwrap(), damaged);
+    assert_eq!(fs::read(data).unwrap(), b"local work");
+    assert_eq!(t.session_rev(&id).await, 0);
+    assert!(t.row(&id).await["open_on"].is_null());
+}
+
+#[tokio::test]
+async fn an_unreadable_team_session_marker_can_be_recovered_once_restored() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let copy = t.copy(&id);
+    let data = opened.udd.join("Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, b"retained work").unwrap();
+    let archive = copy.join(ARCHIVE);
+    fs::create_dir(&archive).unwrap();
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_)));
+    fs::remove_dir(&archive).unwrap();
+
+    let marker = copy.join(MARKER);
+    let original = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    sweep();
+    let err = open_team(&t.team_id, &start, false).await.err().unwrap();
+    assert_eq!(err.to_string(), UNREADABLE_MARKER);
+    assert!(marker.is_dir());
+    assert_eq!(fs::read(&data).unwrap(), b"retained work");
+    assert_eq!(t.session_rev(&id).await, 0);
+
+    fs::remove_dir(&marker).unwrap();
+    fs::write(&marker, original).unwrap();
+    sweep();
+    until("the restored session recovered", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Saved(1));
+    t.assert_nothing_here(&id);
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let reopened = open_team(&t.team_id, &start, false).await.unwrap();
+    assert_eq!(fs::read(&data).unwrap(), b"retained work");
+    assert_eq!(reopened.hand.finish().await, Outcome::Saved(2));
+}
+
+#[tokio::test]
 async fn a_team_invite_pasted_during_close_still_recovers_the_session() {
     let t = Team::new(&everything()).await;
     let id = t.profile().await;
