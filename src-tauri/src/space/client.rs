@@ -1553,7 +1553,7 @@ mod tests {
         assert!(unused.is_empty(), "no longer talks HTTP, take it off the list: {unused:?}");
         // Inside it, one pool and one way to open a connection: the switch to TLS.
         let ours = std::fs::read_to_string(src.join("space/client.rs")).unwrap();
-        let ours = ours.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let (ours, _) = ours.split_once("\nmod tests {").expect("the client test module");
         let builders = code(ours).filter(|(_, l)| l.contains("Client::builder(")).count();
         assert_eq!(builders, 1, "one place makes team connections: link()");
         let opens = code(ours).filter(|(_, l)| l.contains("TcpStream::connect")).count();
