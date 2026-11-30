@@ -18,6 +18,7 @@ struct Shop {
     /// (path and query, user agent)
     asked: Mutex<Vec<(String, String)>>,
     silent: AtomicBool,
+    disconnect: AtomicBool,
     /// Packages that never come.
     hang: AtomicBool,
 }
@@ -45,6 +46,9 @@ async fn open_shop() -> (Arc<Shop>, String) {
                     .find_map(|l| l.to_ascii_lowercase().starts_with("user-agent:").then(|| l[11..].trim().to_string()))
                     .unwrap_or_default();
                 s.asked.lock().unwrap().push((target.clone(), ua));
+                if s.disconnect.load(Ordering::SeqCst) {
+                    return;
+                }
                 let hang = s.hang.load(Ordering::SeqCst) && target.starts_with("/crx/");
                 if s.silent.load(Ordering::SeqCst) || hang {
                     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -328,7 +332,7 @@ async fn a_package_unlike_what_the_store_said_is_refused() {
 
 /// A check that gets no answer keeps what the last one found.
 #[tokio::test]
-async fn a_silent_store_times_out_and_an_offline_one_changes_nothing() {
+async fn a_silent_store_times_out_and_a_disconnect_changes_nothing() {
     let mut r = Rig::new().await;
     let id = r.add(&[("manifest.json", &m("1.0"))], Some(How::Link));
     r.offer("1.1", &[("manifest.json", &m("1.1"))], ALLOWED);
@@ -338,6 +342,7 @@ async fn a_silent_store_times_out_and_an_offline_one_changes_nothing() {
 
     let checked = load(&r.env.book).last_check_at;
     r.shop.silent.store(true, Ordering::SeqCst);
+    let check_timeout = r.env.check_timeout;
     r.env.check_timeout = Duration::from_millis(300);
     let t = Instant::now();
     let e = check(&r.env).await.unwrap_err();
@@ -346,9 +351,10 @@ async fn a_silent_store_times_out_and_an_offline_one_changes_nothing() {
     assert_eq!(r.view(&id).state, State::Available);
     assert_eq!(r.item(&id).latest, known.latest);
 
-    // Nobody listens there.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    r.env.base = format!("http://127.0.0.1:{port}/service/update2/crx");
+    // The store accepts the request and closes the connection before sending headers.
+    r.shop.silent.store(false, Ordering::SeqCst);
+    r.shop.disconnect.store(true, Ordering::SeqCst);
+    r.env.check_timeout = check_timeout;
     let e = check(&r.env).await.unwrap_err();
     assert!(e.contains("could not reach"), "{e}");
     let u = r.view(&id);
