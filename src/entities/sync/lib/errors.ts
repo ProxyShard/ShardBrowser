@@ -20,6 +20,7 @@ const KNOWN: ReadonlyArray<readonly [RegExp, (m: RegExpExecArray) => string]> = 
   // Why a sync stopped short (SYNC_STOPS), as the status line says it.
   [/\bnone of the synced profiles is on this computer any more\b/i, () => t("sync.errVanished")],
   [/\bon this computer could not be read\b/i, () => t("sync.errUnreadable")],
+  [/^could not move a synced profile to the local trash\b/i, () => t("sync.errTrash")],
 ];
 
 /// A sync refusal in words a person can act on. `own`: the person runs the

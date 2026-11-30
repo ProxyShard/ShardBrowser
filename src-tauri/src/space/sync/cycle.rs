@@ -626,10 +626,9 @@ async fn profiles(c: &TeamClient, rows: &[ProfileRow], p: &mut Patch, told: &mut
                     });
                     told.topics.insert("profiles");
                 } else if r.hash == u.hash {
-                    if let Err(e) = local::trash::move_to_trash(id) {
-                        eprintln!("[sync] {id}: not moved to the trash: {e:#}");
-                        let _ = local::profile::delete(id);
-                    }
+                    local::trash::move_to_trash(id).map_err(|e| {
+                        Stop::Local(format!("could not move a synced profile to the local trash ({id}, {e:#})"))
+                    })?;
                     p.rec("profile", id, None);
                     let id = id.to_string();
                     p.add(move |b| {
