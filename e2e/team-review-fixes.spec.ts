@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openApp, waitForIdle } from "./support/app";
+import { openApp, storedTags, waitForIdle } from "./support/app";
 import { ADMIN_INVITE, MEMBER_INVITE, joinTeam, menu, space, toast } from "./support/team";
 
 // A team's member and admin against the backend as the Rust and the team server judge them
@@ -18,7 +18,7 @@ type M = {
     teamStatus: (s: Record<string, unknown>) => void;
     teamWithdraw: (kind: "revoked" | "replaced") => void;
   };
-  __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+  __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> };
 };
 
 const TEAM: Scope = { kind: "team" };
@@ -291,23 +291,26 @@ test("leaving a team closes its profiles open here, saved to it; a withdrawal cl
 
 test("a queued write goes to the space it was made in, never the one in use after a switch", async ({ page }) => {
   await asMember(page, allow(TEAM, "see", "start", "edit", "create"));
-  // The new tag's write waits on a slow server; the launcher moves to Personal meanwhile.
-  await page.evaluate(() => { (window as unknown as { __shardxMockSlow: Record<string, number> }).__shardxMockSlow = { tag_save: 800 }; });
+  await holdQuickTagWrite(page, "tag_save");
   const etsy = row(page, "tp-shop-1");
   await etsy.click({ button: "right" });
   await item(page, /^Edit tags/).click();
-  await page.getByPlaceholder("Find or create a tag…").fill("Team only");
-  await page.keyboard.press("Enter");
+  const picker = page.getByRole("dialog", { name: "Tags", exact: true });
+  await pickNewQuickTag(picker, "Team only");
+  await waitForQuickTagWrite(page);
   await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
   const asked = await page.evaluate(() => (window as unknown as M).__shardxMock.epoch);
   await page.evaluate(() => (window as unknown as { __shardxMock: { moveSpace: (s: unknown) => void } }).__shardxMock.moveSpace({ kind: "personal" }));
   await expect(space(page)).toHaveText("Personal");
-  // The assign queued behind the save still names the team's edition, so it is refused there.
-  await expect.poll(async () => (await callsOf(page, "tag_assign")).length).toBeGreaterThan(0);
-  for (const w of [...await callsOf(page, "tag_save"), ...await callsOf(page, "tag_assign")]) expect(w.epoch).toBe(asked);
+  // The create carries the team's edition when it reaches the backend.
+  await releaseQuickTagWrite(page);
   await expect(toast(page, "switched to another space before this was saved").first()).toBeVisible();
-  const personal = await page.evaluate(() => (window as unknown as M).__shardxMock.state.tags?.tags ?? []);
-  expect(personal.map((x: { name: string }) => x.name)).not.toContain("Team only");
+  await waitForIdle(page);
+  expect((await callsOf(page, "tag_save")).map((write) => write.epoch)).toEqual([asked]);
+  expect(await callsOf(page, "tag_assign")).toEqual([]);
+  await expect(toast(page, "Tags saved")).toHaveCount(0);
+  expect((await storedTags(page)).tags.map((tag) => tag.name)).not.toContain("Team only");
 });
 
 test("in Russian at 1280 px with Peek open, the row's Start and Peek's name are whole", async ({ page }) => {
@@ -345,4 +348,122 @@ test("the Team page in the personal space leads back to the team this launcher i
   await expect(page.locator("main")).toContainText("You’re in “Shops team”. Switch to it to see what you may do there, or make a team of your own.");
   await page.locator("main").getByRole("button", { name: "Switch to “Shops team”" }).click();
   await expect(space(page)).toHaveText("Shops team");
+});
+
+const QUICK_TAG_PROFILE = "tp-shop-1";
+const QUICK_TAG = { id: "t-quick-review", name: "Needs review", color: "orange" };
+
+async function openQuickTeamTagPicker(page: Page) {
+  await asMember(page, allow(TEAM, "see", "edit", "create"));
+  await page.evaluate((tag) => {
+    const mock = (window as unknown as M).__shardxMock;
+    mock.state.tags = { tags: [tag], by_profile: {} };
+    mock.emit("store-changed", "tags");
+  }, QUICK_TAG);
+  await row(page, QUICK_TAG_PROFILE).click({ button: "right" });
+  await item(page, /^Edit tags/).click();
+  return page.getByRole("dialog", { name: "Tags", exact: true });
+}
+
+type HeldQuickTagWrite = M & {
+  quickTagWriteStarted?: boolean;
+  releaseQuickTagWrite: () => void;
+  __shardxMockFailWith?: Record<string, string>;
+};
+
+async function holdQuickTagWrite(page: Page, command: "tag_assign" | "tag_save", failure?: string) {
+  await page.evaluate(({ command, failure }) => {
+    const w = window as unknown as HeldQuickTagWrite;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    w.quickTagWriteStarted = false;
+    const held = new Promise<void>((resolve) => { w.releaseQuickTagWrite = resolve; });
+    ipc.invoke = async (cmd, args, options) => {
+      if (cmd !== command) return invoke(cmd, args, options);
+      ipc.invoke = invoke;
+      w.quickTagWriteStarted = true;
+      await held;
+      if (failure) w.__shardxMockFailWith = { ...w.__shardxMockFailWith, [command]: failure };
+      return invoke(cmd, args, options);
+    };
+  }, { command, failure });
+}
+
+const waitForQuickTagWrite = (page: Page) =>
+  page.waitForFunction(() => (window as unknown as HeldQuickTagWrite).quickTagWriteStarted);
+const releaseQuickTagWrite = (page: Page) =>
+  page.evaluate(() => (window as unknown as HeldQuickTagWrite).releaseQuickTagWrite());
+
+async function pickNewQuickTag(picker: ReturnType<Page["getByRole"]>, name: string) {
+  await picker.getByRole("combobox", { name: "Find or create a tag" }).fill(name);
+  await picker.getByRole("option", { name: `Create “${name}”`, exact: true }).click();
+}
+
+for (const outcome of ["accepted", "rejected"] as const) {
+  test(`quick team tag save waits for the server when the assignment is ${outcome}`, async ({ page }) => {
+    const picker = await openQuickTeamTagPicker(page);
+    const option = picker.getByRole("option", { name: QUICK_TAG.name, exact: true });
+    await expect(option).toHaveAttribute("aria-selected", "false");
+    await holdQuickTagWrite(page, "tag_assign", outcome === "rejected" ? "the team server did not answer" : undefined);
+
+    await option.click();
+    await expect(option).toHaveAttribute("aria-selected", "true");
+    await waitForQuickTagWrite(page);
+    const saved = toast(page, "Tags saved");
+    await expect(saved).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(picker).toHaveCount(0);
+    await expect(saved).toHaveCount(0);
+    expect((await storedTags(page)).by_profile[QUICK_TAG_PROFILE] ?? []).toEqual([]);
+
+    await releaseQuickTagWrite(page);
+    if (outcome === "accepted") {
+      await expect(saved).toHaveCount(1);
+      expect((await storedTags(page)).by_profile[QUICK_TAG_PROFILE]).toEqual([QUICK_TAG.id]);
+    } else {
+      await expect(toast(page, "Couldn’t save tags")).toContainText("The team server isn’t answering. Try again once it’s back.");
+      await row(page, QUICK_TAG_PROFILE).click({ button: "right" });
+      await item(page, /^Edit tags/).click();
+      await expect(option).toHaveAttribute("aria-selected", "false");
+      await expect(saved).toHaveCount(0);
+      expect((await storedTags(page)).by_profile[QUICK_TAG_PROFILE] ?? []).toEqual([]);
+    }
+  });
+}
+
+test("a rejected quick team tag creation does not try to assign the tag", async ({ page }) => {
+  const picker = await openQuickTeamTagPicker(page);
+  const name = "New team tag";
+  await holdQuickTagWrite(page, "tag_save", "the team server did not answer");
+  await pickNewQuickTag(picker, name);
+  await waitForQuickTagWrite(page);
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
+
+  await releaseQuickTagWrite(page);
+  await expect(toast(page, "Couldn’t save tags")).toContainText("The team server isn’t answering. Try again once it’s back.");
+  await waitForIdle(page);
+  expect(await callsOf(page, "tag_save")).toHaveLength(1);
+  expect(await callsOf(page, "tag_assign")).toEqual([]);
+  const saved = await storedTags(page);
+  expect(saved.tags.map((tag) => tag.name)).not.toContain(name);
+  expect(saved.by_profile[QUICK_TAG_PROFILE] ?? []).toEqual([]);
+  await expect(toast(page, "Tags saved")).toHaveCount(0);
+});
+
+test("closing the quick team tag picker after a teammate's edit reports no save", async ({ page }) => {
+  const picker = await openQuickTeamTagPicker(page);
+  const option = picker.getByRole("option", { name: QUICK_TAG.name, exact: true });
+  await expect(option).toHaveAttribute("aria-selected", "false");
+  await page.evaluate(({ profileId, tagId }) => {
+    const mock = (window as unknown as M).__shardxMock;
+    mock.state.tags.by_profile[profileId] = [tagId];
+    mock.emit("store-changed", "tags");
+  }, { profileId: QUICK_TAG_PROFILE, tagId: QUICK_TAG.id });
+  await expect(option).toHaveAttribute("aria-selected", "true");
+
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
+  await expect(toast(page, "Tags saved")).toHaveCount(0);
+  expect(await callsOf(page, "tag_assign")).toEqual([]);
 });
