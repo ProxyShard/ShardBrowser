@@ -220,7 +220,7 @@ function Result({ proxy, snap }: { proxy: ProxyEntry; snap: ProxyTestSnapshot })
         <Badge color={status === "ok" ? "success" : "error"} size="small">
           {snap.tcp_ms != null ? t("proxyPeek.tcpOk", { ms: snap.tcp_ms }) : t("proxyPeek.tcpFailed")}
         </Badge>
-        {proxy.kind === "socks5" && (
+        {(proxy.kind === "socks5" || proxy.kind === "vless") && (
           <Tooltip content={snap.udp_error ?? ""}>
             <Badge color={snap.udp_ms != null ? "success" : "error"} size="small">
               {snap.udp_ms != null ? t("proxyPeek.udpOk", { ms: snap.udp_ms }) : t("proxyPeek.udpFailed")}

@@ -6,8 +6,8 @@ import { useT } from "../../../shared/i18n";
 import type { FilterChip, FilterField } from "../../../shared/ui/filters";
 
 const STATES = ["working", "failed", "untested"] as const;
-const KINDS = ["socks5", "http", "https"] as const;
-const KIND_LABEL = { socks5: "SOCKS5", http: "HTTP", https: "HTTPS" } as const;
+const KINDS = ["socks5", "http", "https", "vless"] as const;
+const KIND_LABEL = { socks5: "SOCKS5", http: "HTTP", https: "HTTPS", vless: "VLESS" } as const;
 
 /** The field and value words, called literally so the i18n check sees every key. */
 function words(t: (k: string) => string) {
@@ -28,6 +28,7 @@ export function useProxyFilterFields(enabled: boolean): FilterField[] {
   const search = useProxy((s) => s.search);
   const filters = useProxy((s) => s.filters);
   const setFilters = useProxy((s) => s.setFilters);
+  const activeSubscription = useProxy((s) => s.activeSubscription);
   const used = useProfileCountByProxy();
   return useMemo(() => {
     if (!enabled) return [];
@@ -36,7 +37,7 @@ export function useProxyFilterFields(enabled: boolean): FilterField[] {
     const ccOf = (id: string) => (snapshots[id]?.country_code || byId.get(id)?.country || "").toUpperCase();
     const count = <K extends keyof ProxyFilters>(key: K, off: ProxyFilters[K], valueOf: (id: string) => string) => {
       const m = new Map<string, number>();
-      for (const p of filterProxies(proxies, snapshots, search, { ...filters, [key]: off }, used)) {
+      for (const p of filterProxies(proxies, snapshots, search, { ...filters, [key]: off }, used, activeSubscription)) {
         const v = valueOf(p.id);
         if (v) m.set(v, (m.get(v) ?? 0) + 1);
       }

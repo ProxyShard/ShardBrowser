@@ -1,5 +1,11 @@
 import { invoke } from "../../../shared/api/invoke";
-import type { ProxyEntry, ProxyTestSnapshot } from "./types";
+import type {
+  ProxyEntry,
+  ProxySubscription,
+  ProxyTestSnapshot,
+  SubscriptionSyncResult,
+  SubscriptionUpdatePatch,
+} from "./types";
 
 export const proxyList = () => invoke<ProxyEntry[]>("proxy_list");
 export const proxySave = (entry: ProxyEntry) => invoke<ProxyEntry>("proxy_save", { entry });
@@ -34,3 +40,33 @@ export type ChangeIpResult = {
   changed: boolean;
 };
 export const proxyChangeIp = (id: string) => invoke<ChangeIpResult>("proxy_change_ip", { id });
+
+export type VlessStatus = {
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+};
+export const vlessStatus = (path?: string | null) =>
+  invoke<VlessStatus>("vless_status", { path: path?.trim() ? path.trim() : null });
+export const vlessEnsure = () => invoke<VlessStatus>("vless_ensure");
+
+export const proxySubscriptionList = () =>
+  invoke<ProxySubscription[]>("proxy_subscription_list");
+export const proxySubscriptionAdd = (args: {
+  url: string;
+  name?: string | null;
+  autoUpdate?: boolean;
+  updateIntervalHours?: number | null;
+}) =>
+  invoke<SubscriptionSyncResult>("proxy_subscription_add", {
+    url: args.url,
+    name: args.name ?? null,
+    autoUpdate: args.autoUpdate ?? null,
+    updateIntervalHours: args.updateIntervalHours ?? null,
+  });
+export const proxySubscriptionRefresh = (id: string) =>
+  invoke<SubscriptionSyncResult>("proxy_subscription_refresh", { id });
+export const proxySubscriptionUpdate = (id: string, patch: SubscriptionUpdatePatch) =>
+  invoke<ProxySubscription>("proxy_subscription_update", { id, patch });
+export const proxySubscriptionDelete = (id: string, removeProxies: boolean) =>
+  invoke<number>("proxy_subscription_delete", { id, removeProxies });

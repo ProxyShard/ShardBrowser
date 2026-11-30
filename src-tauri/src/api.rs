@@ -762,9 +762,9 @@ async fn list_fingerprints() -> ApiResult {
 
 #[derive(Deserialize)]
 struct AddProxyReq {
-    /// "scheme://user:pass@host:port" or "host:port:user:pass"; wins over fields.
+    /// "vless://uuid@host:port?...", "scheme://user:pass@host:port" or "host:port:user:pass"; wins over fields.
     proxy: Option<String>,
-    /// socks5 | http | https (default socks5).
+    /// socks5 | http | https | vless (default socks5).
     kind: Option<String>,
     host: Option<String>,
     port: Option<u16>,
@@ -775,6 +775,8 @@ struct AddProxyReq {
     notes: Option<String>,
     /// #162: the provider's change-IP link; kept on this computer, never returned.
     change_ip_url: Option<String>,
+    #[serde(default)]
+    vless: Option<crate::space::proxy::VlessConfig>,
 }
 
 /// Add proxy (an identical one already stored is reused); returns summary.
@@ -790,22 +792,48 @@ async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq
         let port = body
             .port
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`port` required"))?;
-        let kind = match body.kind.as_deref() {
+        let kind = match body.kind.as_deref().map(|k| k.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("socks5") => crate::space::proxy::ProxyKind::Socks5,
             Some("http") => crate::space::proxy::ProxyKind::Http,
             Some("https") => crate::space::proxy::ProxyKind::Https,
-            _ => crate::space::proxy::ProxyKind::Socks5,
+            Some("vless") => crate::space::proxy::ProxyKind::Vless,
+            Some(other) => {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported proxy kind `{other}`; expected socks5, http, https, or vless"),
+                ));
+            }
         };
-        crate::space::proxy::ProxyEntry {
+        let host_trimmed = host.trim().to_string();
+        if host_trimmed.is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, "`host` must not be empty"));
+        }
+        if port == 0 {
+            return Err(err(StatusCode::BAD_REQUEST, "`port` must be between 1 and 65535"));
+        }
+        let vless = if kind == crate::space::proxy::ProxyKind::Vless {
+            Some(body.vless.as_ref().map(|v| v.normalized()).unwrap_or_default())
+        } else {
+            None
+        };
+        let entry = crate::space::proxy::ProxyEntry {
             id: String::new(),
-            name: String::new(),
+            name: format!("{host_trimmed}:{port}"),
             kind,
-            host,
+            host: host_trimmed,
             port,
             username: body.username.clone().unwrap_or_default(),
             password: body.password.clone().unwrap_or_default(),
             country: String::new(),
             notes: String::new(),
+            vless,
+            subscription_id: None,
+        };
+        if matches!(entry.kind, crate::space::proxy::ProxyKind::Vless) {
+            crate::vless::build_xray_config(&entry, 1080)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
         }
+        entry
     };
     // metadata overrides (applied to parsed entries too).
     if let Some(n) = body.name.filter(|s| !s.is_empty()) {

@@ -120,6 +120,7 @@ export function reviewLines(blocks: Block[], rules: TrafficRule[] = [], modules:
       const what =
         via === "profile" ? t("automationReview.http", { method, url }) :
         via === "host" || via.trim() === "" ? t("automationReview.httpViaHost", { method, url }) :
+        via === "custom" ? t("automationReview.httpViaProxy", { method, url, via: text(p.proxy) }) :
         t("automationReview.httpViaProxy", { method, url, via: text(via) });
       out.push({ step, what });
     } else if (b.kind === "db.open") {

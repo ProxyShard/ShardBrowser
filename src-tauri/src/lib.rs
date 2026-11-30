@@ -25,6 +25,7 @@ mod team;
 mod space;
 mod ext_updates;
 mod launcher_update;
+pub mod vless;
 // A live end-to-end check against a real team server and engine, run by hand (macOS, Linux).
 #[cfg(all(test, unix))]
 mod live_e2e;
@@ -976,6 +977,12 @@ async fn automation_call(
     #[cfg(feature = "automation")]
     {
         space::cdp_pass(&profile_id)?;
+        if method == "Traffic.setProxy" {
+            let raw = params.get("proxy").and_then(|v| v.as_str()).unwrap_or("");
+            return runner::swap_browser_proxy(&profile_id, raw)
+                .await
+                .map_err(|e| e.to_string());
+        }
         return cdp::page_call(&profile_id, &method, params)
             .await
             .map_err(|e| e.to_string());
@@ -1731,9 +1738,10 @@ fn proxy_last_test(id: String) -> Option<space::proxy::TestSnapshot> {
 #[tauri::command]
 async fn proxy_bulk_import(text: String, kind: String, epoch: Option<u64>) -> Result<usize, String> {
     let t = ticket(epoch)?;
-    let default_kind = match kind.as_str() {
+    let default_kind = match kind.trim().to_ascii_lowercase().as_str() {
         "http" => space::proxy::ProxyKind::Http,
         "https" => space::proxy::ProxyKind::Https,
+        "vless" => space::proxy::ProxyKind::Vless,
         _ => space::proxy::ProxyKind::Socks5,
     };
     let parsed = space::proxy::parse_bulk(&text, default_kind);
@@ -1743,12 +1751,78 @@ async fn proxy_bulk_import(text: String, kind: String, epoch: Option<u64>) -> Re
 /// Parse bulk-import text without saving (preview list with per-row test).
 #[tauri::command]
 fn proxy_bulk_parse(text: String, kind: String) -> Vec<space::proxy::ProxyEntry> {
-    let default_kind = match kind.as_str() {
+    let default_kind = match kind.trim().to_ascii_lowercase().as_str() {
         "http" => space::proxy::ProxyKind::Http,
         "https" => space::proxy::ProxyKind::Https,
+        "vless" => space::proxy::ProxyKind::Vless,
         _ => space::proxy::ProxyKind::Socks5,
     };
     space::proxy::parse_bulk(&text, default_kind)
+}
+
+#[tauri::command]
+async fn vless_status(path: Option<String>) -> Result<vless::VlessStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || vless::status_for(path.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vless_ensure() -> Result<vless::VlessStatus, String> {
+    vless::ensure_xray_binary().await.map_err(|e| e.to_string())?;
+    vless_status(None).await
+}
+
+#[tauri::command]
+async fn proxy_subscription_list() -> Result<Vec<space::proxy_subscription::ProxySubscription>, String> {
+    space::ready().await;
+    space::proxy_subscription::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn proxy_subscription_add(
+    url: String,
+    name: Option<String>,
+    auto_update: Option<bool>,
+    update_interval_hours: Option<u32>,
+) -> Result<space::proxy_subscription::SubscriptionSyncResult, String> {
+    space::ready().await;
+    let res = space::proxy_subscription::add(url, name, auto_update, update_interval_hours)
+        .await
+        .map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(res)
+}
+
+#[tauri::command]
+async fn proxy_subscription_refresh(
+    id: String,
+) -> Result<space::proxy_subscription::SubscriptionSyncResult, String> {
+    space::ready().await;
+    let res = space::proxy_subscription::refresh(&id)
+        .await
+        .map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(res)
+}
+
+#[tauri::command]
+async fn proxy_subscription_update(
+    id: String,
+    patch: space::proxy_subscription::SubscriptionUpdatePatch,
+) -> Result<space::proxy_subscription::ProxySubscription, String> {
+    space::ready().await;
+    let sub = space::proxy_subscription::update(&id, patch).map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(sub)
+}
+
+#[tauri::command]
+async fn proxy_subscription_delete(id: String, remove_proxies: bool) -> Result<usize, String> {
+    space::ready().await;
+    let removed = space::proxy_subscription::delete(&id, remove_proxies).map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(removed)
 }
 
 /// Persist pre-tested proxies (bulk dialog).
@@ -2898,6 +2972,13 @@ pub fn run() {
             proxy_bulk_import,
             proxy_bulk_parse,
             proxy_bulk_save,
+            vless_status,
+            vless_ensure,
+            proxy_subscription_list,
+            proxy_subscription_add,
+            proxy_subscription_refresh,
+            proxy_subscription_update,
+            proxy_subscription_delete,
             launch,
             settings_get,
             settings_save,
@@ -3127,30 +3208,40 @@ pub fn run() {
                 if reset::active() && code != Some(tauri::RESTART_EXIT_CODE) {
                     api.prevent_exit();
                     notify_warning(reset::WAIT);
-                } else if (space::open::any_open() || space::profile::any_unsealed()) && code != Some(tauri::RESTART_EXIT_CODE) {
+                } else if (space::open::any_open()
+                    || space::profile::any_unsealed()
+                    || process::Tracker::shared().has_vless())
+                    && code != Some(tauri::RESTART_EXIT_CODE)
+                {
                     api.prevent_exit();
                     exit_app(app, code.unwrap_or(0));
                 }
+            } else if let tauri::RunEvent::Exit = event {
+                vless::shutdown_all();
             }
         });
 }
 
-/// Exit, once the team profiles open here are closed, sent back and wiped.
+/// Exit, once the team, synced, protected, and VLESS-bridged profiles open here close.
 fn exit_app(app: &tauri::AppHandle, code: i32) {
     use std::sync::atomic::Ordering::SeqCst;
     static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !space::open::any_open() && !space::profile::any_unsealed() {
+    let has_vless = process::Tracker::shared().has_vless();
+    if !space::open::any_open() && !space::profile::any_unsealed() && !has_vless {
+        vless::shutdown_all();
         app.exit(code);
         return;
     }
     if CLOSING.swap(true, SeqCst) {
         return;
     }
-    notify_warning("Saving the team, synced and protected profiles open here before quitting…");
+    notify_warning("Closing VLESS-bridged and synced profiles open here before quitting…");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        process::Tracker::shared().close_vless(space::open::QUIT_WAIT).await;
         space::open::close_all(space::open::QUIT_WAIT).await;
         space::profile::close_unsealed(space::open::QUIT_WAIT).await;
+        vless::shutdown_all();
         CLOSING.store(false, SeqCst);
         app.exit(code);
     });

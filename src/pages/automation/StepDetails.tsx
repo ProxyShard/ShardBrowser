@@ -573,7 +573,7 @@ export function StepDetails({ block, steps, onParam, onSecret, onBranch, onToggl
       </div>
 
       {params
-        .filter((prm) => prm.name !== "selector")
+        .filter((prm) => prm.name !== "selector" && !(block.kind === "http.request" && prm.name === "proxy" && block.params.via !== "custom"))
         .map((prm) => (
           <ParamField key={prm.name} block={block} prm={prm} onParam={onParam} onSecret={onSecret} />
         ))}

@@ -5,7 +5,10 @@
 // text, so scripts/check-classes.test.mjs can test every rule without
 // Tailwind.
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
+
+/** Repo-relative path with forward slashes, so allowlists match on Windows. */
+const repoPath = (root, p) => relative(root, p).split(sep).join("/");
 
 /** Class-like tokens in one string. */
 export const tokensOf = (s) => s.match(/[^\s"'`{}<;]+/g) ?? [];
@@ -209,7 +212,7 @@ export function scanRules(root) {
   const walk = (dir) => {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
-      const rel = relative(root, p);
+      const rel = repoPath(root, p);
       if (SKIP.some((re) => re.test(rel))) continue;
       if (statSync(p).isDirectory()) walk(p);
       else if (/\.(tsx?|jsx?)$/.test(name)) {

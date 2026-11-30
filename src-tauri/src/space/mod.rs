@@ -684,8 +684,8 @@ pub mod proxy {
 
     pub use local::{
         can_send_udp_directly, country_to_locale, country_to_timezone, geo_check, geo_check_via,
-        parse_bulk, parse_single, probe, probe_udp, rotation_get, rotation_ids, rotation_set, ChangeIp,
-        GeoInfo, ProxyEntry, ProxyKind, TestSnapshot,
+        parse_bulk, parse_single, probe, probe_udp, resolve_transport, rotation_get, rotation_ids,
+        rotation_set, ChangeIp, GeoInfo, ProxyEntry, ProxyKind, TestSnapshot, VlessConfig,
     };
 
     /// Opens `id`'s change-IP link and reads the new exit (#162); the proxy's
@@ -798,6 +798,46 @@ pub mod proxy {
             Some(team) => cache::tests(&team, id).pop(),
             None => local::latest_test(id),
         }
+    }
+}
+
+pub mod proxy_subscription {
+    use super::local::subscriptions as local;
+    use super::{personal_only, team_now};
+    use anyhow::Result;
+
+    pub use local::{ProxySubscription, SubscriptionSyncResult, SubscriptionUpdatePatch};
+
+    pub fn list() -> Result<Vec<ProxySubscription>> {
+        if team_now().is_some() {
+            return Ok(Vec::new());
+        }
+        local::list()
+    }
+
+    pub async fn add(
+        url: String,
+        name: Option<String>,
+        auto_update: Option<bool>,
+        update_interval_hours: Option<u32>,
+    ) -> Result<SubscriptionSyncResult> {
+        personal_only()?;
+        local::add(url, name, auto_update, update_interval_hours).await
+    }
+
+    pub async fn refresh(id: &str) -> Result<SubscriptionSyncResult> {
+        personal_only()?;
+        local::refresh(id).await
+    }
+
+    pub fn update(id: &str, patch: SubscriptionUpdatePatch) -> Result<ProxySubscription> {
+        personal_only()?;
+        local::update(id, patch)
+    }
+
+    pub fn delete(id: &str, remove_proxies: bool) -> Result<usize> {
+        personal_only()?;
+        local::delete(id, remove_proxies)
     }
 }
 

@@ -1452,25 +1452,48 @@ async fn run_block(
             // Out through the profile's own proxy unless told otherwise: a
             // call that leaves on the host address beside a browser that did
             // not is two visitors, and the site can see both.
-            let via = param(p, "via").unwrap_or("profile");
-            let proxy = match via {
-                "host" => None,
-                "profile" if !bound.id.is_empty() => {
-                    run.space.still()?;
-                    let stored = profile::load_raw(&bound.id)?;
-                    let bound_proxy = stored
-                        .meta
-                        .proxy_id
-                        .as_deref()
-                        .and_then(|id| proxy::get(id).ok().flatten())
-                        .or(stored.meta.inline_proxy);
-                    match bound_proxy {
-                        Some(pr) => Some(pr.to_proxy_server_arg()),
-                        None => None,
+            let via_raw = expand(param(p, "via").unwrap_or("profile"), vars);
+            let via = via_raw.trim();
+            let (proxy, vless_lease) = match via {
+                "host" => (None, None),
+                "" | "profile" => {
+                    if bound.id.is_empty() {
+                        (None, None)
+                    } else {
+                        run.space.still()?;
+                        let bound_proxy = if run.space.team().is_some() {
+                            let meta = crate::space::profile::list_all()?
+                                .into_iter()
+                                .find(|m| m.id == bound.id);
+                            meta.and_then(|m| m.proxy_id)
+                                .and_then(|id| crate::space::proxy::get(&id).ok().flatten())
+                        } else {
+                            let stored = profile::load_raw(&bound.id)?;
+                            stored
+                                .meta
+                                .proxy_id
+                                .as_deref()
+                                .and_then(|id| proxy::get(id).ok().flatten())
+                                .or(stored.meta.inline_proxy)
+                        };
+                        match bound_proxy {
+                            Some(pr) => {
+                                let (resolved, lease) = proxy::resolve_transport(&pr).await?;
+                                (Some(resolved.to_socks5h_proxy_url()), lease)
+                            }
+                            None => (None, None),
+                        }
                     }
                 }
-                "profile" => None,
-                other => Some(expand(other, vars)),
+                "custom" => {
+                    let raw = expand(param(p, "proxy").unwrap_or(""), vars);
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        anyhow::bail!("http.request with via = custom requires a proxy address");
+                    }
+                    resolve_http_proxy(trimmed).await?
+                }
+                other => resolve_http_proxy(other).await?,
             };
 
             let out = crate::requests::send(crate::requests::Request {
@@ -1481,6 +1504,7 @@ async fn run_block(
                 fingerprint,
                 session,
                 proxy,
+                vless_lease,
                 timeout_s: param_f64(p, "timeout", vars).unwrap_or(30.0),
             })
             .await?;
@@ -1710,14 +1734,9 @@ async fn run_block(
         }
         "proxy.swap" => {
             // Hot-swap the profile's proxy through the core, no restart. Empty
-            // proxy = direct. Full URL scheme://user:pass@host:port.
+            // proxy = direct. Accepts `vless://...` or `scheme://user:pass@host:port`.
             let proxy = param(p, "proxy").map(|s| expand(s, vars)).unwrap_or_default();
-            let args = if proxy.trim().is_empty() {
-                json!({})
-            } else {
-                json!({ "proxy": proxy })
-            };
-            cdp::page_call(profile, "Traffic.setProxy", args).await?;
+            swap_browser_proxy(profile, &proxy).await?;
             run.log("swapped the proxy");
             return Ok(Flow::Next);
         }
@@ -2664,6 +2683,34 @@ async fn run_worker(
         let _ = profile::forget_temporary(&id);
         run.log(format!("cleaned up temporary profile {id}"));
     }
+}
+
+async fn resolve_http_proxy(raw: &str) -> Result<(Option<String>, Option<crate::vless::VlessLease>)> {
+    if let Some(pr) = proxy::parse_single(raw) {
+        let (resolved, lease) = proxy::resolve_transport(&pr).await?;
+        Ok((Some(resolved.to_socks5h_proxy_url()), lease))
+    } else if let Some(rest) = raw.strip_prefix("socks5://") {
+        Ok((Some(format!("socks5h://{rest}")), None))
+    } else {
+        Ok((Some(raw.to_string()), None))
+    }
+}
+
+/// Hot-swap the proxy for a running automated browser, bridging `vless://` URIs
+/// through local Xray-core and storing/replacing the live `VlessLease` on `Tracker`.
+pub async fn swap_browser_proxy(profile_id: &str, raw_proxy: &str) -> Result<Value> {
+    let trimmed = raw_proxy.trim();
+    let (args, lease) = if trimmed.is_empty() {
+        (json!({}), None)
+    } else if let Some(parsed) = proxy::parse_single(trimmed) {
+        let (resolved, lease) = proxy::resolve_transport(&parsed).await?;
+        (json!({ "proxy": resolved.to_proxy_server_arg() }), lease)
+    } else {
+        (json!({ "proxy": trimmed }), None)
+    };
+    let out = cdp::page_call(profile_id, "Traffic.setProxy", args).await?;
+    crate::process::Tracker::shared().set_vless_lease(profile_id, lease);
+    Ok(out)
 }
 
 pub async fn start(project_id: &str) -> Result<()> {

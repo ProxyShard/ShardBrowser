@@ -37,7 +37,7 @@ tauri-build = { version = "2", features = [] }
 # Optional: only the automation runner uses them.
 # `cookies` is what makes a session a session; the decompressors are what makes
 # a real site's answer readable.
-wreq = { version = "0.16.1", optional = true, features = ["cookies", "gzip", "brotli", "deflate", "zstd"] }
+wreq = { version = "0.16.1", optional = true, features = ["cookies", "gzip", "brotli", "deflate", "zstd", "socks"] }
 wreq-util = { version = "0.2.0", optional = true, features = ["emulation", "emulation-serde"] }
 # Extra database drivers for the automation runner (SQLite is rusqlite above,
 # always present). Optional + behind the automation feature so a non-automation

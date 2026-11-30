@@ -56,6 +56,8 @@ struct ChildEntry {
     started_at: Instant,
     /// Library extensions it started with: their folders are not swapped under it.
     extensions: Vec<String>,
+    /// Held local Xray bridge lease for VLESS profiles (swappable via `proxy.swap`).
+    vless: Option<crate::vless::VlessLease>,
 }
 
 /// What is done once a browser has closed for good.
@@ -114,6 +116,7 @@ impl Tracker {
         udd: PathBuf,
         exit: ExitHook,
         extensions: Vec<String>,
+        vless: Option<crate::vless::VlessLease>,
     ) -> u32 {
         static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = child.id().unwrap_or(0);
@@ -124,7 +127,15 @@ impl Tracker {
             let mut g = self.inner.lock().unwrap();
             let previous = g.insert(
                 profile_id.clone(),
-                ChildEntry { pid, gen, killer: tx, cdp: None, started_at: Instant::now(), extensions },
+                ChildEntry {
+                    pid,
+                    gen,
+                    killer: tx,
+                    cdp: None,
+                    started_at: Instant::now(),
+                    extensions,
+                    vless,
+                },
             );
             // Replacing the entry drops the old killer and orphans that browser.
             // `launch` refuses a second launch up front; this is the backstop.
@@ -213,6 +224,35 @@ impl Tracker {
 
     pub fn cdp(&self, profile_id: &str) -> Option<CdpInfo> {
         self.inner.lock().ok()?.get(profile_id)?.cdp.clone()
+    }
+
+    pub fn set_vless_lease(&self, profile_id: &str, lease: Option<crate::vless::VlessLease>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.get_mut(profile_id) {
+            entry.vless = lease;
+        }
+    }
+
+    pub fn has_vless(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().any(|e| e.vless.is_some())
+    }
+
+    pub async fn close_vless(&self, limit: Duration) {
+        let ids: Vec<String> = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|(_, e)| e.vless.is_some())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in &ids {
+            let _ = self.kill(id).await;
+        }
+        let until = std::time::Instant::now() + limit;
+        while self.has_vless() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     /// Profiles running with library extension `lib_id`.
@@ -748,7 +788,7 @@ mod tests {
         let id = format!("watch-{}", uuid::Uuid::new_v4().simple());
         let udd = tmp_udd();
         let child = tokio::process::Command::new("true").spawn().unwrap();
-        super::Tracker::shared().track(id.clone(), child, udd.clone(), super::ExitHook::Local, Vec::new());
+        super::Tracker::shared().track(id.clone(), child, udd.clone(), super::ExitHook::Local, Vec::new(), None);
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while super::Tracker::shared().is_running(&id) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -879,10 +919,10 @@ mod tests {
         let t = super::Tracker::shared();
         let first = tokio::process::Command::new("sleep").arg("60").spawn().unwrap();
         let first_pid = first.id().unwrap();
-        t.track(id.clone(), first, a.clone(), super::ExitHook::Temporary, Vec::new());
+        t.track(id.clone(), first, a.clone(), super::ExitHook::Temporary, Vec::new(), None);
         let second = tokio::process::Command::new("sleep").arg("60").spawn().unwrap();
         let second_pid = second.id().unwrap();
-        t.track(id.clone(), second, b.clone(), super::ExitHook::Temporary, Vec::new());
+        t.track(id.clone(), second, b.clone(), super::ExitHook::Temporary, Vec::new(), None);
         for _ in 0..100 {
             if !pid_alive(first_pid) {
                 break;

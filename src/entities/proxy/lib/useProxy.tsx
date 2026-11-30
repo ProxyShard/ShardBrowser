@@ -1,7 +1,25 @@
 import { create } from 'zustand'
-import { ProxyEntry, ProxyTestSnapshot } from '../model/types'
-import { proxyFullTest, proxyLastTest, proxyList, proxyDelete, proxySave, proxyBulkImport } from '../model/api';
-import { onProxy, teamRefusal } from '../../space';
+import {
+  ProxyEntry,
+  ProxySubscription,
+  ProxyTestSnapshot,
+  SubscriptionSyncResult,
+  SubscriptionUpdatePatch,
+} from '../model/types'
+import {
+  proxyFullTest,
+  proxyLastTest,
+  proxyList,
+  proxyDelete,
+  proxySave,
+  proxyBulkImport,
+  proxySubscriptionList,
+  proxySubscriptionAdd,
+  proxySubscriptionRefresh,
+  proxySubscriptionUpdate,
+  proxySubscriptionDelete,
+} from '../model/api';
+import { inTeam, onProxy, teamRefusal } from '../../space';
 import { toast } from '../../../shared/model/toast';
 import { clip, copySecret } from '../../../shared/lib/clipboard';
 import { deferDelete } from '../../../shared/lib/deferDelete';
@@ -10,9 +28,12 @@ import { storeBus } from '../../../shared/lib/storeBus';
 import { onSpaceMoved } from '../../../shared/api/invoke';
 import { markArrived } from '../../../shared/lib/arrival';
 import { eachReporting } from '../../../shared/lib/eachReporting';
+import { stampMs } from '../../../shared/lib/utils';
 import { t } from '../../../shared/i18n';
 import { ProfileMeta } from '../../profile/model/types';
 import { proxyStatus } from './status';
+import { formatVlessUri } from './vless';
+import { splitBulkInput } from './subscriptionUrl';
 
 // The delete toast's "Assign replacements…" opens Assign proxies for the
 // profiles that used the deleted proxies. That dialog belongs to the
@@ -103,7 +124,7 @@ export type ProxyFilters = {
     status: 'any' | 'working' | 'failed' | 'untested';
     /** Whether a profile uses it. */
     used: 'any' | 'used' | 'unused';
-    kind: '' | 'socks5' | 'http' | 'https';
+    kind: '' | 'socks5' | 'http' | 'https' | 'vless';
     /** An upper-case country code. */
     country: string;
 };
@@ -136,10 +157,13 @@ export function filterProxies(
     filters: ProxyFilters = emptyProxyFilters(),
     /** Proxy id to how many profiles use it. */
     used: Record<string, number> = {},
+    subscriptionId: string = 'all',
 ): ProxyEntry[] {
     const q = search.trim().toLowerCase();
-    if (!q && countActiveProxyFilters(filters) === 0) return proxies;
+    if (!q && countActiveProxyFilters(filters) === 0 && subscriptionId === 'all') return proxies;
     return proxies.filter((p) => {
+        if (subscriptionId === 'manual' && p.subscription_id) return false;
+        if (subscriptionId !== 'all' && subscriptionId !== 'manual' && p.subscription_id !== subscriptionId) return false;
         const snap = snapshots[p.id];
         if (filters.status !== 'any' && testStateOf(snap) !== filters.status) return false;
         if (filters.used === 'used' && !(used[p.id] > 0)) return false;
@@ -149,11 +173,15 @@ export function filterProxies(
         if (!q) return true;
         return (
             p.name.toLowerCase().includes(q) ||
+            p.kind.includes(q) ||
             p.host.toLowerCase().includes(q) ||
             String(p.port).includes(q) ||
             p.country.toLowerCase().includes(q) ||
             p.notes.toLowerCase().includes(q) ||
             p.username.toLowerCase().includes(q) ||
+            (p.vless?.sni ?? '').toLowerCase().includes(q) ||
+            (p.vless?.network ?? '').toLowerCase().includes(q) ||
+            (p.vless?.security ?? '').toLowerCase().includes(q) ||
             (snap?.ip ?? '').toLowerCase().includes(q) ||
             (snap?.city ?? '').toLowerCase().includes(q) ||
             (snap?.isp ?? '').toLowerCase().includes(q)
@@ -187,9 +215,9 @@ export function usedByProxy(profiles: readonly ProfileMeta[]): Record<string, nu
 
 /** The proxies the list shows, in its order: one answer for the table, the
  *  keys, a shift-click range and bulk actions. */
-function listFor(s: Pick<ProxyStore, 'proxies' | 'snapshots' | 'search' | 'filters' | 'sort' | 'profiles'>): ProxyEntry[] {
+function listFor(s: Pick<ProxyStore, 'proxies' | 'snapshots' | 'search' | 'filters' | 'sort' | 'profiles' | 'activeSubscription'>): ProxyEntry[] {
     const used = usedByProxy(s.profiles);
-    return sortProxies(filterProxies(s.proxies, s.snapshots, s.search, s.filters, used), s.sort, s.snapshots, used);
+    return sortProxies(filterProxies(s.proxies, s.snapshots, s.search, s.filters, used, s.activeSubscription), s.sort, s.snapshots, used);
 }
 
 /** The ids of the proxies the list shows, in its order. */
@@ -223,6 +251,10 @@ export type ProxyStore = {
 
     proxyTesting: Record<string, boolean>,
     proxies: ProxyEntry[],
+    subscriptions: ProxySubscription[],
+    activeSubscription: string,
+    subRefreshing: Record<string, boolean>,
+    editingSubscriptionId: string | null,
     snapshots: Record<string, ProxyTestSnapshot>,
     proxySel: Set<string>,
     /** The Profiles store's own list (the same array), kept in step by
@@ -293,6 +325,14 @@ export type ProxyStore = {
     /** Copies the given proxies, or the selection the list shows, in the import format. */
     bulkExport: (ids?: string[]) => void,
     bulkImportClipboard: () => Promise<void>,
+
+    setActiveSubscription: (id: string) => void,
+    openEditSubscription: (id: string) => void,
+    closeSubscriptionDialog: () => void,
+    addSubscription: (args: { url: string; name?: string | null; autoUpdate?: boolean; updateIntervalHours?: number | null }) => Promise<SubscriptionSyncResult | null>,
+    refreshSubscription: (id: string, quiet?: boolean) => Promise<boolean>,
+    updateSubscription: (id: string, patch: SubscriptionUpdatePatch) => Promise<ProxySubscription | null>,
+    deleteSubscription: (id: string, removeProxies: boolean) => Promise<boolean>,
 }
 /** About the rows of a tall window: their test results load first. */
 const FIRST_SCREEN = 40;
@@ -330,11 +370,34 @@ const lastTestRead = new Set<string>();
 /** The bus listener goes on with the first list, once. */
 let listening = false;
 
+const subAutoRefreshed = new Set<string>();
+
+function maybeAutoRefreshSubscriptions(
+    subs: ProxySubscription[],
+    refresh: (id: string, quiet?: boolean) => Promise<boolean>,
+) {
+    if (inTeam()) return;
+    const now = Date.now();
+    for (const sub of subs) {
+        if (!sub.auto_update || subAutoRefreshed.has(sub.id)) continue;
+        const lastMs = stampMs(sub.last_updated);
+        const intervalMs = Math.max(1, sub.update_interval_hours || 12) * 3600_000;
+        if (!lastMs || now - lastMs >= intervalMs) {
+            subAutoRefreshed.add(sub.id);
+            void refresh(sub.id, true);
+        }
+    }
+}
+
 export const useProxy = create<ProxyStore>((set, get) => ({
     status: 'idle',
     error: null,
     proxyTesting: {},
     proxies: new Array<ProxyEntry>(),
+    subscriptions: new Array<ProxySubscription>(),
+    activeSubscription: 'all',
+    subRefreshing: {},
+    editingSubscriptionId: null,
     snapshots: {},
     proxySel: new Set<string>(),
     profiles: new Array<ProfileMeta>(),
@@ -407,14 +470,21 @@ export const useProxy = create<ProxyStore>((set, get) => ({
         set({ status: 'loading' });
         try {
             // One call: the profiles come from the Profiles store (src/app/wireStores.ts, PERF-21).
-            const proxies = (await proxyList()).filter((p) => !pendingProxyIds.has(p.id));
-            set({ proxies, status: 'ready' });
+            const [rawProxies, subscriptions] = await Promise.all([
+                proxyList(),
+                inTeam() ? Promise.resolve([] as ProxySubscription[]) : proxySubscriptionList().catch(() => [] as ProxySubscription[]),
+            ]);
+            const proxies = rawProxies.filter((p) => !pendingProxyIds.has(p.id));
+            const curTab = get().activeSubscription;
+            const keepTab = curTab === 'all' || curTab === 'manual' || subscriptions.some((s) => s.id === curTab);
+            set({ proxies, subscriptions, ...(keepTab ? {} : { activeSubscription: 'all' }), status: 'ready' });
             // A proxy saved here is already in this list: only another store's change reloads it.
             // Once: a new space starts the list over.
             if (!listening) {
                 listening = true;
                 storeBus.on('proxies', (from) => { if (from !== 'proxies') void get().reloadProxies(); });
             }
+            maybeAutoRefreshSubscriptions(subscriptions, get().refreshSubscription);
             await loadSnapshots(set, get);
         } catch (e) {
             set({ status: 'error', error: String(e) });
@@ -428,11 +498,22 @@ export const useProxy = create<ProxyStore>((set, get) => ({
         const had = get().status === 'ready' ? new Set(get().proxies.map((p) => p.id)) : null;
         try {
             // One waiting behind its Undo toast stays hidden.
-            const proxies = (await proxyList()).filter((p) => !pendingProxyIds.has(p.id));
+            const [rawProxies, subscriptions] = await Promise.all([
+                proxyList(),
+                inTeam() ? Promise.resolve([] as ProxySubscription[]) : proxySubscriptionList().catch(() => [] as ProxySubscription[]),
+            ]);
+            const proxies = rawProxies.filter((p) => !pendingProxyIds.has(p.id));
             // A proxy deleted elsewhere leaves the selection too.
             const ids = new Set(proxies.map((p) => p.id));
             const kept = [...get().proxySel].filter((id) => ids.has(id));
-            set({ proxies, ...(kept.length !== get().proxySel.size ? { proxySel: new Set(kept) } : {}) });
+            const curTab = get().activeSubscription;
+            const keepTab = curTab === 'all' || curTab === 'manual' || subscriptions.some((s) => s.id === curTab);
+            set({
+                proxies,
+                subscriptions,
+                ...(keepTab ? {} : { activeSubscription: 'all' }),
+                ...(kept.length !== get().proxySel.size ? { proxySel: new Set(kept) } : {}),
+            });
             if (had) markArrived(() => get().arrived, (arrived) => set({ arrived }), proxies.filter((p) => !had.has(p.id) && !comingBack.has(p.id)).map((p) => p.id));
         } catch (e) { toast.fail({ title: t("useProxy.refreshFailed"), detail: e }); }
     },
@@ -574,6 +655,7 @@ export const useProxy = create<ProxyStore>((set, get) => ({
         const targets = get().proxies.filter((p) => wanted.has(p.id));
         if (targets.length === 0) return;
         const lines = targets.map((p) => {
+            if (p.kind === "vless") return formatVlessUri(p);
             const auth = p.username || p.password ? `${p.username}:${p.password}@` : "";
             const base = `${p.kind}://${auth}${p.host}:${p.port}`;
             // Only the name: the country is derived by the test on import, so
@@ -583,7 +665,7 @@ export const useProxy = create<ProxyStore>((set, get) => ({
         });
         const text = lines.join("\n");
         // Lines with credentials leave the clipboard after a minute (SEC-11).
-        const secret = targets.some((p) => p.username || p.password);
+        const secret = targets.some((p) => p.kind === "vless" || p.username || p.password);
         (secret ? copySecret(text) : clip.write(text)).then(
             () => toast.ok(
                 targets.length === 1 ? t("useProxy.copiedOne") : t("useProxy.copiedMany", { n: targets.length }),
@@ -601,19 +683,103 @@ export const useProxy = create<ProxyStore>((set, get) => ({
             if (!text.trim()) { toast.err(t("useProxy.clipboardEmpty")); return; }
             const tooBig = clipboardTooBig(text);
             if (tooBig) { toast.err(tooBig); return; }
-            const n = await proxyBulkImport(text, "socks5");
-            get().reload();
-            storeBus.emit('proxies', 'proxies');
-            toast.ok(n === 1 ? t("useProxy.importedOne", { n }) : t("useProxy.importedMany", { n }));
+            const { subscriptionUrls, proxyText } = inTeam()
+                ? { subscriptionUrls: [] as string[], proxyText: text }
+                : splitBulkInput(text);
+            for (const url of subscriptionUrls) {
+                await get().addSubscription({ url });
+            }
+            if (proxyText.trim()) {
+                const n = await proxyBulkImport(proxyText, "socks5");
+                get().reload();
+                storeBus.emit('proxies', 'proxies');
+                toast.ok(n === 1 ? t("useProxy.importedOne", { n }) : t("useProxy.importedMany", { n }));
+            }
         } catch (e) { toast.fail({ title: t("useProxy.importFailed"), detail: e }); }
+    },
+
+    setActiveSubscription: (activeSubscription) => set({ activeSubscription }),
+    openEditSubscription: (id) => set({ editingSubscriptionId: id }),
+    closeSubscriptionDialog: () => set({ editingSubscriptionId: null }),
+
+    addSubscription: async (args) => {
+        try {
+            const res = await proxySubscriptionAdd(args);
+            await get().reloadProxies();
+            set({ activeSubscription: res.subscription.id });
+            storeBus.emit('proxies', 'proxies');
+            void loadSnapshots(set, get);
+            toast.ok(t("proxySub.addedToast", { name: res.subscription.name, n: res.subscription.node_count }));
+            return res;
+        } catch (e) {
+            toast.fail({ title: t("proxySub.addFailed"), detail: e });
+            return null;
+        }
+    },
+
+    refreshSubscription: async (id, quiet) => {
+        const prev = get().subscriptions.find((s) => s.id === id);
+        set({ subRefreshing: { ...get().subRefreshing, [id]: true } });
+        try {
+            const res = await proxySubscriptionRefresh(id);
+            await get().reloadProxies();
+            storeBus.emit('proxies', 'proxies');
+            void loadSnapshots(set, get);
+            if (!quiet) {
+                toast.ok(t("proxySub.updatedToast", { name: res.subscription.name, added: res.added, updated: res.updated, removed: res.removed }));
+            }
+            return true;
+        } catch (e) {
+            const subscriptions = await proxySubscriptionList().catch(() => get().subscriptions);
+            set({ subscriptions });
+            if (!quiet) {
+                toast.fail({ title: t("proxySub.refreshFailed", { name: prev?.name ?? "" }), detail: e });
+            }
+            return false;
+        } finally {
+            set({ subRefreshing: { ...get().subRefreshing, [id]: false } });
+        }
+    },
+
+    updateSubscription: async (id, patch) => {
+        try {
+            const updated = await proxySubscriptionUpdate(id, patch);
+            set({ subscriptions: get().subscriptions.map((s) => (s.id === id ? updated : s)) });
+            storeBus.emit('proxies', 'proxies');
+            toast.ok(t("proxySub.savedToast", { name: updated.name }));
+            return updated;
+        } catch (e) {
+            toast.fail({ title: t("proxySub.saveFailed"), detail: e });
+            return null;
+        }
+    },
+
+    deleteSubscription: async (id, removeProxies) => {
+        try {
+            await proxySubscriptionDelete(id, removeProxies);
+            const nextSubs = get().subscriptions.filter((s) => s.id !== id);
+            set({
+                subscriptions: nextSubs,
+                activeSubscription: get().activeSubscription === id ? 'all' : get().activeSubscription,
+            });
+            await get().reloadProxies();
+            storeBus.emit('proxies', 'proxies');
+            toast.ok(t("proxySub.deletedToast"));
+            return true;
+        } catch (e) {
+            toast.fail({ title: t("proxySub.deleteFailed"), detail: e });
+            return false;
+        }
     },
 }))
 
 // Another space: its proxies are read afresh; nothing picked or open in the old one stays.
 onSpaceMoved(() => {
     const was = useProxy.getState().status;
+    subAutoRefreshed.clear();
     useProxy.setState({
-        status: 'idle', error: null, proxies: [], proxySel: new Set<string>(), anchorId: null, activeId: null,
+        status: 'idle', error: null, proxies: [], subscriptions: [], activeSubscription: 'all',
+        subRefreshing: {}, editingSubscriptionId: null, proxySel: new Set<string>(), anchorId: null, activeId: null,
         activeByPointer: false, peekId: null, arrived: {}, bulkOpen: false, proxyTesting: {},
     });
     if (was !== 'idle') void useProxy.getState().init();

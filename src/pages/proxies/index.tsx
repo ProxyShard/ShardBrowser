@@ -9,9 +9,11 @@ import { useNav } from "../../shared/model/navigation";
 import { useProfile } from "../../entities/profile";
 import { usePsAccount } from "../../entities/proxyshard";
 import { useOnboarding } from "../../features/onboarding";
-import { ProxyBulkImporter, ProxyFilterChips } from "../../features/manage-proxies";
+import { ProxyBulkImporter, ProxyFilterChips, SubscriptionDialog } from "../../features/manage-proxies";
 import { ProxyList } from "../../widgets/ProxyList";
 import { ProxyToolbar } from "../../widgets/ProxyList/ProxyToolbar";
+import { SubscriptionStrip } from "../../widgets/ProxyList/SubscriptionStrip";
+import { SubscriptionHeader } from "../../widgets/ProxyList/SubscriptionHeader";
 import { ProxyPeek } from "../../widgets/ProxyPeek";
 import { ProxyBulkBar } from "../../widgets/ProxyBulkBar";
 import { useT } from "../../shared/i18n";
@@ -56,11 +58,13 @@ export function ProxiesPage() {
         actions={<ProxyToolbar empty={empty} />}
       />
       <PageBody scroll={false} className="relative">
+        <SubscriptionStrip />
         <ProxyFilterChips />
         {/* Peek always pushes the list: it never lies over it. */}
         <div className="relative flex min-h-0 flex-1 gap-panel">
           {/* The list's own column: its bar and the toasts stay off Peek (F2). */}
           <ListColumn>
+            <SubscriptionHeader />
             {/* Before the list in Tab order; it floats over the list's bottom edge. */}
             <ProxyBulkBar />
             <ProxyList loading={loading} />
@@ -68,6 +72,7 @@ export function ProxiesPage() {
           <ProxyPeek />
         </div>
       </PageBody>
+      <SubscriptionDialog />
       {bulkLife.mounted && (
         <ProxyBulkImporter
           key={bulkLife.session}
