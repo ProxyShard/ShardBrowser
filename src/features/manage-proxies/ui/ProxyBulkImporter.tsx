@@ -7,7 +7,7 @@ import { WindowedRows } from "../../../shared/ui/WindowedRows";
 import { toast } from "../../../shared/model/toast";
 import { useT } from "../../../shared/i18n";
 import type { ProxyEntry, BulkRowState } from "../../../entities/proxy";
-import { proxyBulkParse, proxyBulkSave, proxyFullTest, proxyStatus, sameProxy, useProxy } from "../../../entities/proxy";
+import { proxyBulkParse, proxyBulkSave, proxyFullTest, proxyStatus, sameProxy, useProxy, vlessSummaryTags } from "../../../entities/proxy";
 
 /// `onClose` gets the id of the proxy saved when it was the only one, for the
 /// page to open in Peek (or not, when the setup checklist opened the importer).
@@ -163,6 +163,7 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
                 { value: "socks5", label: "SOCKS5" },
                 { value: "http", label: "HTTP" },
                 { value: "https", label: "HTTPS" },
+                { value: "vless", label: "VLESS" },
               ]}
             />
             <Textarea
@@ -255,10 +256,18 @@ const ImportRow = memo(function ImportRow({ r, i, onToggle, onTest }: {
           other type+address pairing uses, not a colored badge —
           type and address stay one look everywhere they show. */}
       <ProxyKind kind={r.entry.kind} />
-      <Tooltip content={`${r.entry.host}:${r.entry.port}${r.entry.username ? " @" + r.entry.username : ""}`}>
+      <Tooltip
+        content={
+          r.entry.kind === "vless"
+            ? `${r.entry.host}:${r.entry.port} (${vlessSummaryTags(r.entry.vless).join(" / ")})`
+            : `${r.entry.host}:${r.entry.port}${r.entry.username ? " @" + r.entry.username : ""}`
+        }
+      >
         <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-mono text-text-sub-600">
           {r.entry.host}:{r.entry.port}
-          {r.entry.username && <span className="text-text-soft-400">, {r.entry.username}</span>}
+          {r.entry.kind === "vless"
+            ? <span className="text-text-soft-400">, {vlessSummaryTags(r.entry.vless).join(" / ")}</span>
+            : r.entry.username && <span className="text-text-soft-400">, {r.entry.username}</span>}
         </span>
       </Tooltip>
       <div className="inline-flex items-center justify-end gap-1.5">
@@ -267,7 +276,7 @@ const ImportRow = memo(function ImportRow({ r, i, onToggle, onTest }: {
         {r.status === "ok" && (
           <>
             <Tooltip content={t("proxyBulkImporter.tcpTime", { ms: String(r.tcp_ms) })}><Badge color="success" size="small">{t("proxyBulkImporter.active")}</Badge></Tooltip>
-            {r.entry.kind === "socks5" && r.udp_ms != null && (
+            {(r.entry.kind === "socks5" || r.entry.kind === "vless") && r.udp_ms != null && (
               <Tooltip content={t("proxyBulkImporter.udpRelayWorks", { ms: r.udp_ms })}><Badge color="primary" size="small">UDP</Badge></Tooltip>
             )}
             {r.country && (

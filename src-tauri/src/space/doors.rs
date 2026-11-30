@@ -268,6 +268,8 @@ const RULES: &[(&str, Need)] = &[
     ("proxy_bulk_import", CREATE_T),
     ("proxy_bulk_save", CREATE_T),
     ("proxy_bulk_parse", Machine),
+    ("vless_status", Machine),
+    ("vless_ensure", Machine),
     // #162: the change-IP link is this computer's; using it moves the exit for
     // everyone on the proxy, so that needs Edit.
     ("proxy_rotation_ids", Machine),

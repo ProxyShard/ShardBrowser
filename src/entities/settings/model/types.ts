@@ -31,6 +31,8 @@ export type Settings = {
   ext_update_check?: boolean;
   /** #154: the saved proxy the launcher reaches the Web Store through; none, it does not. */
   store_proxy?: string | null;
+  /** Optional override path to the Xray-core binary used for VLESS proxies. */
+  xray_path?: string | null;
 };
 
 /** Where profiles, user-data, extensions and the trash live. */

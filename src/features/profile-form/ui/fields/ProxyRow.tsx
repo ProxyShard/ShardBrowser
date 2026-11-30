@@ -9,7 +9,7 @@ import { PropertyButton, PropertyRow } from "../../../../shared/ui/peek";
 import { useT } from "../../../../shared/i18n";
 import { proxyMissing, useProfile } from "../../../../entities/profile";
 import { bindRefusal, teamRefusal, useInTeam, useRightsChange } from "../../../../entities/space";
-import { duplicateLabels, proxyAddressHint, proxyBulkParse, proxyLabel, type ProxyEntry } from "../../../../entities/proxy";
+import { duplicateLabels, proxyAddressHint, proxyBulkParse, proxyLabel, vlessSummaryTags, type ProxyEntry } from "../../../../entities/proxy";
 
 /** The choice that stands for the form's proxy still to be added. */
 const NEW = "new:";
@@ -201,7 +201,9 @@ function NewLinePanel({ initial, onCancel, onAdd }: { initial: string; onCancel:
             <strong className="text-text-strong-950">{parsed.name}</strong>
             {", "}
             <ProxyAddress kind={parsed.kind} host={parsed.host} port={parsed.port} country={parsed.country} />
-            {parsed.username && `, ${parsed.username}`}
+            {parsed.kind === "vless"
+              ? `, ${vlessSummaryTags(parsed.vless).join(" / ")}`
+              : parsed.username && `, ${parsed.username}`}
           </span>
         ) : (
           <span className="text-text-soft-400">{line.trim() ? t("proxySelect.parseFailed") : t("proxySelect.pasteHint")}</span>

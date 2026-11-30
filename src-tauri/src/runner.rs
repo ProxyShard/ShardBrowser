@@ -1453,8 +1453,8 @@ async fn run_block(
             // call that leaves on the host address beside a browser that did
             // not is two visitors, and the site can see both.
             let via = param(p, "via").unwrap_or("profile");
-            let proxy = match via {
-                "host" => None,
+            let (proxy, _vless_lease) = match via {
+                "host" => (None, None),
                 "profile" if !bound.id.is_empty() => {
                     run.space.still()?;
                     let stored = profile::load_raw(&bound.id)?;
@@ -1465,12 +1465,25 @@ async fn run_block(
                         .and_then(|id| proxy::get(id).ok().flatten())
                         .or(stored.meta.inline_proxy);
                     match bound_proxy {
-                        Some(pr) => Some(pr.to_proxy_server_arg()),
-                        None => None,
+                        Some(pr) => {
+                            let (resolved, lease) = proxy::resolve_transport(&pr).await?;
+                            (Some(resolved.to_proxy_server_arg()), lease)
+                        }
+                        None => (None, None),
                     }
                 }
-                "profile" => None,
-                other => Some(expand(other, vars)),
+                "profile" => (None, None),
+                other => {
+                    let expanded = expand(other, vars);
+                    if expanded.trim_start().to_ascii_lowercase().starts_with("vless://") {
+                        let pr = proxy::parse_single(&expanded)
+                            .context("invalid VLESS proxy URI in http.request")?;
+                        let (resolved, lease) = proxy::resolve_transport(&pr).await?;
+                        (Some(resolved.to_proxy_server_arg()), lease)
+                    } else {
+                        (Some(expanded), None)
+                    }
+                }
             };
 
             let out = crate::requests::send(crate::requests::Request {

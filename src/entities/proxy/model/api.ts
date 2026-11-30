@@ -34,3 +34,11 @@ export type ChangeIpResult = {
   changed: boolean;
 };
 export const proxyChangeIp = (id: string) => invoke<ChangeIpResult>("proxy_change_ip", { id });
+
+export type VlessStatus = {
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+};
+export const vlessStatus = () => invoke<VlessStatus>("vless_status");
+export const vlessEnsure = () => invoke<VlessStatus>("vless_ensure");

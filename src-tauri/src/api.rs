@@ -762,9 +762,9 @@ async fn list_fingerprints() -> ApiResult {
 
 #[derive(Deserialize)]
 struct AddProxyReq {
-    /// "scheme://user:pass@host:port" or "host:port:user:pass"; wins over fields.
+    /// "vless://uuid@host:port?...", "scheme://user:pass@host:port" or "host:port:user:pass"; wins over fields.
     proxy: Option<String>,
-    /// socks5 | http | https (default socks5).
+    /// socks5 | http | https | vless (default socks5).
     kind: Option<String>,
     host: Option<String>,
     port: Option<u16>,
@@ -775,6 +775,8 @@ struct AddProxyReq {
     notes: Option<String>,
     /// #162: the provider's change-IP link; kept on this computer, never returned.
     change_ip_url: Option<String>,
+    #[serde(default)]
+    vless: Option<crate::space::proxy::VlessConfig>,
 }
 
 /// Add proxy (an identical one already stored is reused); returns summary.
@@ -793,7 +795,13 @@ async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq
         let kind = match body.kind.as_deref() {
             Some("http") => crate::space::proxy::ProxyKind::Http,
             Some("https") => crate::space::proxy::ProxyKind::Https,
+            Some("vless") => crate::space::proxy::ProxyKind::Vless,
             _ => crate::space::proxy::ProxyKind::Socks5,
+        };
+        let vless = if kind == crate::space::proxy::ProxyKind::Vless {
+            Some(body.vless.as_ref().map(|v| v.normalized()).unwrap_or_default())
+        } else {
+            None
         };
         crate::space::proxy::ProxyEntry {
             id: String::new(),
@@ -805,6 +813,7 @@ async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq
             password: body.password.clone().unwrap_or_default(),
             country: String::new(),
             notes: String::new(),
+            vless,
         }
     };
     // metadata overrides (applied to parsed entries too).

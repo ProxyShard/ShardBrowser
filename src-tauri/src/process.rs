@@ -114,6 +114,7 @@ impl Tracker {
         udd: PathBuf,
         exit: ExitHook,
         extensions: Vec<String>,
+        vless: Option<crate::vless::VlessLease>,
     ) -> u32 {
         static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = child.id().unwrap_or(0);
@@ -144,6 +145,7 @@ impl Tracker {
         // whole time, so a channel nobody reads is a button that does nothing.
         let started_at = Instant::now();
         tokio::spawn(async move {
+            let _vless = vless;
             watch_child(&profile_id, &udd, &mut child, &mut rx).await;
             // The process we started is gone — which is not the same as the
             // browser being gone.
@@ -748,7 +750,7 @@ mod tests {
         let id = format!("watch-{}", uuid::Uuid::new_v4().simple());
         let udd = tmp_udd();
         let child = tokio::process::Command::new("true").spawn().unwrap();
-        super::Tracker::shared().track(id.clone(), child, udd.clone(), super::ExitHook::Local, Vec::new());
+        super::Tracker::shared().track(id.clone(), child, udd.clone(), super::ExitHook::Local, Vec::new(), None);
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while super::Tracker::shared().is_running(&id) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -879,10 +881,10 @@ mod tests {
         let t = super::Tracker::shared();
         let first = tokio::process::Command::new("sleep").arg("60").spawn().unwrap();
         let first_pid = first.id().unwrap();
-        t.track(id.clone(), first, a.clone(), super::ExitHook::Temporary, Vec::new());
+        t.track(id.clone(), first, a.clone(), super::ExitHook::Temporary, Vec::new(), None);
         let second = tokio::process::Command::new("sleep").arg("60").spawn().unwrap();
         let second_pid = second.id().unwrap();
-        t.track(id.clone(), second, b.clone(), super::ExitHook::Temporary, Vec::new());
+        t.track(id.clone(), second, b.clone(), super::ExitHook::Temporary, Vec::new(), None);
         for _ in 0..100 {
             if !pid_alive(first_pid) {
                 break;

@@ -21,6 +21,8 @@ import { NOT_IN_TEAM, profileFromFingerprint, settle, spaceStateOf, teamInUse, t
 import { SYNC_REFUSALS } from "../../entities/sync/model/types";
 import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
 import type { ProxyEntry, ProxyTestSnapshot } from "../../entities/proxy/model/types";
+import { sameProxy } from "../../entities/proxy/lib/identity";
+import { parseVlessUri } from "../../entities/proxy/lib/vless";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
 import type { Project, RunState, ModuleInfo } from "../../entities/automation/model/types";
 import type { ProfileTemplate } from "../../entities/template/model/types";
@@ -133,7 +135,7 @@ function cloneProfile(src: StoredProfile, name: string): StoredProfile {
 
 function testSnapshot(entry: ProxyEntry, previous?: ProxyTestSnapshot): ProxyTestSnapshot {
   const dead = !entry.host || entry.name.toLowerCase().includes("expired");
-  const isShard = entry.kind === "socks5" && /proxyshard|shardx\./.test(entry.host);
+  const isShard = (entry.kind === "socks5" || entry.kind === "vless") && /proxyshard|shardx\.|vless/.test(entry.host);
   const base = 30 + Math.round(Math.random() * 120);
   return {
     // The backend stamps "@<unix seconds>", as it does everywhere.
@@ -150,18 +152,42 @@ function testSnapshot(entry: ProxyEntry, previous?: ProxyTestSnapshot): ProxyTes
     longitude: dead ? 0 : previous?.longitude ?? 0,
     tcp_ms: dead ? null : base,
     udp_ms: dead ? null : isShard ? base + 14 : null,
-    udp_error: dead ? null : isShard ? null : "SOCKS5 UDP ASSOCIATE refused",
+    udp_error: dead ? null : isShard ? null : `${entry.kind === "vless" ? "VLESS" : "SOCKS5"} UDP ASSOCIATE refused`,
     geo_error: dead ? "connect timed out after 8000 ms" : null,
     provider: "ip-api.com",
   };
 }
 
-/** `host:port`, `host:port:user:pass`, `user:pass@host:port`, `socks5://user:pass@host:port`. */
+function maybeDecodeSubscription(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\n") || trimmed.includes("://")) return raw;
+  const std = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+  try {
+    const decoded = atob(std);
+    if (/^(?:vless|socks5|https?):\/\//im.test(decoded)) return decoded;
+  } catch { /* not base64 subscription */ }
+  return raw;
+}
+
+/** `vless://...`, `host:port`, `host:port:user:pass`, `user:pass@host:port`, `socks5://user:pass@host:port`. */
 function parseProxyLines(text: string, kind: ProxyEntry["kind"]): ProxyEntry[] {
   const out: ProxyEntry[] = [];
-  for (const raw of text.split(/\r?\n/)) {
+  for (const raw of maybeDecodeSubscription(text).split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
+    const vlessInput =
+      /^vless:\/\//i.test(line) ? line : kind === "vless" && !line.includes("://") && line.includes("@") ? `vless://${line}` : null;
+    if (vlessInput) {
+      const parsed = parseVlessUri(vlessInput);
+      if (parsed) {
+        out.push({
+          ...parsed,
+          id: `px-${newId().slice(0, 6)}`,
+          name: parsed.name || `${parsed.host}:${parsed.port}`,
+        });
+      }
+      continue;
+    }
     let k = kind;
     let rest = line;
     const scheme = /^(socks5|https?):\/\//i.exec(rest);
@@ -189,7 +215,7 @@ function parseProxyLines(text: string, kind: ProxyEntry["kind"]): ProxyEntry[] {
 function addProxies(entries: ProxyEntry[], ctx: Ctx): number {
   let n = 0;
   for (const e of entries) {
-    const same = ctx.state.proxies.some((p) => p.kind === e.kind && p.host === e.host && p.port === e.port && p.username === e.username && p.password === e.password);
+    const same = ctx.state.proxies.some((p) => sameProxy(p, e));
     if (same) continue;
     handlers.proxy_save({ entry: { ...e, id: e.id && !ctx.state.proxies.some((p) => p.id === e.id) ? e.id : "" } }, ctx);
     n++;
@@ -1259,6 +1285,8 @@ export const handlers: Record<string, Handler> = {
   automation_export: ({ projectId }, { state }) => { const p = state.automation.find((x) => x.id === projectId); if (!p) throw `project ${projectId} not found`; return { format: 1, exported_at: Math.floor(Date.now() / 1000), project: p, modules: [], needs: p.blocks.filter((b) => b.secrets.length).map((b) => ({ block_id: b.id, label: b.label, params: b.secrets })) }; },
   automation_import: ({ bundle }, ctx) => { const p: Project = JSON.parse(JSON.stringify(bundle.project)); p.id = `proj-${newId().slice(0, 6)}`; ctx.state.automation.push(teamNew(ctx.state, p)); ctx.save(); return p; },
   automation_display: () => ({ server: hostPlatform() === "macOS" ? "quartz" : "x11", limited: false, note: "", browser_placement: true, panels: true }),
+  vless_status: () => ({ installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" }),
+  vless_ensure: () => ({ installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" }),
 
   // ---- Tauri plugins ------------------------------------------------------------
   "plugin:app|version": () => "2.0.3",

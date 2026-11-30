@@ -371,8 +371,8 @@ function snapshot(p: ProxyEntry, minutesAgo: number, ok = true): ProxyTestSnapsh
     latitude: ok ? g[5] : 0,
     longitude: ok ? g[6] : 0,
     tcp_ms: ok ? 38 + base * 2 : null,
-    udp_ms: ok && p.kind === "socks5" && /proxyshard|shardx\./.test(p.host) ? 52 + base * 2 : null,
-    udp_error: ok && !(p.kind === "socks5" && /proxyshard|shardx\./.test(p.host)) ? "SOCKS5 UDP ASSOCIATE refused" : null,
+    udp_ms: ok && (p.kind === "socks5" || p.kind === "vless") && /proxyshard|shardx\.|vless/.test(p.host) ? 52 + base * 2 : null,
+    udp_error: ok && !((p.kind === "socks5" || p.kind === "vless") && /proxyshard|shardx\.|vless/.test(p.host)) ? `${p.kind === "vless" ? "VLESS" : "SOCKS5"} UDP ASSOCIATE refused` : null,
     geo_error: ok ? null : "connect timed out after 8000 ms",
     provider: "ip-api.com",
   };

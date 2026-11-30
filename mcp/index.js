@@ -424,10 +424,10 @@ server.tool("list_proxies", "List stored proxies (no credentials).", {}, async (
 
 server.tool(
   "add_proxy",
-  "Add a proxy to the store. Pass `proxy` as a string (scheme://user:pass@host:port) or explicit fields.",
+  "Add a proxy to the store. Pass `proxy` as a string (vless://uuid@host:port?..., scheme://user:pass@host:port) or explicit fields.",
   {
     proxy: z.string().optional(),
-    kind: z.enum(["socks5", "http", "https"]).optional(),
+    kind: z.enum(["socks5", "http", "https", "vless"]).optional(),
     host: z.string().optional(),
     port: z.number().optional(),
     username: z.string().optional(),

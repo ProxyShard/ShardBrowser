@@ -25,6 +25,7 @@ mod team;
 mod space;
 mod ext_updates;
 mod launcher_update;
+pub mod vless;
 // A live end-to-end check against a real team server and engine, run by hand (macOS, Linux).
 #[cfg(all(test, unix))]
 mod live_e2e;
@@ -1734,6 +1735,7 @@ async fn proxy_bulk_import(text: String, kind: String, epoch: Option<u64>) -> Re
     let default_kind = match kind.as_str() {
         "http" => space::proxy::ProxyKind::Http,
         "https" => space::proxy::ProxyKind::Https,
+        "vless" => space::proxy::ProxyKind::Vless,
         _ => space::proxy::ProxyKind::Socks5,
     };
     let parsed = space::proxy::parse_bulk(&text, default_kind);
@@ -1746,9 +1748,21 @@ fn proxy_bulk_parse(text: String, kind: String) -> Vec<space::proxy::ProxyEntry>
     let default_kind = match kind.as_str() {
         "http" => space::proxy::ProxyKind::Http,
         "https" => space::proxy::ProxyKind::Https,
+        "vless" => space::proxy::ProxyKind::Vless,
         _ => space::proxy::ProxyKind::Socks5,
     };
     space::proxy::parse_bulk(&text, default_kind)
+}
+
+#[tauri::command]
+fn vless_status() -> vless::VlessStatus {
+    vless::status()
+}
+
+#[tauri::command]
+async fn vless_ensure() -> Result<vless::VlessStatus, String> {
+    vless::ensure_xray_binary().await.map_err(|e| e.to_string())?;
+    Ok(vless::status())
 }
 
 /// Persist pre-tested proxies (bulk dialog).
@@ -2898,6 +2912,8 @@ pub fn run() {
             proxy_bulk_import,
             proxy_bulk_parse,
             proxy_bulk_save,
+            vless_status,
+            vless_ensure,
             launch,
             settings_get,
             settings_save,
@@ -3131,6 +3147,8 @@ pub fn run() {
                     api.prevent_exit();
                     exit_app(app, code.unwrap_or(0));
                 }
+            } else if let tauri::RunEvent::Exit = event {
+                vless::shutdown_all();
             }
         });
 }
@@ -3140,6 +3158,7 @@ fn exit_app(app: &tauri::AppHandle, code: i32) {
     use std::sync::atomic::Ordering::SeqCst;
     static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !space::open::any_open() && !space::profile::any_unsealed() {
+        vless::shutdown_all();
         app.exit(code);
         return;
     }
@@ -3151,6 +3170,7 @@ fn exit_app(app: &tauri::AppHandle, code: i32) {
     tauri::async_runtime::spawn(async move {
         space::open::close_all(space::open::QUIT_WAIT).await;
         space::profile::close_unsealed(space::open::QUIT_WAIT).await;
+        vless::shutdown_all();
         CLOSING.store(false, SeqCst);
         app.exit(code);
     });

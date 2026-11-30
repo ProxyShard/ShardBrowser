@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { DialogModal, IconButton, Input, useLatched } from "@proxyshard/shardx-ui-kit";
+import { DialogModal, IconButton, Input, Switch, useLatched } from "@proxyshard/shardx-ui-kit";
 import { EyeIcon, EyeOffIcon } from "../../../shared/icons";
 import { isMod } from "../../../shared/lib/keyboard";
 import { commitFocusedField } from "../../../shared/lib/commitField";
@@ -10,7 +10,22 @@ import { Field } from "../../../shared/ui/Field";
 import { NumField } from "../../../shared/ui/NumField";
 import { SelectField } from "../../../shared/ui/SelectField";
 import { useT } from "../../../shared/i18n";
-import { proxyRotationGet, proxyRotationSet, useProxy, useRotation, type ProxyEntry } from "../../../entities/proxy";
+import {
+  emptyVlessConfig,
+  normalizeVlessConfig,
+  parseVlessUri,
+  proxyRotationGet,
+  proxyRotationSet,
+  sameVlessConfig,
+  useProxy,
+  useRotation,
+  VLESS_FINGERPRINTS,
+  VLESS_FLOWS,
+  VLESS_NETWORKS,
+  VLESS_SECURITIES,
+  type ProxyEntry,
+  type VlessConfig,
+} from "../../../entities/proxy";
 
 const FIELDS = ["name", "kind", "host", "port", "username", "password", "country", "notes"] as const;
 
@@ -37,6 +52,8 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   const [blurred, setBlurred] = useState(false);
   const [tried, setTried] = useState(false);
   const [shownPassword, setShownPassword] = useState(false);
+  const [vlessPaste, setVlessPaste] = useState("");
+  const [vlessPasteBad, setVlessPasteBad] = useState(false);
   // The port field shows text that is not a port (emptied, a letter): the
   // draft keeps the last good one, which is not what the field shows, so
   // Save waits until it is a port again.
@@ -55,7 +72,14 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   const linkOk = link.trim() === "" || /^https?:\/\/\S+$/i.test(link.trim());
 
   const changed = opened && draft ? FIELDS.filter((k) => draft[k] !== opened[k]) : [];
-  const dirty = changed.length > 0 || linkChanged;
+  const vlessChanged = !!(
+    opened &&
+    draft &&
+    (draft.kind === "vless" || opened.kind === "vless") &&
+    !sameVlessConfig(draft.vless, opened.vless)
+  );
+  const entryDirty = changed.length > 0 || vlessChanged;
+  const dirty = entryDirty || linkChanged;
 
   // Gone before it opened, or while it is open (deleted elsewhere): saving
   // would bring it back, so the dialog closes and says why. "Could not be
@@ -69,8 +93,9 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   }, [open, gone, dirty, opened, onClose, t]);
 
   const hostOk = !!draft?.host.trim();
+  const uuidOk = draft?.kind !== "vless" || !!draft.username.trim();
   const saving = status === "saving";
-  const canSave = !!draft && hostOk && !portBad && linkOk && dirty && !saving;
+  const canSave = !!draft && hostOk && uuidOk && !portBad && linkOk && dirty && !saving;
   const name = opened ? opened.name || `${opened.host}:${opened.port}` : "";
 
   const patch = (changes: Partial<ProxyEntry>) => {
@@ -78,21 +103,59 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
     if (status === "error") setStatus("idle");
   };
 
+  const patchVless = (changes: Partial<VlessConfig>) => {
+    setDraft((d) => d && { ...d, vless: { ...(d.vless ?? emptyVlessConfig()), ...changes } });
+    if (status === "error") setStatus("idle");
+  };
+  const optList = (
+    items: readonly { value: string; label?: string }[],
+    fallback: (value: string) => string = (value) => value,
+  ) => items.map((o) => ({ value: o.value, label: o.label ?? fallback(o.value) }));
+
+  const applyVlessUri = (raw: string) => {
+    setVlessPaste(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setVlessPasteBad(false);
+      return;
+    }
+    const parsed = parseVlessUri(trimmed);
+    if (parsed && draft) {
+      patch({
+        host: parsed.host,
+        port: parsed.port,
+        username: parsed.username,
+        password: "",
+        name: parsed.name || draft.name,
+        vless: normalizeVlessConfig(parsed.vless),
+      });
+      setVlessPaste("");
+      setVlessPasteBad(false);
+      toast.ok(t("editProxy.vlessPasted"));
+    }
+  };
+
   /** Saves what was changed over the proxy as it is now, so a change made
    *  elsewhere meanwhile (a test filling in the country) survives. True when written. */
   const save = async (): Promise<boolean> => {
     if (!opened || !draft || busy.current) return false;
-    if (!hostOk || portBad || !linkOk) { setTried(true); return false; }
+    if (!hostOk || !uuidOk || portBad || !linkOk) { setTried(true); return false; }
     if (!dirty) return true;
     const base = useProxy.getState().proxies.find((p) => p.id === id);
     if (!base) return false;
     busy.current = true;
     setStatus("saving");
     const merged = { ...base, ...Object.fromEntries(changed.map((k) => [k, draft[k]])) } as ProxyEntry;
+    if (merged.kind === "vless") {
+      merged.vless = normalizeVlessConfig(draft.vless);
+      merged.password = "";
+    } else {
+      delete merged.vless;
+    }
     // A pasted value often carries a stray space, and the proxy then fails
     // for no visible reason (WIG-03). The password stays as typed.
     const entry = { ...merged, host: merged.host.trim(), username: merged.username.trim(), country: merged.country.trim().toUpperCase() };
-    let ok = changed.length === 0 || await saveProxy(entry);
+    let ok = !entryDirty || await saveProxy(entry);
     if (ok && linkChanged) {
       ok = await proxyRotationSet(id, link.trim() || null).then(() => true, () => false);
       void useRotation.getState().load();
@@ -126,10 +189,12 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   }, [open]);
 
   if (!draft) return null;
+  const vless = normalizeVlessConfig(draft.vless);
   const note = status === "error" ? (
     <span role="alert" className="text-error-text">{t("editProxy.saveFailed")}</span>
   ) : saving ? null
     : !hostOk ? t("editProxy.hostRequired")
+    : !uuidOk ? t("editProxy.uuidRequired")
     : portBad ? t("numField.invalidRange", { min: 1, max: 65535 })
     : !dirty ? t("editProxy.noChanges")
     : null;
@@ -162,15 +227,29 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
             <SelectField
               label={t("proxyEditor.typeLabel")}
               value={draft.kind}
-              onChange={(kind) => patch({ kind })}
+              onChange={(kind) => patch(kind === "vless" ? { kind, vless: draft.vless ?? emptyVlessConfig() } : { kind })}
               options={[
                 { value: "socks5" as const, label: "SOCKS5" },
                 { value: "http" as const, label: "HTTP" },
                 { value: "https" as const, label: "HTTPS" },
+                { value: "vless" as const, label: "VLESS" },
               ]}
             />
             <Field label={t("proxyEditor.countryLabel")} value={draft.country} onChange={(country) => patch({ country })} />
           </div>
+          {draft.kind === "vless" && (
+            <Input
+              label={t("editProxy.vlessPasteLabel")}
+              inputSize="xsmall"
+              wrapperClassName="gap-[6px]"
+              className="mono"
+              placeholder={t("editProxy.vlessPastePlaceholder")}
+              value={vlessPaste}
+              error={vlessPasteBad ? t("editProxy.vlessPasteBad") : undefined}
+              onChange={(e) => applyVlessUri(e.target.value)}
+              onBlur={() => setVlessPasteBad(!!vlessPaste.trim() && !parseVlessUri(vlessPaste.trim()))}
+            />
+          )}
           <div className="grid grid-cols-[1fr_96px] gap-stack-md">
             <Input
               label={t("proxyEditor.hostLabel")}
@@ -186,35 +265,150 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
             />
             <NumField label={t("proxyEditor.portLabel")} value={draft.port} min={1} max={65535} onChange={(port) => patch({ port })} onInvalid={setPortBad} />
           </div>
-          <div className="grid grid-cols-2 gap-stack-md">
-            <Field label={t("proxyEditor.usernameLabel")} value={draft.username} onChange={(username) => patch({ username })} />
-            {/* The eye sits inside the field, so the field keeps the column's
-                trailing edge (LAYOUT-15). One name, "Show password"; whether it
-                is shown is `aria-pressed` (PC-073). One ring, never cut off
-                (Pair 18 review, I2): while the eye has focus the field's own
-                ring stands down, and the eye draws the 2 px ring inside its box,
-                within the field's frame. */}
-            <Input
-              label={t("proxyEditor.passwordLabel")}
-              inputSize="xsmall"
-              wrapperClassName="gap-[6px]"
-              className="[&:has(button:focus)]:outline-hidden"
-              secret
-              type={shownPassword ? "text" : "password"}
-              value={draft.password}
-              onChange={(e) => patch({ password: e.target.value })}
-              rightIcon={
-                <IconButton
-                  size="3xsmall"
-                  className="focus-ring-inset"
-                  label={t("proxyPeek.showPassword")}
-                  aria-pressed={shownPassword}
-                  icon={shownPassword ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
-                  onClick={() => setShownPassword((v) => !v)}
+          {draft.kind === "vless" ? (
+            <>
+              <Input
+                label={t("proxyEditor.uuidLabel")}
+                inputSize="xsmall"
+                wrapperClassName="gap-[6px]"
+                className="mono [&:has(button:focus)]:outline-hidden"
+                secret
+                required
+                aria-invalid={!uuidOk || undefined}
+                type={shownPassword ? "text" : "password"}
+                value={draft.username}
+                error={!uuidOk && tried ? t("editProxy.uuidRequired") : undefined}
+                onChange={(e) => patch({ username: e.target.value })}
+                rightIcon={
+                  <IconButton
+                    size="3xsmall"
+                    className="focus-ring-inset"
+                    label={t("proxyPeek.showUuid")}
+                    aria-pressed={shownPassword}
+                    icon={shownPassword ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                    onClick={() => setShownPassword((v) => !v)}
+                  />
+                }
+              />
+              <div className="grid grid-cols-2 gap-stack-md">
+                <SelectField
+                  label={t("proxyEditor.vlessSecurity")}
+                  value={vless.security || "none"}
+                  onChange={(security) => patchVless({ security })}
+                  options={optList(VLESS_SECURITIES, () => t("proxyPeek.none"))}
                 />
-              }
-            />
-          </div>
+                <SelectField
+                  label={t("proxyEditor.vlessTransport")}
+                  value={vless.network || "tcp"}
+                  onChange={(network) => patchVless({ network })}
+                  options={optList(VLESS_NETWORKS)}
+                />
+              </div>
+              {vless.security !== "none" && (
+                <div className="grid grid-cols-2 gap-stack-md">
+                  <Field label={t("proxyEditor.vlessSni")} mono value={vless.sni ?? ""} onChange={(sni) => patchVless({ sni })} />
+                  <SelectField
+                    label={t("proxyEditor.vlessFingerprint")}
+                    value={vless.fingerprint ?? ""}
+                    onChange={(fingerprint) => patchVless({ fingerprint })}
+                    options={optList(VLESS_FINGERPRINTS, (v) =>
+                      v === "random" ? t("proxyEditor.optRandom")
+                      : v === "randomized" ? t("proxyEditor.optRandomized")
+                      : t("proxyEditor.optDefault"),
+                    )}
+                  />
+                </div>
+              )}
+              {vless.security === "reality" && (
+                <>
+                  <div className="grid grid-cols-2 gap-stack-md">
+                    <Field label={t("proxyEditor.vlessPublicKey")} mono value={vless.public_key ?? ""} onChange={(public_key) => patchVless({ public_key })} />
+                    <Field label={t("proxyEditor.vlessShortId")} mono value={vless.short_id ?? ""} onChange={(short_id) => patchVless({ short_id })} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-stack-md">
+                    <Field label={t("proxyEditor.vlessSpiderX")} mono value={vless.spider_x ?? ""} onChange={(spider_x) => patchVless({ spider_x })} />
+                    <Field label={t("proxyEditor.vlessPqv")} mono value={vless.pqv ?? ""} onChange={(pqv) => patchVless({ pqv })} />
+                  </div>
+                </>
+              )}
+              {vless.security === "tls" && (
+                <div className="grid grid-cols-2 items-center gap-stack-md">
+                  <Field label={t("proxyEditor.vlessAlpn")} mono placeholder="h2,http/1.1" value={vless.alpn ?? ""} onChange={(alpn) => patchVless({ alpn })} />
+                  <label className="flex items-center justify-between gap-2 pt-4 text-secondary text-text-sub-600">
+                    <span>{t("proxyEditor.vlessAllowInsecure")}</span>
+                    <Switch checked={!!vless.allow_insecure} onChange={(allow_insecure) => patchVless({ allow_insecure })} />
+                  </label>
+                </div>
+              )}
+              {vless.network === "tcp" && (
+                <div className="grid grid-cols-2 gap-stack-md">
+                  <SelectField
+                    label={t("proxyEditor.vlessFlow")}
+                    value={vless.flow ?? ""}
+                    onChange={(flow) => patchVless({ flow })}
+                    options={optList(VLESS_FLOWS, () => t("proxyPeek.none"))}
+                  />
+                  <Field label={t("proxyEditor.vlessHeaderType")} mono placeholder="none" value={vless.header_type ?? ""} onChange={(header_type) => patchVless({ header_type })} />
+                </div>
+              )}
+              {(vless.network === "ws" || vless.network === "httpupgrade" || vless.network === "xhttp") && (
+                <div className="grid grid-cols-2 gap-stack-md">
+                  <Field label={t("proxyEditor.vlessHost")} mono value={vless.host ?? ""} onChange={(host) => patchVless({ host })} />
+                  <Field label={t("proxyEditor.vlessPath")} mono placeholder="/" value={vless.path ?? ""} onChange={(path) => patchVless({ path })} />
+                </div>
+              )}
+              {vless.network === "xhttp" && (
+                <div className="grid grid-cols-2 gap-stack-md">
+                  <Field label={t("proxyEditor.vlessMode")} mono placeholder="auto" value={vless.mode ?? ""} onChange={(mode) => patchVless({ mode })} />
+                  <Field label={t("proxyEditor.vlessExtra")} mono placeholder='{"xhttpSettings":{}}' value={vless.extra ?? ""} onChange={(extra) => patchVless({ extra })} />
+                </div>
+              )}
+              {vless.network === "grpc" && (
+                <div className="grid grid-cols-2 gap-stack-md">
+                  <Field label={t("proxyEditor.vlessServiceName")} mono value={vless.service_name ?? ""} onChange={(service_name) => patchVless({ service_name })} />
+                  <Field label={t("proxyEditor.vlessAuthority")} mono value={vless.authority ?? ""} onChange={(authority) => patchVless({ authority })} />
+                  <Field label={t("proxyEditor.vlessMode")} mono placeholder="gun" value={vless.mode ?? ""} onChange={(mode) => patchVless({ mode })} />
+                </div>
+              )}
+              {vless.network === "kcp" && (
+                <div className="grid grid-cols-2 gap-stack-md">
+                  <Field label={t("proxyEditor.vlessHeaderType")} mono placeholder="none" value={vless.header_type ?? ""} onChange={(header_type) => patchVless({ header_type })} />
+                  <Field label={t("proxyEditor.vlessSeed")} mono value={vless.seed ?? ""} onChange={(seed) => patchVless({ seed })} />
+                </div>
+              )}
+              <Field label={t("proxyEditor.vlessEncryption")} mono placeholder="none" value={vless.encryption ?? "none"} onChange={(encryption) => patchVless({ encryption })} />
+            </>
+          ) : (
+            <div className="grid grid-cols-2 gap-stack-md">
+              <Field label={t("proxyEditor.usernameLabel")} value={draft.username} onChange={(username) => patch({ username })} />
+              {/* The eye sits inside the field, so the field keeps the column's
+                  trailing edge (LAYOUT-15). One name, "Show password"; whether it
+                  is shown is `aria-pressed` (PC-073). One ring, never cut off
+                  (Pair 18 review, I2): while the eye has focus the field's own
+                  ring stands down, and the eye draws the 2 px ring inside its box,
+                  within the field's frame. */}
+              <Input
+                label={t("proxyEditor.passwordLabel")}
+                inputSize="xsmall"
+                wrapperClassName="gap-[6px]"
+                className="[&:has(button:focus)]:outline-hidden"
+                secret
+                type={shownPassword ? "text" : "password"}
+                value={draft.password}
+                onChange={(e) => patch({ password: e.target.value })}
+                rightIcon={
+                  <IconButton
+                    size="3xsmall"
+                    className="focus-ring-inset"
+                    label={t("proxyPeek.showPassword")}
+                    aria-pressed={shownPassword}
+                    icon={shownPassword ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                    onClick={() => setShownPassword((v) => !v)}
+                  />
+                }
+              />
+            </div>
+          )}
           <Field label={t("proxyPeek.notes")} value={draft.notes} onChange={(notes) => patch({ notes })} />
           {/* #162: kept on this computer only, like a password; never sent to a team. */}
           <Field

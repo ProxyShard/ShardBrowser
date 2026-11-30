@@ -2473,8 +2473,8 @@ components:
       properties:
         proxy:
           type: string
-          description: "`scheme://user:pass@host:port` or `host:port:user:pass`."
-        kind: { type: string, enum: [socks5, http, https] }
+          description: "`vless://uuid@host:port?...`, `scheme://user:pass@host:port` or `host:port:user:pass`."
+        kind: { type: string, enum: [socks5, http, https, vless] }
         host: { type: string }
         port: { type: integer }
         username: { type: string }
@@ -2485,6 +2485,33 @@ components:
         change_ip_url:
           type: string
           description: "The provider's change-IP link (http/https). Kept on this computer only, never returned."
+        vless:
+          $ref: "#/components/schemas/VlessConfig"
+
+    VlessConfig:
+      type: object
+      description: Extra transport and security parameters for VLESS proxies (the UUID sits in `username`).
+      properties:
+        encryption: { type: string, default: none }
+        flow: { type: string }
+        network: { type: string, default: tcp }
+        security: { type: string, default: none }
+        sni: { type: string }
+        fingerprint: { type: string }
+        public_key: { type: string }
+        short_id: { type: string }
+        spider_x: { type: string }
+        pqv: { type: string }
+        alpn: { type: string }
+        allow_insecure: { type: boolean }
+        host: { type: string }
+        path: { type: string }
+        service_name: { type: string }
+        authority: { type: string }
+        mode: { type: string }
+        header_type: { type: string }
+        seed: { type: string }
+        extra: { type: string }
 
     ProxySummary:
       type: object
@@ -2492,7 +2519,7 @@ components:
       properties:
         id: { type: string }
         name: { type: string }
-        kind: { type: string, enum: [socks5, http, https] }
+        kind: { type: string, enum: [socks5, http, https, vless] }
         host: { type: string }
         port: { type: integer }
         country: { type: string, description: Informational tag (e.g. "US"). }
@@ -2528,13 +2555,15 @@ components:
       properties:
         id: { type: string }
         name: { type: string }
-        kind: { type: string, enum: [socks5, http, https] }
+        kind: { type: string, enum: [socks5, http, https, vless] }
         host: { type: string }
         port: { type: integer }
         username: { type: string }
         password: { type: string }
         country: { type: string }
         notes: { type: string }
+        vless:
+          $ref: "#/components/schemas/VlessConfig"
 
     AutomationBranch:
       description: |

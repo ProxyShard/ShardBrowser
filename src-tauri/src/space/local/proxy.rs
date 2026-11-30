@@ -12,6 +12,105 @@ pub enum ProxyKind {
     Socks5,
     Http,
     Https,
+    Vless,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VlessConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub encryption: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub network: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub security: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sni: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub short_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spider_x: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pqv: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alpn: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_insecure: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_header: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub authority: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub seed: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra: String,
+}
+
+impl VlessConfig {
+    pub fn normalized(&self) -> Self {
+        let enc_trimmed = self.encryption.trim();
+        let encryption = if enc_trimmed.is_empty() || enc_trimmed.eq_ignore_ascii_case("none") {
+            "none".to_string()
+        } else {
+            enc_trimmed.to_string()
+        };
+        let network = match self.network.trim().to_ascii_lowercase().as_str() {
+            "" | "raw" => "tcp".to_string(),
+            "splithttp" => "xhttp".to_string(),
+            "h2" => "http".to_string(),
+            other => other.to_string(),
+        };
+        let security = match self.security.trim().to_ascii_lowercase().as_str() {
+            "" => "none".to_string(),
+            other => other.to_string(),
+        };
+        let alpn = self
+            .alpn
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        Self {
+            encryption,
+            flow: self.flow.trim().to_string(),
+            network,
+            security,
+            sni: self.sni.trim().to_string(),
+            fingerprint: self.fingerprint.trim().to_ascii_lowercase(),
+            public_key: self.public_key.trim().to_string(),
+            short_id: self.short_id.trim().to_string(),
+            spider_x: self.spider_x.trim().to_string(),
+            pqv: self.pqv.trim().to_string(),
+            alpn,
+            allow_insecure: self.allow_insecure,
+            host_header: self.host_header.trim().to_string(),
+            path: self.path.trim().to_string(),
+            service_name: self.service_name.trim().to_string(),
+            authority: self.authority.trim().to_string(),
+            mode: self.mode.trim().to_ascii_lowercase(),
+            header_type: self.header_type.trim().to_ascii_lowercase(),
+            seed: self.seed.trim().to_string(),
+            extra: self.extra.trim().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,20 +131,86 @@ pub struct ProxyEntry {
     /// Free-form note.
     #[serde(default)]
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless: Option<VlessConfig>,
 }
 
 impl ProxyEntry {
-    /// The same proxy as `other`: one kind, host, port, user and password.
+    /// The same proxy as `other`: one kind, host, port, user and password
+    /// (plus normalized VLESS settings when `kind` is `Vless`).
     /// The password counts: providers that carry a session or routing
     /// parameters in it (a sticky session, a country) serve different exits
     /// from one host, port and user, so those are different proxies. Only an
     /// identical one is skipped on import.
     pub fn same_proxy(&self, other: &ProxyEntry) -> bool {
-        self.kind == other.kind
+        let base = self.kind == other.kind
             && self.host == other.host
             && self.port == other.port
             && self.username == other.username
-            && self.password == other.password
+            && self.password == other.password;
+        if !base {
+            return false;
+        }
+        if matches!(self.kind, ProxyKind::Vless) {
+            self.vless.clone().unwrap_or_default().normalized()
+                == other.vless.clone().unwrap_or_default().normalized()
+        } else {
+            true
+        }
+    }
+
+    /// Encode this VLESS proxy into a standard `vless://` share link.
+    pub fn to_vless_uri(&self) -> String {
+        let cfg = self.vless.clone().unwrap_or_default().normalized();
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let mut params: Vec<String> = Vec::new();
+        let mut push_kv = |k: &str, v: &str| {
+            if !v.is_empty() {
+                params.push(format!("{k}={}", percent_encode_userinfo(v)));
+            }
+        };
+        push_kv("encryption", &cfg.encryption);
+        push_kv("security", &cfg.security);
+        push_kv("type", &cfg.network);
+        push_kv("flow", &cfg.flow);
+        push_kv("sni", &cfg.sni);
+        push_kv("fp", &cfg.fingerprint);
+        push_kv("pbk", &cfg.public_key);
+        push_kv("sid", &cfg.short_id);
+        push_kv("spx", &cfg.spider_x);
+        push_kv("pqv", &cfg.pqv);
+        push_kv("alpn", &cfg.alpn);
+        if cfg.allow_insecure {
+            push_kv("allowInsecure", "1");
+        }
+        push_kv("host", &cfg.host_header);
+        push_kv("path", &cfg.path);
+        push_kv("serviceName", &cfg.service_name);
+        push_kv("authority", &cfg.authority);
+        push_kv("mode", &cfg.mode);
+        push_kv("headerType", &cfg.header_type);
+        push_kv("seed", &cfg.seed);
+        push_kv("extra", &cfg.extra);
+
+        let mut uri = format!(
+            "vless://{}@{}:{}",
+            percent_encode_userinfo(&self.username),
+            host,
+            self.port
+        );
+        if !params.is_empty() {
+            uri.push('?');
+            uri.push_str(&params.join("&"));
+        }
+        if !self.name.is_empty() && self.name != format!("{}:{}", self.host, self.port) {
+            uri.push('#');
+            uri.push_str(&percent_encode_userinfo(&self.name));
+        }
+        uri
     }
 
     /// Build `--proxy-server=<scheme>://[user:pass@]host:port` for ShardX.
@@ -54,6 +219,7 @@ impl ProxyEntry {
             ProxyKind::Socks5 => "socks5",
             ProxyKind::Http => "http",
             ProxyKind::Https => "https",
+            ProxyKind::Vless => return self.to_vless_uri(),
         };
         let host_port = format!("{}:{}", self.host, self.port);
         if self.username.is_empty() && self.password.is_empty() {
@@ -195,6 +361,7 @@ pub(in crate::space) fn upsert_for_binding(mut entry: ProxyEntry, bound_id: Opti
         if let Some(slot) = s.proxies.iter_mut().find(|p| {
             p.id == bound
                 && p.kind == entry.kind
+                && !matches!(entry.kind, ProxyKind::Vless)
                 && p.host == entry.host
                 && p.port == entry.port
                 && p.username == entry.username
@@ -350,6 +517,18 @@ where
     Ok(())
 }
 
+pub async fn resolve_transport(entry: &ProxyEntry) -> Result<(ProxyEntry, Option<crate::vless::VlessLease>)> {
+    if matches!(entry.kind, ProxyKind::Vless) {
+        let lease = crate::vless::acquire(entry).await?;
+        let mut local = lease.local_socks5();
+        local.id = entry.id.clone();
+        local.country = entry.country.clone();
+        Ok((local, Some(lease)))
+    } else {
+        Ok((entry.clone(), None))
+    }
+}
+
 /// SOCKS5/HTTP CONNECT probe; returns RTT in ms on success.
 ///
 /// The handshake alone proves only that the proxy let us in. A gateway whose
@@ -358,6 +537,11 @@ where
 /// call such a proxy reachable. Every kind now ends with a real CONNECT to
 /// `PROBE_HOST`, and only the answer to that decides.
 pub async fn probe(entry: &ProxyEntry) -> Result<u128> {
+    let (effective, _lease) = resolve_transport(entry).await?;
+    probe_direct(&effective).await
+}
+
+async fn probe_direct(entry: &ProxyEntry) -> Result<u128> {
     // One deadline over the whole exchange as well as one per step. A proxy
     // that answers every read just inside the step timeout could otherwise
     // string them together and hold a test slot far longer than any of them.
@@ -390,6 +574,9 @@ async fn probe_inner(entry: &ProxyEntry) -> Result<u128> {
             anyhow::bail!("the proxy answered {} for {url}", resp.status());
         }
         return Ok(started.elapsed().as_millis());
+    }
+    if matches!(entry.kind, ProxyKind::Vless) {
+        anyhow::bail!("VLESS proxy must be bridged before probing");
     }
 
     let started = Instant::now();
@@ -472,6 +659,7 @@ async fn probe_inner(entry: &ProxyEntry) -> Result<u128> {
                 anyhow::bail!("CONNECT failed: {first_line}");
             }
         }
+        ProxyKind::Vless => unreachable!("handled above"),
     }
     Ok(started.elapsed().as_millis())
 }
@@ -479,7 +667,8 @@ async fn probe_inner(entry: &ProxyEntry) -> Result<u128> {
 // ---- Bulk import ----
 //
 // Accepted: socks5://user:pass@host:port, user:pass@host:port, host:port:user:pass,
-//           host:port@user:pass, host:port. A trailing `#` is the proxy's name
+//           host:port@user:pass, host:port, vless://uuid@host:port?params#name,
+//           or base64-encoded VLESS subscriptions. A trailing `#` is the proxy's name
 //           (`#facebook`); `country=X` and `note=Y` there are still read, for
 //           lines exported by older builds, but the country a proxy reports is
 //           filled in by its test. Whole-line `#` comments are skipped.
@@ -490,9 +679,38 @@ pub fn parse_single(line: &str) -> Option<ProxyEntry> {
     parse_one(line.trim(), &ProxyKind::Socks5)
 }
 
+fn maybe_decode_vless_subscription(text: &str) -> Option<String> {
+    use base64::{
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+        Engine as _,
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains(':') {
+        return None;
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 12 {
+        return None;
+    }
+    let bytes = STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded.to_ascii_lowercase().contains("vless://") {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
 pub fn parse_bulk(text: &str, default_kind: ProxyKind) -> Vec<ProxyEntry> {
+    let decoded = maybe_decode_vless_subscription(text);
+    let source = decoded.as_deref().unwrap_or(text);
     let mut out = Vec::new();
-    for raw in text.lines() {
+    for raw in source.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -504,7 +722,109 @@ pub fn parse_bulk(text: &str, default_kind: ProxyKind) -> Vec<ProxyEntry> {
     out
 }
 
+pub fn parse_vless_uri(raw: &str) -> Option<ProxyEntry> {
+    let trimmed = raw.trim();
+    if !trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vless://"))
+    {
+        return None;
+    }
+    let body = &trimmed[8..];
+    let (before_frag, frag) = match body.find('#') {
+        Some(i) => (&body[..i], Some(body[i + 1..].trim())),
+        None => (body, None),
+    };
+    let (authority, query) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..])),
+        None => (before_frag, None),
+    };
+    let (uuid_raw, hostport_raw) = authority.rsplit_once('@')?;
+    let uuid = percent_decode_userinfo(uuid_raw).trim().to_string();
+    if uuid.is_empty() {
+        return None;
+    }
+    let hostport = hostport_raw.trim().trim_end_matches('/');
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let h = &rest[..end];
+        let p_str = rest[end + 1..].strip_prefix(':')?;
+        (h.trim(), p_str.trim().parse::<u16>().ok()?)
+    } else {
+        let (h, p_str) = hostport.rsplit_once(':')?;
+        (h.trim(), p_str.trim().parse::<u16>().ok()?)
+    };
+    if host.is_empty() || port == 0 || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let mut cfg = VlessConfig::default();
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let val = percent_decode_userinfo(v);
+            match k.trim().to_ascii_lowercase().as_str() {
+                "encryption" => cfg.encryption = val,
+                "flow" => cfg.flow = val,
+                "type" | "net" | "method" => cfg.network = val,
+                "security" => cfg.security = val,
+                "sni" | "peer" => cfg.sni = val,
+                "fp" => cfg.fingerprint = val,
+                "pbk" => cfg.public_key = val,
+                "sid" => cfg.short_id = val,
+                "spx" => cfg.spider_x = val,
+                "pqv" => cfg.pqv = val,
+                "alpn" => cfg.alpn = val,
+                "allowinsecure" | "insecure" => {
+                    cfg.allow_insecure = val == "1" || val.eq_ignore_ascii_case("true");
+                }
+                "host" => cfg.host_header = val,
+                "path" => cfg.path = val,
+                "servicename" => cfg.service_name = val,
+                "authority" => cfg.authority = val,
+                "mode" => cfg.mode = val,
+                "headertype" => cfg.header_type = val,
+                "seed" => cfg.seed = val,
+                "extra" => cfg.extra = val,
+                _ => {}
+            }
+        }
+    }
+
+    let name = frag
+        .map(|f| percent_decode_userinfo(f).trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("{host}:{port}"));
+
+    Some(ProxyEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        kind: ProxyKind::Vless,
+        host: host.to_string(),
+        port,
+        username: uuid,
+        password: String::new(),
+        country: String::new(),
+        notes: String::new(),
+        vless: Some(cfg.normalized()),
+    })
+}
+
 fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
+    if line
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vless://"))
+    {
+        return parse_vless_uri(line);
+    }
+    if matches!(default_kind, ProxyKind::Vless) && !line.contains("://") && line.contains('@') {
+        if let Some(p) = parse_vless_uri(&format!("vless://{line}")) {
+            return Some(p);
+        }
+    }
     // Optional trailing `# country=US note=foo`.
     let (main, comment) = match line.find('#') {
         Some(i) => (line[..i].trim(), Some(line[i + 1..].trim())),
@@ -574,6 +894,7 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         password: pass,
         country,
         notes,
+        vless: None,
     })
 }
 
@@ -675,6 +996,11 @@ pub async fn can_send_udp_directly() -> bool {
 }
 
 pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
+    let (effective, _lease) = resolve_transport(entry).await?;
+    probe_udp_direct(&effective).await
+}
+
+async fn probe_udp_direct(entry: &ProxyEntry) -> Result<u128> {
     tokio::time::timeout(TEST_DEADLINE, probe_udp_inner(entry))
         .await
         .map_err(|_| anyhow::anyhow!("the proxy did not finish the UDP exchange in time"))?
@@ -910,6 +1236,7 @@ pub struct ChangeIp {
 /// little after it answers. A refusal is reported, not retried — rotation is
 /// rate-limited.
 pub(in crate::space) async fn change_ip(entry: &ProxyEntry, url: &str, before: Option<String>) -> Result<ChangeIp> {
+    let (effective, _lease) = resolve_transport(entry).await?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .connect_timeout(std::time::Duration::from_secs(8))
@@ -928,7 +1255,7 @@ pub(in crate::space) async fn change_ip(entry: &ProxyEntry, url: &str, before: O
     let mut after = None;
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        if let Ok(geo) = geo_check(entry, None).await {
+        if let Ok(geo) = geo_check_via_direct(Some(&effective), None).await {
             let moved = before.as_deref().map_or(true, |b| b != geo.ip);
             after = Some(geo);
             if moved {
@@ -950,6 +1277,7 @@ pub(in crate::space) fn reqwest_proxy(entry: &ProxyEntry) -> Result<reqwest::Pro
         ProxyKind::Socks5 => "socks5h",
         ProxyKind::Http => "http",
         ProxyKind::Https => "https",
+        ProxyKind::Vless => anyhow::bail!("VLESS proxy must be bridged before HTTP client use"),
     };
     let proxy_url = if entry.username.is_empty() && entry.password.is_empty() {
         format!("{scheme}://{}:{}", entry.host, entry.port)
@@ -1045,6 +1373,17 @@ fn parse_any_geo(text: &str, provider: &str) -> Result<GeoInfo> {
 /// Probe geo through `entry` if Some, else direct. Tries the chosen provider,
 /// then the others; the error carries what each one said.
 pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option<String>) -> Result<GeoInfo> {
+    let (effective_owned, _lease) = match entry {
+        Some(e) if matches!(e.kind, ProxyKind::Vless) => {
+            let (local, lease) = resolve_transport(e).await?;
+            (Some(local), lease)
+        }
+        _ => (None, None),
+    };
+    geo_check_via_direct(effective_owned.as_ref().or(entry), provider_override).await
+}
+
+async fn geo_check_via_direct(entry: Option<&ProxyEntry>, provider_override: Option<String>) -> Result<GeoInfo> {
     let chosen = provider_override
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| settings::load().ok().and_then(|s| s.geo_checker).unwrap_or_else(|| "ip-api.com".into()));
@@ -1449,10 +1788,33 @@ pub(in crate::space) async fn full_test(entry: &ProxyEntry) -> Result<TestSnapsh
 /// three separate questions to the same proxy.
 pub(in crate::space) async fn measure(entry: &ProxyEntry) -> TestSnapshot {
     let now = unix_now();
+    let (effective, _lease) = match resolve_transport(entry).await {
+        Ok(v) => v,
+        Err(e) => {
+            return TestSnapshot {
+                first_seen: String::new(),
+                last_seen: now,
+                ip: String::new(),
+                country_code: String::new(),
+                country: String::new(),
+                region: String::new(),
+                city: String::new(),
+                isp: String::new(),
+                timezone: String::new(),
+                latitude: 0.0,
+                longitude: 0.0,
+                tcp_ms: None,
+                udp_ms: None,
+                udp_error: None,
+                geo_error: Some(format!("VLESS tunnel failed: {e:#}")),
+                provider: String::new(),
+            };
+        }
+    };
 
     let udp_fut = async {
-        if matches!(entry.kind, ProxyKind::Socks5) {
-            Some(probe_udp(entry).await)
+        if matches!(effective.kind, ProxyKind::Socks5) {
+            Some(probe_udp_direct(&effective).await)
         } else {
             None
         }
@@ -1461,11 +1823,11 @@ pub(in crate::space) async fn measure(entry: &ProxyEntry) -> TestSnapshot {
     // else still shows how long a round trip through it takes.
     let geo_fut = async {
         let started = std::time::Instant::now();
-        let res = geo_check(entry, None).await;
+        let res = geo_check_via_direct(Some(&effective), None).await;
         (res, started.elapsed().as_millis())
     };
     let (tcp_res, udp_res, (geo_res, geo_ms)) =
-        tokio::join!(probe(entry), udp_fut, geo_fut);
+        tokio::join!(probe_direct(&effective), udp_fut, geo_fut);
 
     // An answer from a geo service IS the proxy working: the request went out
     // through it and came back. So its address is kept whenever it arrived,
@@ -1792,5 +2154,61 @@ mod tests {
         let g = parse_any_geo(" 9.9.9.9\n", "custom").unwrap();
         assert_eq!((g.ip.as_str(), g.country_code.as_str()), ("9.9.9.9", ""));
         assert!(parse_any_geo("<html>blocked</html>", "custom").is_err());
+    }
+
+    #[test]
+    fn parses_vless_reality_ws_xhttp_ipv6_and_preserves_plus() {
+        let link = "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?encryption=none&security=reality&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&fp=chrome&pbk=AbC+dEf/123=&sid=0a1b2c&spx=%2Fsearch%3Fq%3D1&pqv=pq+key%3D1#NL%20Node%201";
+        let p = parse_single(link).expect("parses vless reality");
+        assert_eq!(p.kind, ProxyKind::Vless);
+        assert_eq!(p.host, "198.51.100.10");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.username, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(p.password, "");
+        assert_eq!(p.name, "NL Node 1");
+        let cfg = p.vless.as_ref().unwrap();
+        assert_eq!(cfg.security, "reality");
+        assert_eq!(cfg.network, "tcp");
+        assert_eq!(cfg.flow, "xtls-rprx-vision");
+        assert_eq!(cfg.sni, "www.cloudflare.com");
+        assert_eq!(cfg.fingerprint, "chrome");
+        assert_eq!(cfg.public_key, "AbC+dEf/123=");
+        assert_eq!(cfg.short_id, "0a1b2c");
+        assert_eq!(cfg.spider_x, "/search?q=1");
+        assert_eq!(cfg.pqv, "pq+key=1");
+
+        // Round-trip via to_vless_uri()
+        let exported = p.to_vless_uri();
+        let back = parse_single(&exported).expect("round-trips");
+        assert!(p.same_proxy(&back));
+        assert_eq!(back.name, "NL Node 1");
+
+        // IPv6 host + WebSocket + allowInsecure
+        let v6 = parse_single("vless://aaaa-bbbb@[2001:db8::1]:8443?type=ws&security=tls&sni=cdn.example.com&host=ws.example.com&path=%2Fws&allowInsecure=1#v6").expect("parses ipv6");
+        assert_eq!(v6.host, "2001:db8::1");
+        assert_eq!(v6.port, 8443);
+        assert!(v6.to_vless_uri().contains("@[2001:db8::1]:8443?"));
+        let v6_cfg = v6.vless.as_ref().unwrap();
+        assert_eq!(v6_cfg.network, "ws");
+        assert_eq!(v6_cfg.security, "tls");
+        assert!(v6_cfg.allow_insecure);
+
+        // XHTTP / SplitHTTP alias normalization
+        let split = parse_single("vless://u@example.com:443?type=splithttp&security=none&mode=packet-up").unwrap();
+        let xhttp = parse_single("vless://u@example.com:443?type=xhttp&mode=packet-up").unwrap();
+        assert!(split.same_proxy(&xhttp));
+    }
+
+    #[test]
+    fn parses_base64_vless_subscription_bulk() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let raw = "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?security=reality&pbk=pub&sni=example.com#Node1\nvless://22222222-2222-3333-4444-555555555555@2.2.2.2:443?type=ws&security=tls&sni=ws.example.com#Node2";
+        let sub = STANDARD.encode(raw.as_bytes());
+        let parsed = parse_bulk(&sub, ProxyKind::Socks5);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, ProxyKind::Vless);
+        assert_eq!(parsed[0].name, "Node1");
+        assert_eq!(parsed[1].host, "2.2.2.2");
+        assert_eq!(parsed[1].name, "Node2");
     }
 }

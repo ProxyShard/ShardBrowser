@@ -1,13 +1,39 @@
+export type ProxyKind = "socks5" | "http" | "https" | "vless";
+
+export interface VlessConfig {
+  encryption?: string;
+  flow?: string;
+  network?: string;
+  security?: string;
+  sni?: string;
+  fingerprint?: string;
+  public_key?: string;
+  short_id?: string;
+  spider_x?: string;
+  pqv?: string;
+  alpn?: string;
+  allow_insecure?: boolean;
+  host?: string;
+  path?: string;
+  service_name?: string;
+  authority?: string;
+  mode?: string;
+  header_type?: string;
+  seed?: string;
+  extra?: string;
+}
+
 export type ProxyEntry = {
   id: string;
   name: string;
-  kind: "socks5" | "http" | "https";
+  kind: ProxyKind;
   host: string;
   port: number;
   username: string;
   password: string;
   country: string;
   notes: string;
+  vless?: VlessConfig;
 };
 
 export type ProxyTestSnapshot = {
