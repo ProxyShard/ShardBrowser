@@ -3,7 +3,7 @@
 // at equal width, nothing matching is no. Each refusal is worded as space/error.rs words it.
 import type { MockState, StoredProfile } from "./fixtures";
 import type { Ctx } from "./handlers";
-import { NOT_IN_TEAM, teamInUse } from "./spaces";
+import { NOT_IN_TEAM, teamInUse, teamUnreachable } from "./spaces";
 import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
 import { decide, type Target } from "../../entities/team/lib/decide";
 import type { Grant, TeamAction } from "../../entities/team/model/types";
@@ -48,6 +48,8 @@ export function rightsOf(state: MockState, p: StoredProfile): ProfileRights {
   const m = (a: TeamAction) => may(state, a, t);
   return { see: m("see"), start: m("start"), edit: m("edit"), delete: m("delete"), cookies: m("cookies"), take_out: m("take_out") };
 }
+
+const readsSettings = (r: ProfileRights) => r.start || r.edit || r.cookies || r.take_out;
 
 /** Who has a team profile open: this launcher while it runs here, or another device's lease. */
 export function openOnOf(state: MockState, id: string): OpenOn | undefined {
@@ -112,7 +114,7 @@ export function teamView(state: MockState, cmd: string, out: unknown): unknown {
       // with See alone the row is all there is (remote.rs `stored(row, None)`).
       const p = out as StoredProfile;
       const r = p?._meta ? rightsOf(state, p) : null;
-      if (!r || r.start || r.edit || r.cookies || r.take_out) return out;
+      if (!r || readsSettings(r)) return out;
       return { _meta: { ...p._meta, pinned: false, total_runtime_ms: 0, extensions: [], gpu_preset_id: "" }, name: p.name, notes: p.notes };
     }
     case "bookmark_list": case "extension_list": case "automation_list":
@@ -171,6 +173,11 @@ export function teamDoor(state: MockState, cmd: string, args: Record<string, unk
   switch (cmd) {
     case "profile_get":
       return typeof profile(args.id) === "string" ? (profile(args.id) as string) : null;
+    case "profile_get_for_edit": {
+      const p = profile(args.id);
+      if (typeof p === "string") return p;
+      return teamUnreachable(state) ?? (readsSettings(rightsOf(state, p)) ? null : forbidden("edit", "profile"));
+    }
     case "profile_save": {
       const incoming = args.payload as StoredProfile | undefined;
       const id = incoming?._meta?.id;
@@ -245,7 +252,7 @@ export function teamDoor(state: MockState, cmd: string, args: Record<string, unk
       return onTeam(id && (state.templates ?? []).some((x) => x.id === id) ? "edit" : "create");
     }
     case "tag_assign":
-      return Object.keys((args.byProfile ?? {}) as Record<string, unknown>).map((id) => onProfile(id, "edit")).find((r) => r) ?? null;
+      return Object.keys((args.changes ?? args.byProfile ?? {}) as Record<string, unknown>).map((id) => onProfile(id, "edit")).find((r) => r) ?? null;
     case "bookmark_save": {
       const id = (args.entry as { id?: string } | undefined)?.id;
       return onTeam(id && state.bookmarks.some((b) => b.id === id) ? "edit" : "create");

@@ -397,10 +397,16 @@ pub mod profile {
     /// The settings to change and save whole: a team's as its server has them now.
     pub async fn fetch_for_edit(t: &Ticket, id: &str) -> Result<StoredProfile> {
         match t.team() {
-            Some(team) => Ok(write::read_for_edit(team, id).await?),
+            Some(team) => Ok(write::read_for_edit(team, id, None).await?),
             None if !local::exists(id) => Err(missing_here(id)),
             None => local::load_raw(id),
         }
+    }
+
+    /// Current settings for an edit conflict, in the workspace that opened it.
+    pub async fn fetch_current_for_edit(t: &Ticket, id: &str) -> Result<StoredProfile> {
+        let team = t.team().ok_or(CmdError::NotOffered("this profile refresh requires a team space"))?;
+        Ok(write::read_for_edit(team, id, Some(t)).await?)
     }
 
     /// A new profile's door, asked before anything made for it (a proxy) is stored.
@@ -808,6 +814,7 @@ pub mod tags {
     use std::collections::BTreeMap;
 
     pub use local::{Tag, TagState};
+    pub use write::TagChange;
 
     pub fn list() -> Result<TagState> {
         match team_now() {
@@ -848,6 +855,12 @@ pub mod tags {
                 local::assign(by_profile)
             }
         }
+    }
+
+    /// Changes the listed tags on a team's profiles without replacing the rest.
+    pub async fn change(door: Door, t: &Ticket, changes: BTreeMap<String, TagChange>) -> Result<()> {
+        let team = t.team().ok_or(super::CmdError::NotOffered("tag changes require a team space"))?;
+        Ok(write::change_tags(door, t, team, changes).await?)
     }
 
     /// The interface's old copy, taken once: false when tags were saved here already.

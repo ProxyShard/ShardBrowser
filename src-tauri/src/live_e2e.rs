@@ -212,6 +212,10 @@ mod device {
             // ---- profiles ----
             "profiles" => crate::profile_list().await.map(val),
             "profile_get" => crate::profile_get(s(&a, "id")).await,
+            "profile_get_for_edit" => {
+                let epoch = a["epoch"].as_u64().ok_or("harness: profile_get_for_edit needs an epoch")?;
+                crate::profile_get_for_edit(s(&a, "id"), epoch).await
+            }
             "create_profile" => {
                 let mut m = crate::library_profile(FP_ID, None)?;
                 m.insert("name".into(), Value::String(s(&a, "name")));
@@ -307,7 +311,7 @@ mod device {
             "set_folder" => crate::profile_set_folder(s(&a, "id"), s(&a, "folder"), epoch()).await.map(val),
             "folder_list" => crate::folder_list().await.map(val),
             "tag_save" => crate::tag_save(from(&a["tag"])?, None, epoch()).await.map(val),
-            "tag_assign" => crate::tag_assign(from(&a["by_profile"])?, epoch()).await.map(val),
+            "tag_assign" => crate::tag_assign(from(&a["by_profile"])?, from(&a["changes"])?, epoch()).await.map(val),
             "tag_list" => crate::tag_list().await.map(val),
             "automation_create" => crate::automation_create(s(&a, "name"), epoch()).await.map(val),
             "automation_save" => crate::automation_save(from(&a["project"])?, epoch()).await.map(val),

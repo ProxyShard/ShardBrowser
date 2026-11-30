@@ -113,6 +113,17 @@ async fn profile_get(id: String) -> Result<Value, String> {
     serde_json::to_value(stored).map_err(|e| e.to_string())
 }
 
+/// Read the server's latest settings after an edit conflict in a team.
+#[tauri::command]
+async fn profile_get_for_edit(id: String, epoch: u64) -> Result<Value, String> {
+    let t = ticket(Some(epoch))?;
+    let mut stored = space::profile::fetch_current_for_edit(&t, &id).await.map_err(|e| e.to_string())?;
+    if stored.meta.gpu_preset_id.is_none() && stored.meta.lock.is_none() {
+        stored.meta.gpu_preset_id = infer_gpu_preset_id(&stored.config);
+    }
+    serde_json::to_value(stored).map_err(|e| e.to_string())
+}
+
 /// Recover library fingerprint id by matching webgl.renderer (+ screen if ambiguous).
 fn infer_gpu_preset_id(config: &serde_json::Map<String, Value>) -> Option<String> {
     let renderer = config.get("webgl")?.get("renderer")?.as_str()?;
@@ -1164,9 +1175,22 @@ async fn tag_delete(id: String, epoch: Option<u64>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn tag_assign(by_profile: std::collections::BTreeMap<String, Vec<String>>, epoch: Option<u64>) -> Result<(), String> {
+async fn tag_assign(
+    by_profile: std::collections::BTreeMap<String, Vec<String>>,
+    changes: Option<std::collections::BTreeMap<String, space::tags::TagChange>>,
+    epoch: Option<u64>,
+) -> Result<(), String> {
     let t = ticket(epoch)?;
-    space::tags::assign(space::Door("tag_assign"), &t, by_profile).await.map_err(|e| e.to_string())
+    let door = space::Door("tag_assign");
+    if let Some(changes) = changes {
+        let result = space::tags::change(door, &t, changes).await;
+        // A bulk edit can have changed earlier profiles before a later one was refused.
+        notify_store_changed("profiles");
+        notify_store_changed("tags");
+        result.map_err(|e| e.to_string())
+    } else {
+        space::tags::assign(door, &t, by_profile).await.map_err(|e| e.to_string())
+    }
 }
 
 /// The tags the interface kept in its own storage, taken once.
@@ -2794,6 +2818,7 @@ pub fn run() {
             helper_dismiss,
             profile_list,
             profile_get,
+            profile_get_for_edit,
             profile_protect,
             profile_unprotect,
             profile_change_password,

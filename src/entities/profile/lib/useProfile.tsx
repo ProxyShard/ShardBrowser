@@ -19,7 +19,7 @@ import { fingerprintList, type FingerprintEntry } from "../../fingerprint";
 import { trashRestore } from "../../trash/model/api";
 import type { ProfileMeta, ProfileForm } from "../model/types";
 import {
-  profileList, profileGet, profileSave, profileDelete, profileClone,
+  profileList, profileGet, profileGetForEdit, profileSave, profileDelete, profileClone,
   profileSetPin, profileSetFolder, profileBindProxy, profileImport,
   processList, processKill, launch, launchCancel, syncLaunch, profileUnlock,
   folderAdd, folderDelete, folderRename, cookiesExportToFile, cookiesImport, enrichPicksForPreset,
@@ -245,13 +245,13 @@ export type ProfileStore = {
    *  profile changed on disk since the form's rev, "failed" for any other
    *  error, which `opts.onFailed` gets. Nothing is shown here. A protected
    *  profile is saved with the `password` its editor was opened with. */
-  saveProfile: (draft: ProfileForm, opts?: { onFailed?: (error: unknown) => void; password?: string }) => Promise<SaveResult>;
+  saveProfile: (draft: ProfileForm, opts?: { onFailed?: (error: unknown) => void; password?: string; backing?: unknown }) => Promise<SaveResult>;
   /** Creates the profile the profile form describes (Create profile): the
    *  backend creates it from the form, the form's values go over what the
    *  backend rolls for a new profile, then it goes in its Folder, on its
-   *  proxy and gets its tags (`newTags` are made now); its row is in the list
-   *  on return. Once the backend has it, it is returned whatever fails after:
-   *  a retry must never make it twice. Nothing is shown here; the form says it. */
+   *  proxy. Its row is in the list when the form finishes saving its tags.
+   *  Once the backend creates the profile, this returns its id so a retry
+   *  can finish the same profile. */
   createProfile: (draft: { form: ProfileForm; folder: string; tagIds: string[]; newTags: string[] }) => Promise<CreateResult>;
 
   /** Renames a profile; false when it failed (the error is already shown). */
@@ -804,6 +804,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
   },
 
   saveProfile: async (draft, opts) => {
+    const asked = spaceEpoch();
+    const team = inTeam();
     const { fingerprints } = get();
     const before = get().profiles.find((p) => p.id === draft.id);
     const refused = before ? profileRefusal(before, "edit") : null;
@@ -819,16 +821,22 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     try {
       const fp = fingerprints.find((g) => g.id === draft.gpu_preset_id) ?? null;
       // Built on the profile as stored, so what the form doesn't show survives.
-      const prev = locked ? await profileUnlock(draft.id, opts!.password!) : await profileGet(draft.id);
-      const saved = await profileSave(toStored(draft, fp, prev), locked ? opts!.password : undefined);
+      let prev = opts?.backing ?? (locked ? await profileUnlock(draft.id, opts!.password!) : await profileGet(draft.id));
+      // Reloading after a conflict can leave the editor ahead of the list cache.
+      if (team && prev?._meta?.rev !== draft.rev) prev = await profileGetForEdit(draft.id, asked);
+      const saved = await withEpoch(asked, () => profileSave(toStored(draft, fp, prev), locked ? opts!.password : undefined));
       if (edit) endEdit(edit);
+      if (asked !== spaceEpoch()) return "ok";
       // Only this profile changed: its row takes the saved one, no list read.
       putRows(set, get, [saved]);
       // A protected one's settings stay in its editor: nothing else reads them.
       if (!locked) for (const fn of formSaved) fn(draft);
       return "ok";
     } catch (e) {
-      if (edit) { endEdit(edit); putBack(set, get, edit); }
+      if (edit) {
+        endEdit(edit);
+        if (asked === spaceEpoch()) putBack(set, get, edit);
+      }
       const msg = String(e);
       if (/changed after you opened it/.test(msg)) return "conflict";
       // No toast: the caller shows the failure where the edit was made (Peek's
@@ -1300,11 +1308,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     });
     const filed = !!folder && (saved.folder === folder || await step("folder", () => profileSetFolder(saved.id, folder)));
     const bound = !!form.proxy_id && ((team && saved.proxy_id === form.proxy_id) || await step("proxy", () => profileBindProxy(saved.id, form.proxy_id)));
-    // Tags live in this app, not the backend: the new ones are made now that the profile is.
-    const tags = useTags.getState();
-    const made = newTags.map((name) => tags.create(name)?.id).filter((id): id is string => !!id);
-    if (tagIds.length + made.length > 0) tags.setTags(saved.id, [...tagIds, ...made]);
     const meta = { ...saved, folder: filed ? folder : saved.folder, proxy_id: bound ? form.proxy_id : saved.proxy_id };
+    if (asked !== spaceEpoch()) return { meta, failed };
     // In the list at once, where the backend lists it; no reload (PERF-13).
     insertRows(set, get, [meta], newRowIndex(get));
     markArrived(set, get, [meta.id]);
