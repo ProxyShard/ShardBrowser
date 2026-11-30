@@ -566,6 +566,55 @@ async fn a_profile_stopped_on_one_computer_stays_on_the_other_and_a_deleted_one_
 }
 
 #[tokio::test]
+async fn a_remote_deletion_waits_when_the_local_trash_cannot_keep_the_profile() {
+    let t = Two::new().await;
+    let id = t.profile("Shop");
+    cycle::run_once().await;
+    t.join_b().await;
+    cycle::run_once().await;
+
+    let preferences = t.udd(&id).join("Default/Preferences");
+    let local_data = br#"{"offline_change":true}"#;
+    fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+    fs::write(&preferences, local_data).unwrap();
+    let session = book::Sess { rev: 0, dirty: true };
+    book::change(|b| b.sessions.insert(id.clone(), session)).unwrap();
+    let record = book::read().rec("profile", &id).cloned().unwrap();
+    let archive = crate::store::trash_dir().unwrap().join(format!("{id}.zip"));
+    // The archive path is a directory, so creating the zip file fails.
+    fs::create_dir(&archive).unwrap();
+
+    t.be(&t.a);
+    local::trash::move_to_trash(&id).unwrap();
+    cycle::run_once().await;
+    assert!(t.on_server("profiles").await.is_empty());
+
+    t.be(&t.b);
+    cycle::run_once().await;
+    assert!(local::profile::exists(&id));
+    assert_eq!(fs::read(&preferences).unwrap(), local_data);
+    let after = book::read();
+    assert_eq!(after.rec("profile", &id), Some(&record));
+    assert!(after.picked.contains(&id));
+    assert_eq!(after.sessions.get(&id), Some(&session));
+    let status = state().status;
+    assert_eq!(status.state, "error");
+    assert!(status.error.as_deref().is_some_and(|why| why.contains("local trash")), "{status:?}");
+
+    fs::remove_dir(&archive).unwrap();
+    cycle::run_once().await;
+    assert_eq!(state().status.state, "idle");
+    assert!(!local::profile::exists(&id));
+    let after = book::read();
+    assert!(after.rec("profile", &id).is_none());
+    assert!(!after.picked.contains(&id));
+    assert!(!after.sessions.contains_key(&id));
+    assert!(local::trash::list().unwrap().iter().any(|entry| entry.id == id));
+    local::trash::restore(&id).unwrap();
+    assert_eq!(fs::read(&preferences).unwrap(), local_data);
+}
+
+#[tokio::test]
 async fn what_cannot_be_read_here_is_never_taken_for_deleted() {
     let t = Two::new().await;
     let (x, y) = (t.profile("Shop"), t.profile("Mail"));
