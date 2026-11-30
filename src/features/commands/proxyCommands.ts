@@ -1,5 +1,5 @@
 import { t } from "../../shared/i18n";
-import { AddIcon, CopyIcon, DeleteIcon, DownloadIcon, GlobeIcon, PeekIcon, RefreshIcon, SyncIcon } from "../../shared/icons";
+import { AddIcon, CopyIcon, DeleteIcon, DownloadIcon, PeekIcon, RefreshIcon, SyncIcon } from "../../shared/icons";
 import { clip } from "../../shared/lib/clipboard";
 import { toast } from "../../shared/model/toast";
 import { useNav } from "../../shared/model/navigation";
@@ -142,14 +142,6 @@ export const PROXY_COMMANDS: readonly Command[] = [
     surfaces: ["pageMenu", "palette"],
     disabled: () => teamRefusal("create"),
     run: () => store().bulkImportClipboard(),
-  },
-  {
-    ...LIST, id: "proxy.addSubscription", scope: "page", group: "create", icon: GlobeIcon,
-    focusAfter: true,
-    label: () => t("commands.addSubscription"),
-    surfaces: ["pageMenu", "palette"],
-    disabled: () => teamRefusal("create"),
-    run: async () => { if (await useNav.getState().setSection("proxies")) store().openAddSubscription(); },
   },
 ];
 

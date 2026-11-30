@@ -1,7 +1,6 @@
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { useProxy } from "../../entities/proxy";
 import { inTeam, useRightsChange } from "../../entities/space";
-import { AddIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 
 /// Horizontal filter tabs above the Proxies list once at least one
@@ -14,7 +13,6 @@ export function SubscriptionStrip() {
   const proxies = useProxy((s) => s.proxies);
   const active = useProxy((s) => s.activeSubscription);
   const setActive = useProxy((s) => s.setActiveSubscription);
-  const openAdd = useProxy((s) => s.openAddSubscription);
   const refreshing = useProxy((s) => s.subRefreshing);
 
   if (inTeam() || subscriptions.length === 0) return null;
@@ -86,18 +84,6 @@ export function SubscriptionStrip() {
           </Button>
         );
       })}
-
-      <div className="ml-auto">
-        <Button
-          variant="neutral"
-          mode="stroke"
-          size="2xsmall"
-          leftIcon={<AddIcon className="size-3.5" />}
-          onClick={() => openAdd()}
-        >
-          {t("proxySub.addAction")}
-        </Button>
-      </div>
     </div>
   );
 }

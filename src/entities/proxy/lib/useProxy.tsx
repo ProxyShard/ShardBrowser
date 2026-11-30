@@ -33,6 +33,7 @@ import { t } from '../../../shared/i18n';
 import { ProfileMeta } from '../../profile/model/types';
 import { proxyStatus } from './status';
 import { formatVlessUri } from './vless';
+import { splitBulkInput } from './subscriptionUrl';
 
 // The delete toast's "Assign replacements…" opens Assign proxies for the
 // profiles that used the deleted proxies. That dialog belongs to the
@@ -253,7 +254,7 @@ export type ProxyStore = {
     subscriptions: ProxySubscription[],
     activeSubscription: string,
     subRefreshing: Record<string, boolean>,
-    subDialog: { mode: 'add'; initialUrl?: string } | { mode: 'edit'; id: string } | null,
+    editingSubscriptionId: string | null,
     snapshots: Record<string, ProxyTestSnapshot>,
     proxySel: Set<string>,
     /** The Profiles store's own list (the same array), kept in step by
@@ -326,7 +327,6 @@ export type ProxyStore = {
     bulkImportClipboard: () => Promise<void>,
 
     setActiveSubscription: (id: string) => void,
-    openAddSubscription: (initialUrl?: string) => void,
     openEditSubscription: (id: string) => void,
     closeSubscriptionDialog: () => void,
     addSubscription: (args: { url: string; name?: string | null; autoUpdate?: boolean; updateIntervalHours?: number | null }) => Promise<SubscriptionSyncResult | null>,
@@ -397,7 +397,7 @@ export const useProxy = create<ProxyStore>((set, get) => ({
     subscriptions: new Array<ProxySubscription>(),
     activeSubscription: 'all',
     subRefreshing: {},
-    subDialog: null,
+    editingSubscriptionId: null,
     snapshots: {},
     proxySel: new Set<string>(),
     profiles: new Array<ProfileMeta>(),
@@ -683,17 +683,24 @@ export const useProxy = create<ProxyStore>((set, get) => ({
             if (!text.trim()) { toast.err(t("useProxy.clipboardEmpty")); return; }
             const tooBig = clipboardTooBig(text);
             if (tooBig) { toast.err(tooBig); return; }
-            const n = await proxyBulkImport(text, "socks5");
-            get().reload();
-            storeBus.emit('proxies', 'proxies');
-            toast.ok(n === 1 ? t("useProxy.importedOne", { n }) : t("useProxy.importedMany", { n }));
+            const { subscriptionUrls, proxyText } = inTeam()
+                ? { subscriptionUrls: [] as string[], proxyText: text }
+                : splitBulkInput(text);
+            for (const url of subscriptionUrls) {
+                await get().addSubscription({ url });
+            }
+            if (proxyText.trim()) {
+                const n = await proxyBulkImport(proxyText, "socks5");
+                get().reload();
+                storeBus.emit('proxies', 'proxies');
+                toast.ok(n === 1 ? t("useProxy.importedOne", { n }) : t("useProxy.importedMany", { n }));
+            }
         } catch (e) { toast.fail({ title: t("useProxy.importFailed"), detail: e }); }
     },
 
     setActiveSubscription: (activeSubscription) => set({ activeSubscription }),
-    openAddSubscription: (initialUrl) => set({ subDialog: { mode: 'add', initialUrl } }),
-    openEditSubscription: (id) => set({ subDialog: { mode: 'edit', id } }),
-    closeSubscriptionDialog: () => set({ subDialog: null }),
+    openEditSubscription: (id) => set({ editingSubscriptionId: id }),
+    closeSubscriptionDialog: () => set({ editingSubscriptionId: null }),
 
     addSubscription: async (args) => {
         try {
@@ -772,7 +779,7 @@ onSpaceMoved(() => {
     subAutoRefreshed.clear();
     useProxy.setState({
         status: 'idle', error: null, proxies: [], subscriptions: [], activeSubscription: 'all',
-        subRefreshing: {}, subDialog: null, proxySel: new Set<string>(), anchorId: null, activeId: null,
+        subRefreshing: {}, editingSubscriptionId: null, proxySel: new Set<string>(), anchorId: null, activeId: null,
         activeByPointer: false, peekId: null, arrived: {}, bulkOpen: false, proxyTesting: {},
     });
     if (was !== 'idle') void useProxy.getState().init();

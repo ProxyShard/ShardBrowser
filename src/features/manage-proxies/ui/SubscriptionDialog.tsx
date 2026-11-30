@@ -9,60 +9,53 @@ import { SelectField } from "../../../shared/ui/SelectField";
 
 const INTERVALS = [1, 3, 6, 12, 24, 72] as const;
 
-/// Add or edit a proxy subscription. Opened from the subscription tab strip,
-/// the Proxies header menu, the command palette, or the Bulk importer URL hint.
+/// Edit an existing proxy subscription (opened via More -> Edit subscription on
+/// a subscription header card). New subscriptions are added through Add proxies.
 export function SubscriptionDialog() {
-  const subDialog = useProxy((s) => s.subDialog);
+  const editingId = useProxy((s) => s.editingSubscriptionId);
   const close = useProxy((s) => s.closeSubscriptionDialog);
-  const life = useDialogLife(subDialog != null);
-  const shown = useLatched(subDialog);
+  const life = useDialogLife(editingId != null);
+  const shown = useLatched(editingId);
   if (!life.mounted || !shown) return null;
   return (
     <SubscriptionDialogBody
       key={life.session}
-      mode={shown}
-      open={subDialog != null}
+      id={shown}
+      open={editingId != null}
       onClose={close}
     />
   );
 }
 
 function SubscriptionDialogBody({
-  mode,
+  id,
   open,
   onClose,
 }: {
-  mode: { mode: "add"; initialUrl?: string } | { mode: "edit"; id: string };
+  id: string;
   open: boolean;
   onClose: () => void;
 }) {
   const t = useT();
   const subscriptions = useProxy((s) => s.subscriptions);
-  const addSubscription = useProxy((s) => s.addSubscription);
   const updateSubscription = useProxy((s) => s.updateSubscription);
   const refreshSubscription = useProxy((s) => s.refreshSubscription);
 
-  const existing: ProxySubscription | undefined =
-    mode.mode === "edit" ? subscriptions.find((s) => s.id === mode.id) : undefined;
+  const existing: ProxySubscription | undefined = subscriptions.find((s) => s.id === id);
 
-  const [url, setUrl] = useState(() =>
-    mode.mode === "edit" ? existing?.url ?? "" : mode.initialUrl ?? "",
-  );
-  const [name, setName] = useState(() =>
-    mode.mode === "edit" && existing?.name_override ? existing.name : "",
-  );
-  const [autoUpdate, setAutoUpdate] = useState(() =>
-    mode.mode === "edit" ? existing?.auto_update ?? true : true,
-  );
+  const [url, setUrl] = useState(() => existing?.url ?? "");
+  const [name, setName] = useState(() => (existing?.name_override ? existing.name : ""));
+  const [autoUpdate, setAutoUpdate] = useState(() => existing?.auto_update ?? true);
   const [intervalHours, setIntervalHours] = useState<number>(() => {
-    const h = mode.mode === "edit" ? existing?.update_interval_hours ?? 12 : 12;
+    const h = existing?.update_interval_hours ?? 12;
     return INTERVALS.includes(h as (typeof INTERVALS)[number]) ? h : 12;
   });
   const [saving, setSaving] = useState(false);
-  const [touched, setTouched] = useState(false);
   const [blurred, setBlurred] = useState(false);
   const [tried, setTried] = useState(false);
   const urlRef = useRef<HTMLInputElement>(null);
+
+  if (!existing) return null;
 
   const trimmedUrl = url.trim();
   const urlOk = /^https?:\/\/\S+$/i.test(trimmedUrl);
@@ -77,24 +70,20 @@ function SubscriptionDialogBody({
   })();
 
   const dirty =
-    mode.mode === "add"
-      ? trimmedUrl.length > 0 || name.trim().length > 0
-      : !!existing &&
-        (trimmedUrl !== existing.url ||
-          name.trim() !== (existing.name_override ? existing.name : "") ||
-          autoUpdate !== existing.auto_update ||
-          intervalHours !== existing.update_interval_hours);
+    trimmedUrl !== existing.url ||
+    name.trim() !== (existing.name_override ? existing.name : "") ||
+    autoUpdate !== existing.auto_update ||
+    intervalHours !== existing.update_interval_hours;
 
-  const canSave = !saving && urlValidHost && (mode.mode === "add" || dirty);
+  const canSave = !saving && urlValidHost && dirty;
 
-  const showUrlErr = tried || (blurred && touched);
   const note = saving
     ? null
-    : !trimmedUrl && showUrlErr
+    : !trimmedUrl && (blurred || tried)
       ? t("proxySub.urlRequired")
       : trimmedUrl && !urlValidHost
         ? t("proxySub.urlInvalid")
-        : mode.mode === "edit" && !dirty
+        : !dirty
           ? t("editProxy.noChanges")
           : null;
 
@@ -103,26 +92,16 @@ function SubscriptionDialogBody({
     if (!canSave) return;
     setSaving(true);
     try {
-      if (mode.mode === "add") {
-        const res = await addSubscription({
-          url: trimmedUrl,
-          name: name.trim() || null,
-          autoUpdate,
-          updateIntervalHours: intervalHours,
-        });
-        if (res && open) onClose();
-      } else if (existing) {
-        const urlChanged = trimmedUrl !== existing.url;
-        const updated = await updateSubscription(existing.id, {
-          url: urlChanged ? trimmedUrl : undefined,
-          name: name.trim(),
-          auto_update: autoUpdate,
-          update_interval_hours: intervalHours,
-        });
-        if (updated) {
-          if (urlChanged) void refreshSubscription(existing.id);
-          if (open) onClose();
-        }
+      const urlChanged = trimmedUrl !== existing.url;
+      const updated = await updateSubscription(existing.id, {
+        url: urlChanged ? trimmedUrl : undefined,
+        name: name.trim(),
+        auto_update: autoUpdate,
+        update_interval_hours: intervalHours,
+      });
+      if (updated) {
+        if (urlChanged) void refreshSubscription(existing.id);
+        if (open) onClose();
       }
     } finally {
       setSaving(false);
@@ -135,24 +114,14 @@ function SubscriptionDialogBody({
       onOpenChange={(o) => {
         if (!o && !saving) onClose();
       }}
-      title={
-        mode.mode === "add"
-          ? t("proxySub.dialogAddTitle")
-          : t("proxySub.dialogEditTitle", { name: existing?.name ?? "" })
-      }
+      title={t("proxySub.dialogEditTitle", { name: existing.name })}
       dirty={dirty}
       initialFocusRef={urlRef}
       onConfirm={() => {
         commitFocusedField();
         void save();
       }}
-      confirmLabel={
-        mode.mode === "add"
-          ? saving
-            ? t("proxySub.adding")
-            : t("proxySub.addConfirm")
-          : t("editProxy.save")
-      }
+      confirmLabel={t("editProxy.save")}
       isLoading={saving}
       isDisabled={!canSave}
       footerNote={note}
@@ -167,10 +136,10 @@ function SubscriptionDialogBody({
             className="mono"
             placeholder="https://…"
             value={url}
-            onChange={(e) => { setTouched(true); setUrl(e.target.value); }}
+            onChange={(e) => setUrl(e.target.value)}
             onBlur={() => setBlurred(true)}
             error={
-              showUrlErr && !trimmedUrl
+              (blurred || tried) && !trimmedUrl
                 ? t("proxySub.urlRequired")
                 : trimmedUrl && !urlValidHost
                   ? t("proxySub.urlInvalid")
@@ -179,9 +148,7 @@ function SubscriptionDialogBody({
           />
           <Field
             label={t("proxySub.nameLabel")}
-            placeholder={
-              mode.mode === "edit" && existing ? existing.name : t("proxySub.namePlaceholder")
-            }
+            placeholder={existing.name}
             value={name}
             onChange={setName}
           />
