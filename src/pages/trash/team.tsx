@@ -98,6 +98,7 @@ const ACTIONS_TRACK = 104;
 export function TeamTrashPage() {
   const t = useT();
   const team = useSpace((s) => activeTeam(s.state));
+  const view = useTeamTrash((s) => s.view);
   const status = useTeamTrash((s) => s.status);
   const rows = useTeamTrash((s) => s.rows);
   const loadError = useTeamTrash((s) => s.error);
@@ -180,7 +181,7 @@ export function TeamTrashPage() {
               const why = refusalOf.get(r.key);
               // The key says why, as a row's blocked Delete for good does.
               if (why) toast.fail({ title: t("useTrash.purgeFailed", { name: r.name }), detail: why, subject: r.name });
-              else void purgeTeamTrash(r);
+              else void purgeTeamTrash(r, view);
             }}
             rowActions={(r) => {
               const why = refusalOf.get(r.key) ?? null;
@@ -195,7 +196,7 @@ export function TeamTrashPage() {
                     disabled={!!why}
                     data-blocked={why ? "" : undefined}
                     aria-description={why ?? undefined}
-                    onClick={(ev) => { ev.stopPropagation(); if (ev.detail > 1 || why) return; void restoreTeamTrash(r); }}
+                    onClick={(ev) => { ev.stopPropagation(); if (ev.detail > 1 || why) return; void restoreTeamTrash(r, view); }}
                   >
                     {t("trash.restore")}
                   </Button>
@@ -205,9 +206,9 @@ export function TeamTrashPage() {
             menuItems={(r) => {
               const why = refusalOf.get(r.key) ?? undefined;
               return [
-                { label: t("trash.restore"), icon: <RestoreIcon className="size-3.5" />, disabled: !!why, hint: why, onSelect: () => void restoreTeamTrash(r) },
+                { label: t("trash.restore"), icon: <RestoreIcon className="size-3.5" />, disabled: !!why, hint: why, onSelect: () => void restoreTeamTrash(r, view) },
                 { type: "separator" },
-                { label: t("trash.deleteForGood"), icon: <DeleteIcon className="size-3.5" />, danger: true, disabled: !!why, hint: why, onSelect: () => void purgeTeamTrash(r) },
+                { label: t("trash.deleteForGood"), icon: <DeleteIcon className="size-3.5" />, danger: true, disabled: !!why, hint: why, onSelect: () => void purgeTeamTrash(r, view) },
               ];
             }}
           />
