@@ -30,6 +30,8 @@ pub struct SaveOpts {
     pub sent_rev: Option<u64>,
     /// Where it goes; "" is no folder. None keeps it where it is; a new one takes the settings' own.
     pub move_to: Option<String>,
+    /// Exact tag ids for an existing team profile. None keeps the current tags.
+    pub tag_ids: Option<Vec<String>>,
     /// A proxy line came with it and was stored for it.
     pub inline_proxy: bool,
     /// A protected profile's password (#127): an edit of its sealed part needs it.
@@ -134,7 +136,8 @@ pub async fn save_profile(door: Door, t: &Ticket, team: &str, stored: StoredProf
     doors::clear(door, team, &ask)?;
     let edit = perm::team_write::<Edit>(team, On::Profile { id: id.clone(), folder: now.row.folder.clone() })?;
     let to = if moves { Some(perm::team_write::<Create>(team, On::Folder(dest.clone()))?) } else { None };
-    let card = remote::card(&stored, now.row.card.tags.clone());
+    let tags = opts.tag_ids.unwrap_or_else(|| now.row.card.tags.clone());
+    let card = remote::card(&stored, tags);
     let data = remote::profile_data(&stored);
     let name = remote::name_of(&stored);
     let base = opts.sent_rev.unwrap_or(now.row.revision);
