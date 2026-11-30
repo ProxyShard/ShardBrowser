@@ -16,6 +16,10 @@ export type TeamLink = {
 /** How the team's lists stand (cache.rs `TeamStatus`); `synced_at`: the last good read, unix seconds. */
 export type TeamStatus = { state: "loading" | "ready" | "offline" | "refused"; error?: string; synced_at?: number };
 
+/** The active admission and entry that produced a team status update. */
+export type TeamWorkspace = { team_id: string; member_id: string; perm_key: string; epoch: number };
+export type TeamStatusEvent = { workspace: TeamWorkspace; status: TeamStatus };
+
 /** `epoch`: the space's edition, which every space write carries. `team_status`: in a team only. */
 export type SpaceState = { space: Space; teams: TeamLink[]; device_name: string; epoch: number; team_status?: TeamStatus };
 

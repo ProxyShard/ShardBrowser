@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { SpaceState, TeamWorkspace } from "../src/entities/space/model/types";
 import { openApp, waitForIdle } from "./support/app";
-import { ADMIN_INVITE, ADMIN_TEAM, joinTeam, menu, space, toast } from "./support/team";
+import { ADMIN_INVITE, ADMIN_TEAM, MEMBER_INVITE, joinTeam, menu, space, toast } from "./support/team";
 
 // The space under every write and list (team steps 5 and 6). The mock keeps each space's lists
 // apart and refuses writes as space/mod.rs does (src/dev/mock/spaces.ts).
@@ -274,6 +275,79 @@ test("unsaved changes are asked about before a switch: Cancel stays, Don’t sav
   await guard.getByRole("button", { name: "Save", exact: true }).click();
   await expect(space(page)).toHaveText("Personal");
   await expect.poll(() => page.evaluate(() => (window as unknown as M).__shardxMock.state.settings.minimize_to_tray)).toBe(!before);
+});
+
+test("delayed team status belongs to its original workspace", async ({ page }) => {
+  const readWorkspace = () => page.evaluate(async () => {
+    const state = await (window as unknown as M).__TAURI_INTERNALS__.invoke("space_state") as SpaceState;
+    if (state.space.kind !== "team") throw new Error("Expected a team workspace");
+    const teamId = state.space.team_id;
+    const team = state.teams.find((link) => link.id === teamId)!;
+    return { team_id: teamId, member_id: team.member_id, perm_key: team.perm_key, epoch: state.epoch };
+  });
+  const sendOffline = (workspace: TeamWorkspace) => page.evaluate(async (scope) => {
+    (window as unknown as M).__shardxMock.emit("team-status", { workspace: scope, status: { state: "offline" } });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  }, workspace);
+
+  await inTeam(page);
+  const ads = await readWorkspace();
+  await joinTeam(page, MEMBER_INVITE);
+  await expect(space(page)).toHaveText("Shops team");
+  await sendOffline(ads);
+  await expect(banner(page)).toHaveCount(0);
+
+  await switchTo(page, "Personal");
+  await expect(space(page)).toHaveText("Personal");
+  await switchTo(page, "Ads team");
+  await expect(space(page)).toHaveText("Ads team");
+  const returned = await readWorkspace();
+  expect(returned.epoch).toBeGreaterThan(ads.epoch);
+  await sendOffline(ads);
+  await expect(banner(page)).toHaveCount(0);
+
+  await joinTeam(page, ADMIN_INVITE.replace(/#.+/, "#stm_mock_dana"));
+  const rejoined = await readWorkspace();
+  expect(rejoined.team_id).toBe(returned.team_id);
+  expect(rejoined.member_id).not.toBe(returned.member_id);
+  expect(rejoined.epoch).toBeGreaterThan(returned.epoch);
+  // Match the new epoch to exercise the membership and key checks independently.
+  await sendOffline({ ...returned, epoch: rejoined.epoch });
+  await sendOffline({ ...rejoined, perm_key: "old-key" });
+  await expect(banner(page)).toHaveCount(0);
+  await sendOffline(rejoined);
+  await expect(banner(page)).toHaveAttribute("data-team-status", "offline");
+});
+
+test("an earlier space_state reply cannot return the window to a workspace it left", async ({ page }) => {
+  await inTeam(page);
+  type HeldReply = M & { releaseWorkspace: () => void };
+  await page.evaluate(async () => {
+    const w = window as unknown as HeldReply;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const held = new Promise<void>((resolve) => { w.releaseWorkspace = resolve; });
+    let capture!: () => void;
+    const captured = new Promise<void>((resolve) => { capture = resolve; });
+    ipc.invoke = async (cmd, args) => {
+      if (cmd !== "space_state") return invoke(cmd, args);
+      ipc.invoke = invoke;
+      const oldState = await invoke(cmd, args);
+      capture();
+      await held;
+      return oldState;
+    };
+    w.__shardxMock.emit("space-changed");
+    await captured;
+  });
+  await switchTo(page, "Personal");
+  await expect(space(page)).toHaveText("Personal");
+  await page.evaluate(async () => {
+    (window as unknown as HeldReply).releaseWorkspace();
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(space(page)).toHaveText("Personal");
+  await expect(row(page, SANDBOX)).toBeVisible();
 });
 
 test("joining a team with unsaved changes asks first; Cancel keeps the invite open and joins nothing", async ({ page }) => {
