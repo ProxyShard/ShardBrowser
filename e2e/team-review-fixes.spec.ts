@@ -233,12 +233,14 @@ test("New folder, Import and Add proxies say why they are off for a member", asy
 test("without Create in the team, nothing offers a new proxy or a new tag", async ({ page }) => {
   await asMember(page, [...allow(TEAM, "see"), ...allow(SHOPS, "edit", "start")]);
   const etsy = row(page, "tp-shop-1");
-  await etsy.click({ button: "right" });
-  await item(page, /^Change proxy/).click();
-  await expect(page.getByRole("button", { name: "Add a new proxy" })).toHaveCount(0);
+  await etsy.locator("[data-cell='status']").click();
+  await page.keyboard.press("p");
+  const proxies = page.getByRole("dialog", { name: /Proxy/ });
+  await expect(proxies).toBeVisible();
+  await expect(proxies.getByRole("button", { name: "Add a new proxy" })).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await etsy.click({ button: "right" });
-  await item(page, /^Edit tags/).click();
+  await expect(proxies).toHaveCount(0);
+  await page.keyboard.press("t");
   const find = page.getByRole("combobox", { name: "Find or create a tag…" }).or(page.getByPlaceholder("Find a tag…"));
   await expect(page.getByPlaceholder("Find a tag…")).toBeVisible();
   await expect(page.getByText("No tags yet. Making one needs “Create” in this team.")).toBeVisible();
