@@ -3,13 +3,15 @@
 //! on a switch away, a withdrawal or a restart.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::json;
+
+use crate::team::TeamWorkspace;
 
 use super::automation::Project;
 use super::bookmarks::Bookmark;
@@ -128,7 +130,7 @@ pub struct TeamStatus {
 
 #[derive(Default)]
 struct Snapshot {
-    team: String,
+    workspace: TeamWorkspace,
     /// A read of every list has come back.
     full: bool,
     failed_at: Option<Instant>,
@@ -152,12 +154,12 @@ impl Snapshot {
     fn detail(&self, row: &ProfileRow) -> Option<&StoredProfile> {
         self.details
             .get(&row.id)
-            .filter(|d| d.meta.rev == row.revision && reads_settings(&perm::rights(&self.team, &row.id, &row.folder)))
+            .filter(|d| d.meta.rev == row.revision && reads_settings(&perm::rights(&self.workspace.team_id, &row.id, &row.folder)))
     }
 
     /// A proxy's login, while the permission held still hands it out.
     fn login(&self, id: &str) -> Option<&str> {
-        self.logins.get(id).filter(|_| perm::may_use_proxy(&self.team, id)).map(|(_, d)| d.as_str())
+        self.logins.get(id).filter(|_| perm::may_use_proxy(&self.workspace.team_id, id)).map(|(_, d)| d.as_str())
     }
 
     fn items(&self, kind: &str) -> &[ItemRow] {
@@ -170,15 +172,40 @@ fn state() -> MutexGuard<'static, Option<Snapshot>> {
     S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// One fill at a time, so an older answer never lands over a newer one.
-fn fill_turn() -> &'static tokio::sync::Mutex<()> {
-    static T: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    T.get_or_init(|| tokio::sync::Mutex::new(()))
+struct FillTurn {
+    workspace: TeamWorkspace,
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// `f` over what is held for `team`; None when nothing is.
+/// Serialize fills for this entry into a team. A previous entry can still be waiting on its server.
+fn fill_turn(scope: &TeamWorkspace) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    static ACTIVE: Mutex<Option<FillTurn>> = Mutex::new(None);
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    // A queued fill may already be obsolete. It must not replace the current turn.
+    if !is_active(scope) {
+        return None;
+    }
+    if let Some(turn) = active.as_ref().filter(|turn| &turn.workspace == scope) {
+        return Some(turn.lock.clone());
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    *active = Some(FillTurn { workspace: scope.clone(), lock: lock.clone() });
+    Some(lock)
+}
+
+fn workspace(team: &str) -> Option<TeamWorkspace> {
+    crate::team::active_workspace().filter(|scope| scope.team_id == team)
+}
+
+fn is_active(scope: &TeamWorkspace) -> bool {
+    crate::team::active_workspace().as_ref() == Some(scope)
+}
+
+/// `f` over what is held for this entry into the team.
 fn with<T>(team: &str, f: impl FnOnce(&Snapshot) -> T) -> Option<T> {
-    state().as_ref().filter(|s| s.team == team).map(f)
+    let g = state();
+    let scope = workspace(team)?;
+    g.as_ref().filter(|s| s.workspace == scope).map(f)
 }
 
 fn now_secs() -> u64 {
@@ -187,8 +214,8 @@ fn now_secs() -> u64 {
 
 // ---- reads ----
 
-pub fn status(team: &str) -> TeamStatus {
-    with(team, |s| s.status.clone()).unwrap_or_default()
+pub(crate) fn status(scope: &TeamWorkspace) -> TeamStatus {
+    state().as_ref().filter(|s| &s.workspace == scope).map(|s| s.status.clone()).unwrap_or_default()
 }
 
 /// Profiles by name: a team's rows have no order of their own.
@@ -267,7 +294,8 @@ pub fn tests(team: &str, proxy_id: &str) -> Vec<TestSnapshot> {
 /// Keep a test of a team proxy, here only; answers it as kept.
 pub fn keep_test(team: &str, proxy_id: &str, snap: TestSnapshot) -> TestSnapshot {
     let mut g = state();
-    match g.as_mut().filter(|s| s.team == team && s.proxies.iter().any(|r| r.id == proxy_id)) {
+    let scope = workspace(team);
+    match g.as_mut().filter(|s| Some(&s.workspace) == scope.as_ref() && s.proxies.iter().any(|r| r.id == proxy_id)) {
         Some(s) => super::local::proxy::keep_test(s.tests.entry(proxy_id.to_string()).or_default(), snap),
         None => super::local::proxy::keep_test(&mut Vec::new(), snap),
     }
@@ -278,11 +306,11 @@ pub fn keep_test(team: &str, proxy_id: &str, snap: TestSnapshot) -> TestSnapshot
 pub async fn profile_detail(team: &str, id: &str) -> Result<StoredProfile> {
     let found = with(team, |s| {
         let row = s.profiles.iter().find(|r| r.id == id)?;
-        Some((row.clone(), s.detail(row).cloned()))
+        Some((s.workspace.clone(), row.clone(), s.detail(row).cloned()))
     })
     .flatten();
     let missing = || super::CmdError::Missing(format!("no profile {id} in this team"));
-    let Some((row, cached)) = found else { return Err(missing().into()) };
+    let Some((scope, row, cached)) = found else { return Err(missing().into()) };
     if let Some(d) = cached {
         return Ok(d);
     }
@@ -291,10 +319,15 @@ pub async fn profile_detail(team: &str, id: &str) -> Result<StoredProfile> {
     }
     let client = TeamClient::for_team(team)?;
     let path = format!("/profiles/{}", super::admin::seg(id)?);
-    match client.get::<ProfileWithData>(&path).await {
+    let got = client.get::<ProfileWithData>(&path).await;
+    let mut g = state();
+    if workspace(team).as_ref() != Some(&scope) {
+        return Err(super::CmdError::SpaceChanged.into());
+    }
+    match got {
         Ok(got) => {
             let stored = remote::stored(&got.row, Some(&got.data));
-            if let Some(s) = state().as_mut().filter(|s| s.team == team) {
+            if let Some(s) = g.as_mut().filter(|s| s.workspace == scope) {
                 if s.profiles.iter().any(|r| r.id == id && r.revision == got.row.revision) {
                     s.details.insert(id.to_string(), stored.clone());
                 }
@@ -329,7 +362,9 @@ pub fn proxy_row(team: &str, id: &str) -> Option<ProxyRow> {
 
 /// `f` over the team's held lists; nothing when another team's are held.
 fn change(team: &str, f: impl FnOnce(&mut Snapshot)) {
-    if let Some(s) = state().as_mut().filter(|s| s.team == team) {
+    let mut g = state();
+    let scope = workspace(team);
+    if let Some(s) = g.as_mut().filter(|s| Some(&s.workspace) == scope.as_ref()) {
         f(s);
     }
 }
@@ -452,10 +487,19 @@ pub fn dropped_item(team: &str, kind: &str, id: &str) {
 
 // ---- filling ----
 
-/// Drop what is held unless it is `team`'s: the space moved, or the team went.
+/// Drop what is held when the workspace moves or the team goes.
+pub fn retain_active() {
+    let mut g = state();
+    let scope = crate::team::active_workspace();
+    if g.as_ref().is_some_and(|s| Some(&s.workspace) != scope.as_ref()) {
+        *g = None;
+    }
+}
+
+#[cfg(test)]
 pub fn keep_only(team: Option<&str>) {
     let mut g = state();
-    if g.as_ref().is_some_and(|s| Some(s.team.as_str()) != team) {
+    if g.as_ref().is_some_and(|s| Some(s.workspace.team_id.as_str()) != team) {
         *g = None;
     }
 }
@@ -463,13 +507,13 @@ pub fn keep_only(team: Option<&str>) {
 /// The team was left or withdrew this member.
 pub fn forget(team: &str) {
     let mut g = state();
-    if g.as_ref().is_some_and(|s| s.team == team) {
+    if g.as_ref().is_some_and(|s| s.workspace.team_id == team) {
         *g = None;
     }
 }
 
-fn needs_fill(team: &str) -> bool {
-    match state().as_ref().filter(|s| s.team == team) {
+fn needs_fill(scope: &TeamWorkspace) -> bool {
+    match state().as_ref().filter(|s| &s.workspace == scope) {
         Some(s) if s.full => false,
         Some(s) => s.failed_at.is_none_or(|t| t.elapsed() >= RETRY_AFTER),
         None => true,
@@ -479,39 +523,38 @@ fn needs_fill(team: &str) -> bool {
 /// Before a read of the team in use: fill its lists if none are held, and
 /// wait a while for them. Nothing to do in the personal space.
 pub async fn ready() {
-    let Some(team) = crate::team::active_team() else { return };
-    if needs_fill(&team) {
-        run_and_wait(team, true, super::live::default_tell()).await;
+    let Some(scope) = crate::team::active_workspace() else { return };
+    if needs_fill(&scope) {
+        run_and_wait(scope, true, super::live::default_tell()).await;
     }
 }
 
 /// Read again what a `team-changed` of `what` would, now: after a write that
 /// moved more than its own row.
 pub async fn refetch(team: &str, what: &str) {
-    let _turn = fill_turn().lock().await;
-    refresh_held(team, Kinds::of(what), &super::live::default_tell()).await;
+    let Some(scope) = workspace(team) else { return };
+    fill(&scope, Kinds::of(what), false, &super::live::default_tell()).await;
 }
 
 /// Read every list of the team now, as on a switch, waiting a while for it.
 pub async fn reload(team: &str, tell: Tell) {
-    run_and_wait(team.to_string(), false, tell).await;
+    if let Some(scope) = workspace(team) {
+        run_and_wait(scope, false, tell).await;
+    }
 }
 
 /// The fill goes on past the wait; it tells the windows when it lands.
-async fn run_and_wait(team: String, only_if_needed: bool, tell: Tell) {
+async fn run_and_wait(scope: TeamWorkspace, only_if_needed: bool, tell: Tell) {
     let (done, wait) = tokio::sync::oneshot::channel();
     super::live::spawn(async move {
-        let _turn = fill_turn().lock().await;
-        if !only_if_needed || needs_fill(&team) {
-            refresh_held(&team, Kinds::ALL, &tell).await;
-        }
+        fill(&scope, Kinds::ALL, only_if_needed, &tell).await;
         let _ = done.send(());
     });
     let _ = tokio::time::timeout(READY_WAIT, wait).await;
 }
 
 struct Pending {
-    team: String,
+    workspace: TeamWorkspace,
     kinds: Kinds,
 }
 
@@ -531,24 +574,37 @@ pub fn heard_all(team: &str, tell: &Tell) {
 }
 
 fn schedule(team: &str, kinds: Kinds, tell: &Tell) {
-    if kinds == Kinds::NONE || crate::team::active_team().as_deref() != Some(team) {
+    if kinds == Kinds::NONE {
         return;
     }
-    {
+    let scope = {
         let mut p = pending();
-        if let Some(job) = p.as_mut().filter(|j| j.team == team) {
+        let Some(scope) = workspace(team) else { return };
+        if let Some(job) = p.as_mut().filter(|j| j.workspace == scope) {
             job.kinds = job.kinds.with(kinds);
             return;
         }
-        *p = Some(Pending { team: team.to_string(), kinds });
-    }
+        *p = Some(Pending { workspace: scope.clone(), kinds });
+        scope
+    };
     let tell = tell.clone();
     super::live::spawn(async move {
         tokio::time::sleep(COALESCE).await;
-        let Some(job) = pending().take() else { return };
-        let _turn = fill_turn().lock().await;
-        refresh_held(&job.team, job.kinds, &tell).await;
+        let job = {
+            let mut queued = pending();
+            if queued.as_ref().is_some_and(|job| job.workspace == scope) { queued.take() } else { None }
+        };
+        let Some(job) = job else { return };
+        fill(&job.workspace, job.kinds, false, &tell).await;
     });
+}
+
+async fn fill(scope: &TeamWorkspace, kinds: Kinds, only_if_needed: bool, tell: &Tell) {
+    let Some(turn) = fill_turn(scope) else { return };
+    let _turn = turn.lock().await;
+    if !only_if_needed || needs_fill(scope) {
+        refresh_held(scope, kinds, tell).await;
+    }
 }
 
 /// Why a fill came back empty-handed.
@@ -586,11 +642,15 @@ async fn maybe<T>(on: bool, f: impl std::future::Future<Output = Result<T, TeamE
     }
 }
 
-async fn fetch(team: &str, kinds: Kinds) -> Result<Got, Failed> {
+async fn fetch(scope: &TeamWorkspace, kinds: Kinds) -> Result<Got, Failed> {
+    let team = scope.team_id.as_str();
     let client = TeamClient::for_team(team)?;
     // The rights shown and the logins asked for follow the permission.
     if perm::held_epoch(team).is_none() {
         let issued = client.permission().await?;
+        if !is_active(scope) {
+            return Err(Failed { offline: false, why: super::CmdError::SpaceChanged.to_string() });
+        }
         perm::accept(team, &issued.permission).map_err(|e| Failed { offline: false, why: e.to_string() })?;
     }
     let c = &client;
@@ -605,8 +665,8 @@ async fn fetch(team: &str, kinds: Kinds) -> Result<Got, Failed> {
         maybe(kinds.has(Kinds::TEMPLATES), templates_of(c)),
     )?;
     let logins = match &proxies {
-        Some(rows) => logins(c, team, rows).await,
-        None => Vec::new(),
+        Some(rows) if is_active(scope) => logins(c, team, rows).await,
+        _ => Vec::new(),
     };
     let items = [("bookmark", bookmarks), ("extension", extensions), ("automation", automation), ("tag", tags), ("template", templates)]
         .into_iter()
@@ -652,14 +712,14 @@ async fn login(c: &TeamClient, team: &str, id: String) -> Option<(String, u64, S
 }
 
 /// Refetch, keep, and tell what changed. The caller holds the fill turn.
-async fn refresh_held(team: &str, kinds: Kinds, tell: &Tell) {
-    // Only the team in use is kept.
-    if crate::team::active_team().as_deref() != Some(team) {
+async fn refresh_held(scope: &TeamWorkspace, kinds: Kinds, tell: &Tell) {
+    let team = scope.team_id.as_str();
+    if !is_active(scope) {
         return;
     }
     let kinds = if with(team, |s| s.full).unwrap_or(false) { kinds } else { Kinds::ALL };
-    let got = fetch(team, kinds).await;
-    let (changed, status) = keep(team, kinds, got);
+    let got = fetch(scope, kinds).await;
+    let (changed, status) = keep(scope, kinds, got);
     #[cfg(test)]
     FILLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     for (k, topic) in TOPICS {
@@ -668,7 +728,7 @@ async fn refresh_held(team: &str, kinds: Kinds, tell: &Tell) {
         }
     }
     if let Some(st) = status {
-        tell("team-status", serde_json::to_value(st).unwrap_or_default());
+        tell("team-status", json!({ "workspace": scope, "status": st }));
     }
 }
 
@@ -677,14 +737,15 @@ async fn refresh_held(team: &str, kinds: Kinds, tell: &Tell) {
 static FILLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Put what came back in place; answers the lists that changed and the new status, if it moved.
-fn keep(team: &str, kinds: Kinds, got: Result<Got, Failed>) -> (Kinds, Option<TeamStatus>) {
+fn keep(scope: &TeamWorkspace, kinds: Kinds, got: Result<Got, Failed>) -> (Kinds, Option<TeamStatus>) {
     let mut g = state();
-    // Left or switched away while it was asked: checked under the lock a forget takes.
-    if crate::team::active_team().as_deref() != Some(team) {
+    let team = scope.team_id.as_str();
+    // Never install old rows into a new entry or member's view of the same team.
+    if !is_active(scope) {
         return (Kinds::NONE, None);
     }
-    if g.as_ref().is_none_or(|s| s.team != team) {
-        *g = Some(Snapshot { team: team.to_string(), ..Default::default() });
+    if g.as_ref().is_none_or(|s| &s.workspace != scope) {
+        *g = Some(Snapshot { workspace: scope.clone(), ..Default::default() });
     }
     let Some(s) = g.as_mut() else { return (Kinds::NONE, None) };
     let before = s.status.clone();
@@ -766,7 +827,6 @@ mod tests {
     use crate::team::{self, Space};
     use serde_json::Value;
     use shardbrowser_team_server::{Action, Grant, NewMember, Scope, TestServer};
-    use std::sync::Arc;
 
     fn on(scope: Scope, action: Action) -> Grant {
         Grant { scope, action, allow: true }
@@ -1028,6 +1088,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_workspace_switch_does_not_wait_for_the_previous_fill() {
+        let t = Team::new(&[on(Scope::Team, Action::See)]).await;
+        let other = TestServer::start(t.root.path.join("other-server")).await.unwrap();
+        let team_id = other.server.team_id().to_string();
+        let admin = TeamClient::new(&other.url, &other.admin_token, "admin-device").unwrap();
+        admin.call(Method::PUT, "/profiles/p-2", Some(&json!({
+            "name": "Other team profile", "data": b64(json!({}))
+        }))).await.unwrap();
+        team::join(&other.url, &other.admin_token).await.unwrap();
+        team::set_space(Space::Team { team_id: t.team_id.clone() }).unwrap();
+        let previous = workspace(&t.team_id).unwrap();
+        let turn = fill_turn(&previous).unwrap();
+        // Keep the previous workspace occupied throughout a real switch and fill.
+        let held = turn.lock().await;
+        assert!(fill_turn(&previous).unwrap().try_lock().is_err());
+
+        let opened = super::super::switch(Space::Team { team_id: team_id.clone() }).await.unwrap();
+        assert_eq!(opened.team_status.unwrap().state, Reach::Ready);
+        assert_eq!(profiles(&team_id).iter().map(|profile| profile.id.as_str()).collect::<Vec<_>>(), ["p-2"]);
+        assert!(fill_turn(&previous).is_none(), "an obsolete task cannot replace the current turn");
+
+        let reopened = super::super::switch(Space::Team { team_id: t.team_id.clone() }).await.unwrap();
+        assert!(reopened.epoch > previous.epoch);
+        assert_eq!(reopened.team_status.unwrap().state, Reach::Ready);
+        let current = workspace(&t.team_id).unwrap();
+        assert!(fill_turn(&current).unwrap().try_lock().is_ok());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_fill_left_in_flight_cannot_populate_a_later_workspace() {
+        let t = Team::new(&[on(Scope::Team, Action::See)]).await;
+        t.profile("p-1", "Ads", json!({})).await;
+        reload(&t.team_id, t.tell()).await;
+        let first = workspace(&t.team_id).unwrap();
+        let delayed = fetch(&first, Kinds::ALL).await.ok().expect("the initial read worked");
+        assert_eq!(t.ids(), ["p-1"]);
+        assert!(t.told.lock().unwrap().iter().any(|(name, payload)| {
+            name == "team-status" && payload["workspace"] == json!(first) && payload["status"]["state"] == "ready"
+        }));
+
+        let other = TestServer::start(t.root.path.join("other-server")).await.unwrap();
+        let joined = team::join(&other.url, &other.admin_token).await.unwrap();
+        assert!(joined.epoch > first.epoch);
+        assert!(t.ids().is_empty());
+        let old_failure = Failed { offline: true, why: "late failure from the first team".into() };
+        let (changed, told) = keep(&first, Kinds::ALL, Err(old_failure));
+        assert!(changed == Kinds::NONE && told.is_none());
+
+        team::set_space(Space::Personal).unwrap();
+        let returned = team::set_space(Space::Team { team_id: t.team_id.clone() }).unwrap();
+        assert!(returned.epoch > first.epoch);
+        assert_eq!(returned.team_status.unwrap().state, Reach::Loading);
+        assert!(t.ids().is_empty(), "the first entry's snapshot is hidden before a new fill");
+        let (changed, told) = keep(&first, Kinds::ALL, Ok(delayed));
+        assert!(changed == Kinds::NONE && told.is_none());
+        assert!(t.ids().is_empty(), "the delayed fill did not populate the new entry");
+
+        reload(&t.team_id, t.tell()).await;
+        assert_eq!(t.ids(), ["p-1"]);
+        assert_eq!(team::state().unwrap().team_status.unwrap().state, Reach::Ready);
+    }
+
+    #[tokio::test]
+    async fn changing_members_hides_the_old_team_snapshot_before_the_next_fill() {
+        let t = Team::new(&[on(Scope::Team, Action::See)]).await;
+        t.profile("p-1", "Ads", json!({})).await;
+        reload(&t.team_id, t.tell()).await;
+        let first = workspace(&t.team_id).unwrap();
+        let delayed = fetch(&first, Kinds::ALL).await.ok().expect("the initial read worked");
+        assert_eq!(t.ids(), ["p-1"]);
+
+        let member = t.srv.add_member("New member", &[]).unwrap();
+        let joined = team::join(&t.srv.url, &member.token).await.unwrap();
+        let current = workspace(&t.team_id).unwrap();
+        assert_eq!(current.team_id, first.team_id);
+        assert_ne!(current.member_id, first.member_id);
+        assert!(joined.epoch > first.epoch);
+        assert_eq!(joined.team_status.unwrap().state, Reach::Loading);
+        assert!(t.ids().is_empty());
+        let (changed, told) = keep(&first, Kinds::ALL, Ok(delayed));
+        assert!(changed == Kinds::NONE && told.is_none());
+        assert!(t.ids().is_empty());
+
+        // Match the ordinary join path's reset of the permission for the old member.
+        perm::forget(&t.team_id);
+        reload(&t.team_id, t.tell()).await;
+        assert_eq!(team::state().unwrap().team_status.unwrap().state, Reach::Ready);
+        assert!(t.ids().is_empty());
+    }
+
+    #[tokio::test]
     async fn after_a_restart_nothing_of_the_team_is_on_disk() {
         let all = [Action::See, Action::Start, Action::Edit, Action::Cookies, Action::TakeOut];
         let t = Team::new(&all.map(|a| on(Scope::Team, a))).await;
@@ -1090,7 +1242,7 @@ mod tests {
         super::super::ready().await;
         assert!(super::super::profile::list_all().unwrap().is_empty());
         assert!(super::super::proxy::list().unwrap().is_empty());
-        let st = status(&team_id);
+        let st = team::state().unwrap().team_status.unwrap();
         assert_eq!(st.state, Reach::Offline, "{st:?}");
         drop(root);
     }

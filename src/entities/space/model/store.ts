@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { setSpaceEpoch, setSpaceReader } from "../../../shared/api/invoke";
 import { confirmLeave } from "../../../shared/model/unsaved";
-import type { Space, SpaceState, TeamStatus } from "./types";
+import { activeTeam, type Space, type SpaceState, type TeamStatusEvent } from "./types";
 
 let listening = false;
 
@@ -18,6 +18,8 @@ export const useSpace = create<{
 }>((set, get) => {
   // The state first, then its edition: the stores reset for it read the new space.
   const take = (state: SpaceState) => {
+    const current = get().state;
+    if (current && state.epoch < current.epoch) return;
     set({ state });
     setSpaceEpoch(state.epoch);
   };
@@ -28,9 +30,14 @@ export const useSpace = create<{
         listening = true;
         void listen("space-changed", () => void get().load().catch(() => {}));
         // The team server's reach as the backend's reads find it; the team in use only.
-        void listen<TeamStatus>("team-status", (e) => {
+        void listen<TeamStatusEvent>("team-status", (e) => {
           const st = get().state;
-          if (st?.space.kind === "team") set({ state: { ...st, team_status: e.payload } });
+          const team = activeTeam(st);
+          const { workspace, status } = e.payload ?? {};
+          if (st && team && workspace && status && st.epoch === workspace.epoch && team.id === workspace.team_id
+            && team.member_id === workspace.member_id && team.perm_key === workspace.perm_key) {
+            set({ state: { ...st, team_status: status } });
+          }
         });
       }
       take(await invoke<SpaceState>("space_state"));

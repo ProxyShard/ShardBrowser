@@ -12,7 +12,7 @@ export function spaceEpoch(): number | undefined {
 
 /** The space store's read of `space_state`; a new edition runs `onSpaceMoved`. */
 export function setSpaceEpoch(next: number | undefined): void {
-  if (next === undefined || next === edition) return;
+  if (next === undefined || (edition !== undefined && next <= edition)) return;
   const was = edition;
   edition = next;
   if (was !== undefined) for (const fn of [...moved]) fn();
