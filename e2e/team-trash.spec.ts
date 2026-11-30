@@ -25,6 +25,7 @@ type M = {
 };
 
 const MEMBER_TEAM = "team-shops.example.org:8787";
+const OTHER_INVITE = ADMIN_INVITE.replace("ads.example.net", "other.example.net");
 const nowSecs = Math.floor(NOW.getTime() / 1000);
 const allow = (scope: Scope, ...actions: string[]): Grant[] => actions.map((action) => ({ scope, action, allow: true }));
 const TEAM: Scope = { kind: "team" };
@@ -59,6 +60,12 @@ async function asMember(page: Page, grants: Grant[]) {
   await waitForIdle(page);
 }
 
+async function switchTeam(page: Page, name: string) {
+  await space(page).click();
+  await menu(page).getByRole("menuitemradio", { name }).click();
+  await expect(space(page)).toHaveText(name);
+}
+
 test("the admin's Trash in a team holds what was deleted there; Restore brings a profile back to its list", async ({ page }) => {
   await asAdmin(page);
   await trashItem(page).click();
@@ -89,6 +96,71 @@ test("the admin's Trash in a team holds what was deleted there; Restore brings a
   await back.getByRole("button", { name: "Show in list" }).click();
   await expect(page.locator("main")).toHaveAttribute("data-section", "profiles");
   await expect(profileRow(page, "FB Ads 01")).toBeVisible();
+});
+
+test("a pending or failed Trash restore belongs only to the team where it started", async ({ page }) => {
+  await asAdmin(page);
+  await add(page, { id: "shared-bookmark", kind: "bookmark", name: "Ads dashboard" });
+  await joinTeam(page, OTHER_INVITE);
+  await add(page, { id: "shared-bookmark", kind: "bookmark", name: "Other dashboard" });
+  await add(page, { id: "other-bookmark", kind: "bookmark", name: "Other calendar" });
+  await switchTeam(page, "Ads team");
+  await trashItem(page).click();
+  const ads = trashRow(page, "Ads dashboard");
+  await expect(ads).toBeVisible();
+
+  type WithRestore = M & { __releaseAdsRestore: () => void };
+  await page.evaluate((teamId) => {
+    const w = window as unknown as WithRestore;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const held = new Promise<void>((resolve) => { w.__releaseAdsRestore = resolve; });
+    ipc.invoke = async (cmd, args) => {
+      if (cmd === "team_trash_restore" && args?.teamId === teamId) {
+        await held;
+        throw "the team server did not answer";
+      }
+      return invoke(cmd, args);
+    };
+  }, ADMIN_TEAM);
+  await ads.hover();
+  await ads.getByRole("button", { name: "Restore" }).click();
+  await expect(ads).toHaveCount(0);
+
+  await switchTeam(page, "Other team");
+  await expect(trashRow(page, "Other calendar")).toBeVisible();
+  const other = trashRow(page, "Other dashboard");
+  const shownWhilePending = await other.count();
+  await page.evaluate(async () => {
+    (window as unknown as WithRestore).__releaseAdsRestore();
+    // The refusal crosses the IPC promise and then the Trash renders any rollback.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  expect({ shownWhilePending, adsAfterFailure: await ads.count(), otherAfterFailure: await other.count() })
+    .toEqual({ shownWhilePending: 1, adsAfterFailure: 0, otherAfterFailure: 1 });
+
+  await switchTeam(page, "Ads team");
+  await expect(ads).toBeVisible();
+});
+
+test("Show in list from a restored team profile does not open another team's profile", async ({ page }) => {
+  await asAdmin(page);
+  await joinTeam(page, OTHER_INVITE);
+  await switchTeam(page, "Ads team");
+  await call(page, "profile_delete", { id: "tp-ads-1" });
+  await trashItem(page).click();
+  const ads = trashRow(page, "FB Ads 01");
+  await ads.hover();
+  await ads.getByRole("button", { name: "Restore" }).click();
+  const show = toast(page, "Restored “FB Ads 01”").getByRole("button", { name: "Show in list" });
+  await expect(show).toBeVisible();
+
+  await switchTeam(page, "Other team");
+  expect(await call(page, "profile_get", { id: "tp-ads-1" })).toMatchObject({ _meta: { id: "tp-ads-1" } });
+  await show.click();
+  await waitForIdle(page);
+  await expect(page.locator("main")).toHaveAttribute("data-section", "trash");
+  await expect(space(page)).toHaveText("Other team");
 });
 
 test("Delete for good asks first, then the row is gone from the team", async ({ page }) => {
