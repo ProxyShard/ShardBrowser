@@ -90,6 +90,36 @@ struct Saved {
     machine: String,
 }
 
+impl Saved {
+    fn active_link(&self) -> Option<&TeamLink> {
+        let Space::Team { team_id } = &self.space else { return None };
+        self.teams.iter().find(|link| &link.id == team_id && link.usable())
+    }
+
+    // Only for checking whether an in-flight read still belongs to this connection.
+    fn active_identity(&self) -> Option<(&str, &str, &str, Option<&str>)> {
+        self.active_link().map(|link| {
+            (link.member_id.as_str(), link.perm_key.as_str(), link.server.as_str(), self.tokens.get(&link.id).map(String::as_str))
+        })
+    }
+
+    fn workspace(&self, epoch: u64) -> Option<TeamWorkspace> {
+        let link = self.active_link()?;
+        Some(TeamWorkspace {
+            team_id: link.id.clone(), member_id: link.member_id.clone(), perm_key: link.perm_key.clone(), epoch,
+        })
+    }
+}
+
+/// The active team admission and this entry into its workspace. Carries no token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct TeamWorkspace {
+    pub team_id: String,
+    pub member_id: String,
+    pub perm_key: String,
+    pub epoch: u64,
+}
+
 /// Where personal sync goes: a team server's `/me`, reached with the member's own token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct SyncLink {
@@ -226,6 +256,16 @@ pub fn active_team() -> Option<String> {
     }
 }
 
+pub(crate) fn active_workspace() -> Option<TeamWorkspace> {
+    loop {
+        let epoch = space_epoch();
+        let saved = peek().ok()?;
+        if space_epoch() == epoch {
+            return saved.workspace(epoch);
+        }
+    }
+}
+
 /// This device's id, as leases name it.
 pub fn device_id() -> String {
     load().map(|s| s.device_id).unwrap_or_default()
@@ -233,22 +273,23 @@ pub fn device_id() -> String {
 
 fn save(s: &Saved) -> Result<()> {
     let p = path()?;
-    let before = cell().read().ok().and_then(|g| g.as_ref().filter(|(at, _)| *at == p).map(|(_, s)| s.space.clone()));
     let body = serde_json::to_vec_pretty(s)?;
     let tmp = p.with_extension("json.tmp");
     write_private(&tmp, &body)?;
     std::fs::rename(&tmp, &p).with_context(|| format!("replace {}", p.display()))?;
     if let Ok(mut g) = cell().write() {
+        let unchanged = g.as_ref().is_some_and(|(at, old)| {
+            *at == p && old.space == s.space && old.active_identity() == s.active_identity()
+        });
+        if !unchanged {
+            SPACE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         *g = Some((p, s.clone()));
-    }
-    if before.as_ref() != Some(&s.space) {
-        SPACE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(())
 }
 
-/// Up by one whenever the space in use changes: a write carries the edition it
-/// was asked under, and one from before a switch is refused.
+/// Up by one when the active space or its admission changes.
 static SPACE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn space_epoch() -> u64 {
@@ -330,12 +371,14 @@ fn machine_name() -> String {
 }
 
 pub fn state() -> Result<SpaceState> {
-    let s = load()?;
-    let team_status = match &s.space {
-        Space::Team { team_id } => Some(crate::space::cache::status(team_id)),
-        Space::Personal => None,
+    let (s, epoch) = {
+        let _edit = edit_lock();
+        (load()?, space_epoch())
     };
-    Ok(SpaceState { space: s.space, teams: s.teams, device_name: device_name(), epoch: space_epoch(), team_status })
+    // Do not hold the team edit lock while reading the cache.
+    let team_status = s.workspace(epoch).as_ref().map(crate::space::cache::status);
+    let device_name = s.device_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(machine_name);
+    Ok(SpaceState { space: s.space, teams: s.teams, device_name, epoch, team_status })
 }
 
 pub fn set_space(space: Space) -> Result<SpaceState> {
@@ -710,9 +753,9 @@ pub fn forget_all() -> Result<Vec<String>> {
     }
     if let Ok(mut g) = cell().write() {
         *g = None;
+        // Back in the personal space: a team write asked before this is refused.
+        SPACE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    // Back in the personal space: a team write asked before this is refused.
-    SPACE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(ids)
 }
 
