@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { openApp, row, waitForIdle } from "./support/app";
-import { ADMIN_INVITE, MEMBER_INVITE, joinTeam, menu, space, toast } from "./support/team";
+import { ADMIN_INVITE, ADMIN_TEAM, MEMBER_INVITE, joinTeam, menu, space, toast } from "./support/team";
 
 // A team profile's session after its browser closes (open.rs send_back): sent again until the
 // server takes it, "Saving…" meanwhile with Start refused BUSY, kept here for the next start
@@ -24,7 +24,9 @@ type M = {
     teamSessionResends: (id: string, why?: string) => void;
   };
   __shardxMockStartPayloads?: { id: string; extensions: string[]; bookmarks: string[] }[];
-  __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+  __releaseTeamSessions?: () => void;
+  __releaseProcessList?: () => void;
+  __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> };
 };
 
 const BUSY = "It’s still opening or being saved here. Start it again in a moment.";
@@ -81,6 +83,86 @@ test("a closed profile whose session is sent again says Saving…, waits to star
   await expect(status(page, "FB Ads 01")).not.toContainText("Saving…");
   await fb.hover();
   await expect(fb.getByRole("button", { name: "Start" })).not.toHaveAttribute("aria-disabled", "true");
+});
+
+test("a save from another team leaves the active team's matching profile saving", async ({ page }) => {
+  await inAdsTeam(page);
+  await joinTeam(page, ADMIN_INVITE.replace("ads.example.net", "growth.example.org"));
+  await expect(space(page)).toHaveText("Growth team");
+
+  // Both seed teams use this profile id. Only Growth is saving on this page.
+  const id = "tp-ads-1";
+  expect(await call(page, "launch", { profileId: id })).toBe("done");
+  await expect(status(page, "FB Ads 01")).toContainText("Running");
+  await resends(page, id);
+  await expect(status(page, "FB Ads 01")).toContainText("Saving…");
+
+  await page.evaluate(([team_id, profile_id]) => {
+    (window as unknown as M).__shardxMock.emit("team-session", {
+      team_id, profile_id, name: "Ads background profile", outcome: "saved",
+    });
+  }, [ADMIN_TEAM, id]);
+  await expect(toast(page, "“Ads background profile” saved to the team")).toBeVisible();
+  await expect(status(page, "FB Ads 01")).toContainText("Saving…");
+
+  await ends(page, id, "saved");
+  await expect(status(page, "FB Ads 01")).not.toContainText("Saving…");
+});
+
+test("a late open-session list does not carry Saving… into a same-team member rejoin", async ({ page }) => {
+  await inAdsTeam(page);
+  await page.evaluate((team_id) => {
+    const w = window as unknown as M;
+    const original = w.__TAURI_INTERNALS__.invoke.bind(w.__TAURI_INTERNALS__);
+    w.__TAURI_INTERNALS__.invoke = (cmd, args, options) => {
+      if (cmd !== "team_sessions" || w.__releaseTeamSessions) return original(cmd, args, options);
+      return new Promise((resolve) => {
+        w.__releaseTeamSessions = () => resolve([
+          { team_id, profile_id: "tp-ads-1", name: "FB Ads 01", mine: false },
+        ]);
+      });
+    };
+    w.__shardxMock.emit("launcher-warning", "FB Ads 01 closed, but the team server did not take its session: it is kept here and sent again until the server takes it (offline).");
+  }, ADMIN_TEAM);
+  await expect.poll(() => page.evaluate(() => Boolean((window as unknown as M).__releaseTeamSessions))).toBe(true);
+
+  const epoch = await page.evaluate(() => (window as unknown as M).__shardxMock.epoch);
+  await joinTeam(page, ADMIN_INVITE.replace(/#.*$/, "#stm_mock_dana"));
+  // The same team's edition does not change when this launcher joins as Dana.
+  expect(await page.evaluate(() => (window as unknown as M).__shardxMock.epoch)).toBe(epoch);
+  await expect(row(page, "FB Ads 01")).toBeVisible();
+  await page.evaluate(async () => {
+    (window as unknown as M).__releaseTeamSessions?.();
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(status(page, "FB Ads 01")).not.toContainText("Saving…");
+});
+
+test("rejoining as another member clears Running and ignores the old process list", async ({ page }) => {
+  await inAdsTeam(page, ["tp-ads-1"]);
+  await expect(status(page, "FB Ads 01")).toContainText("Running");
+  await page.evaluate(() => {
+    const w = window as unknown as M;
+    const original = w.__TAURI_INTERNALS__.invoke.bind(w.__TAURI_INTERNALS__);
+    const pending = new Promise<never>(() => undefined);
+    w.__TAURI_INTERNALS__.invoke = (cmd, args, options) => {
+      if (cmd !== "process_list") return original(cmd, args, options);
+      // Hold every fresh reply, so only a scope reset can clear the old row.
+      if (w.__releaseProcessList) return pending;
+      return new Promise((resolve) => {
+        w.__releaseProcessList = () => resolve([{ profile_id: "tp-ads-1", pid: 1234, uptime_ms: 100 }]);
+      });
+    };
+  });
+  await expect.poll(() => page.evaluate(() => Boolean((window as unknown as M).__releaseProcessList))).toBe(true);
+
+  await joinTeam(page, ADMIN_INVITE.replace(/#.*$/, "#stm_mock_dana"));
+  await expect(status(page, "FB Ads 01")).not.toContainText("Running");
+  await page.evaluate(async () => {
+    (window as unknown as M).__releaseProcessList?.();
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(status(page, "FB Ads 01")).not.toContainText("Running");
 });
 
 test("a Stop whose save takes a while shows Saving… until it is in", async ({ page }) => {

@@ -16,6 +16,7 @@ import { eachReporting, type EachResult } from "../../../shared/lib/eachReportin
 import { t } from "../../../shared/i18n";
 import { pendingProxyIds, proxyList, type ProxyEntry } from "../../proxy";
 import { fingerprintList, type FingerprintEntry } from "../../fingerprint";
+import { onWorkspaceChange } from "../../space";
 import { trashRestore } from "../../trash/model/api";
 import type { ProfileMeta, ProfileForm } from "../model/types";
 import {
@@ -727,10 +728,19 @@ export const useProfile = create<ProfileStore>((set, get) => ({
   // persisted total_runtime_ms — re-fetch so totals are current.
   startProcessPolling: () => {
     let cancelled = false;
+    let workspace = 0;
+    const offWorkspace = onWorkspaceChange((state, previous) => {
+      workspace++;
+      // A same-team rejoin can change members without the ordinary space reset.
+      if (previous && state?.epoch === previous.epoch) {
+        set({ running: {}, pending: {}, arrived: {}, startFailed: {}, failReasons: {} });
+      }
+    });
     const tick = async () => {
+      const asked = workspace;
       try {
         const list = await processList();
-        if (cancelled) return;
+        if (cancelled || asked !== workspace) return;
         const now = Date.now();
         const prev = get().running;
         const prevPending = get().pending;
@@ -768,7 +778,7 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     };
     tick();
     const handle = setInterval(tick, 2000);
-    return () => { cancelled = true; clearInterval(handle); };
+    return () => { cancelled = true; offWorkspace(); clearInterval(handle); };
   },
 
   rememberFolder: (f) => {
