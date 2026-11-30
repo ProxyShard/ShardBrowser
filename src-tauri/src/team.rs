@@ -16,7 +16,7 @@ use crate::store;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 mod machine;
@@ -71,6 +71,9 @@ struct Saved {
     /// Member token per team id.
     #[serde(default)]
     tokens: HashMap<String, String>,
+    /// Shared browser session generation for each local team membership.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    session_owners: HashMap<String, String>,
     /// This device, as the server sees it — what a lease names, so another
     /// device can be told where a profile is already open.
     #[serde(default)]
@@ -155,18 +158,22 @@ fn path() -> Result<PathBuf> {
     Ok(store::local_root()?.join("teams.json"))
 }
 
+fn read_saved(p: &Path) -> Result<Saved> {
+    match std::fs::read(p) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} is not readable as team settings", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
 fn load() -> Result<Saved> {
     let p = path()?;
     let cached = cell().read().ok().and_then(|g| g.as_ref().filter(|(at, _)| *at == p).map(|(_, s)| s.clone()));
     if let Some(s) = cached {
         return Ok(s);
     }
-    let mut saved: Saved = match std::fs::read(&p) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("{} is not readable as team settings", p.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
+    let mut saved = read_saved(&p)?;
     let mut changed = false;
     if saved.device_id.is_empty() {
         saved.device_id = uuid::Uuid::new_v4().to_string();
@@ -380,7 +387,10 @@ pub struct Reach {
 }
 
 pub fn reach(team_id: &str) -> Result<Reach> {
-    let s = load()?;
+    reach_in(&load()?, team_id)
+}
+
+fn reach_in(s: &Saved, team_id: &str) -> Result<Reach> {
     let link = s.teams.iter().find(|t| t.id == team_id).context("not a member of that team")?;
     if link.revoked {
         bail!("{} withdrew this launcher's access", link.name);
@@ -390,6 +400,52 @@ pub fn reach(team_id: &str) -> Result<Reach> {
     }
     let token = s.tokens.get(team_id).context("no token for that team: join it again")?;
     Ok(Reach { server: link.server.clone(), token: token.clone(), device_id: s.device_id.clone(), key: link.perm_key.clone() })
+}
+
+/// The membership under which new shared browser sessions are opened.
+pub fn session_owner(team_id: &str) -> Result<String> {
+    let _edit = edit_lock();
+    let mut saved = read_saved(&path()?)?;
+    reach_in(&saved, team_id)?;
+    if let Some(owner) = saved.session_owners.get(team_id).filter(|owner| !owner.is_empty()) {
+        return Ok(owner.clone());
+    }
+    let owner = uuid::Uuid::new_v4().simple().to_string();
+    saved.session_owners.insert(team_id.to_string(), owner.clone());
+    save(&saved)?;
+    Ok(owner)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAccess {
+    Current,
+    WaitingForInvite,
+    Gone,
+}
+
+fn session_access_in(saved: &Saved, team_id: &str, owner: &str) -> SessionAccess {
+    if owner.is_empty() || saved.session_owners.get(team_id).map(String::as_str) != Some(owner) {
+        return SessionAccess::Gone;
+    }
+    match saved.teams.iter().find(|link| link.id == team_id) {
+        Some(link) if !link.revoked && link.needs_invite => SessionAccess::WaitingForInvite,
+        Some(link) if !link.revoked && saved.tokens.contains_key(team_id) => SessionAccess::Current,
+        _ => SessionAccess::Gone,
+    }
+}
+
+/// The reaper runs independently of the launcher and always reads the committed file.
+pub fn session_access(team_id: &str, owner: &str) -> Result<SessionAccess> {
+    Ok(session_access_in(&read_saved(&path()?)?, team_id, owner))
+}
+
+/// Validate the owner and take its credentials from the same committed snapshot.
+pub fn session_reach(team_id: &str, owner: &str) -> Result<Reach> {
+    let saved = read_saved(&path()?)?;
+    match session_access_in(&saved, team_id, owner) {
+        SessionAccess::Current | SessionAccess::WaitingForInvite => reach_in(&saved, team_id),
+        SessionAccess::Gone => bail!("this session's team membership is no longer current"),
+    }
 }
 
 /// The newest permission edition taken from the team, or zero.
@@ -472,6 +528,13 @@ pub async fn join(server: &str, token: &str) -> Result<SpaceState> {
             l.token = token.to_string();
             l.server = base.clone();
         }
+        let same_membership = s.teams.iter().any(|link| {
+            link.id == me.team.id && !link.revoked && link.member_id == member_id && link.perm_key == me.perm_key
+        });
+        if !same_membership {
+            s.session_owners.remove(&me.team.id);
+        }
+        s.session_owners.entry(me.team.id.clone()).or_insert_with(|| uuid::Uuid::new_v4().simple().to_string());
         s.teams.retain(|t| t.id != me.team.id);
         s.teams.push(TeamLink {
             id: me.team.id.clone(),
@@ -632,6 +695,7 @@ pub fn revoke(team_id: &str, lost: impl Fn(&str, &str) -> bool) -> Result<Option
             return Ok(None);
         }
         s.tokens.remove(team_id);
+        s.session_owners.remove(team_id);
         s.floors.remove(team_id);
         for t in s.teams.iter_mut().filter(|t| t.id == team_id) {
             t.revoked = true;
@@ -685,6 +749,7 @@ pub fn leave(team_id: &str) -> Result<SpaceState> {
         let mut s = load()?;
         s.teams.retain(|t| t.id != team_id);
         s.tokens.remove(team_id);
+        s.session_owners.remove(team_id);
         s.floors.remove(team_id);
         if s.space == (Space::Team { team_id: team_id.to_string() }) {
             s.space = Space::Personal;
@@ -831,6 +896,54 @@ mod tests {
         let err = set_space(Space::Team { team_id: "t1".into() }).unwrap_err().to_string();
         assert_eq!(err, "Ads: the server does not know this token any more: paste the new invite from the team's admin");
         assert!(reach("t1").err().unwrap().to_string().contains("does not know this token"));
+    }
+
+    #[test]
+    fn shared_session_credentials_come_from_the_current_file() {
+        let _root = crate::store::test_root("team-session-generation").with_config();
+        let team_id = "t1";
+        {
+            let _edit = edit_lock();
+            let mut saved = load().unwrap();
+            saved.teams.push(serde_json::from_value(serde_json::json!({
+                "id": team_id, "name": "Ads", "server": "http://team", "member_id": "m1",
+            })).unwrap());
+            saved.tokens.insert(team_id.into(), "stm_first".into());
+            save(&saved).unwrap();
+        }
+        let owner = session_owner(team_id).unwrap();
+        assert!(!owner.is_empty());
+        assert_eq!(session_owner(team_id).unwrap(), owner);
+        assert!(!serde_json::to_string(&state().unwrap()).unwrap().contains(owner.as_str()));
+        assert_eq!(session_access(team_id, &owner).unwrap(), SessionAccess::Current);
+        assert_eq!(session_reach(team_id, &owner).unwrap().token, "stm_first");
+
+        token_replaced(team_id, |_, token| token == "stm_first").unwrap().unwrap();
+        assert_eq!(session_access(team_id, &owner).unwrap(), SessionAccess::WaitingForInvite);
+        assert!(session_reach(team_id, &owner).is_err());
+        assert!(session_owner(team_id).is_err());
+
+        // From another process: the reaper must not rely on its cached local state.
+        let p = path().unwrap();
+        let mut disk = read_saved(&p).unwrap();
+        disk.teams[0].needs_invite = false;
+        disk.tokens.insert(team_id.into(), "stm_second".into());
+        write_private(&p, &serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert_eq!(session_reach(team_id, &owner).unwrap().token, "stm_second");
+
+        // A different owner's generation and token are one committed edit.
+        disk.teams[0].member_id = "m2".into();
+        disk.session_owners.insert(team_id.into(), "other-owner".into());
+        disk.tokens.insert(team_id.into(), "stm_other".into());
+        write_private(&p, &serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert_eq!(session_access(team_id, &owner).unwrap(), SessionAccess::Gone);
+        assert!(session_reach(team_id, &owner).is_err());
+        assert_eq!(session_reach(team_id, "other-owner").unwrap().token, "stm_other");
+
+        drop_cache();
+        revoke(team_id, |_, token| token == "stm_other").unwrap().unwrap();
+        assert_eq!(session_access(team_id, "other-owner").unwrap(), SessionAccess::Gone);
+        assert!(!read_saved(&p).unwrap().session_owners.contains_key(team_id));
     }
 
     #[test]
