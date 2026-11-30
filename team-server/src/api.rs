@@ -319,6 +319,7 @@ pub mod code {
     pub const CONFLICT: &str = "conflict";
     /// A card binds a proxy that is not there for this profile, or not the writer's to use.
     pub const BAD_PROXY: &str = "bad_proxy";
+    pub const BAD_TAG: &str = "bad_tag";
     /// The id waits in the team's trash: restore or purge it, or pick another.
     pub const IN_TRASH: &str = "in_trash";
     pub const TOO_LARGE: &str = "too_large";
@@ -482,6 +483,9 @@ impl From<Refusal> for ApiError {
             }
             Refusal::BadProxy => {
                 ApiError::new(StatusCode::BAD_REQUEST, code::BAD_PROXY, "no such proxy to bind")
+            }
+            Refusal::BadTag => {
+                ApiError::new(StatusCode::BAD_REQUEST, code::BAD_TAG, "one or more tags are no longer available")
             }
             Refusal::Forbidden => ApiError::forbidden(),
             Refusal::SwitchedOff => ApiError::switched_off(),
@@ -3174,6 +3178,10 @@ mod tests {
             package_max: PACKAGE_MAX,
             public_url: None,
         }
+    }
+
+    mod tag_attachment_tests {
+        include!("api/tag_attachment_tests.rs");
     }
 
     /// `GET /profiles` with no `?ids=`.
@@ -5967,7 +5975,13 @@ mod tests {
             let (code, got) = answer(&st, mac(ask("PUT", "/profiles/p1", &vera)), Some(with_card(c.clone(), Some(3)))).await;
             assert_eq!((code, got["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{c}");
         }
-        let full = json!({ "proxy_id": "x1", "notes": "н".repeat(2000), "color": "c".repeat(32), "tags": vec!["т".repeat(64); 50] });
+        let tag_id = "т".repeat(64);
+        let setup = Writer { member_id: "setup", device_id: None };
+        st.store
+            .put_item_checked(TEAM, "tag", &tag_id, "Long tag", b"{}", setup, None, |_, _| Ok(()))
+            .unwrap()
+            .unwrap();
+        let full = json!({ "proxy_id": "x1", "notes": "н".repeat(2000), "color": "c".repeat(32), "tags": vec![tag_id; 50] });
         let (code, _) = answer(&st, mac(ask("PUT", "/profiles/p1", &vera)), Some(with_card(full, Some(3)))).await;
         assert_eq!(code, StatusCode::OK, "right at the limits");
         // A blank binding is none.

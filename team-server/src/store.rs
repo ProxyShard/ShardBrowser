@@ -207,6 +207,8 @@ pub enum Refusal {
     PackageStale { current: u64 },
     /// The card binds a proxy that is not in the profile's space, or not the writer's to use.
     BadProxy,
+    /// The edit attaches a tag that is not active in the team.
+    BadTag,
     /// The id waits in the team's trash: restore or purge it first.
     InTrash(Box<TrashItem>),
 }
@@ -2190,11 +2192,14 @@ impl Store {
                 return Ok(Err(Refusal::InTrash(Box::new(t))));
             }
         }
-        // A binding the row already has is not asked about again.
-        let bound = match card.and_then(Card::bound_proxy) {
-            Some(x) if existing.is_some() && self.card_in(&tx, id)?.bound_proxy() == Some(x) => None,
-            other => other,
+        let current_card = match card {
+            Some(c) if existing.is_some() && (c.bound_proxy().is_some() || (space == TEAM && !c.tags.is_empty())) => {
+                Some(self.card_in(&tx, id)?)
+            }
+            _ => None,
         };
+        // A binding the row already has is not asked about again.
+        let bound = card.and_then(Card::bound_proxy).filter(|x| current_card.as_ref().and_then(Card::bound_proxy) != Some(*x));
         let named = existing.is_none() && space == TEAM && named_by_grant(&tx, id)?;
         // Rights first: the lease and the revision are only for someone who may write it.
         let found = Found { bound, named };
@@ -2212,6 +2217,15 @@ impl Store {
         if let Some(held) = live_lease(&tx, id)? {
             if !writer.holds(&held) {
                 return Ok(Err(Refusal::Leased(held)));
+            }
+        }
+        // A deleted tag keeps its existing associations so restoring it brings
+        // them back. An edit cannot attach it to another profile in the meantime.
+        if let (TEAM, Some(before), Some(after)) = (space, current_card.as_ref(), card) {
+            for tag in after.tags.iter().filter(|tag| !before.tags.contains(tag)) {
+                if !matches!(item_at(&tx, TEAM, "tag", tag)?, Some((_, false))) {
+                    return Ok(Err(Refusal::BadTag));
+                }
             }
         }
         // Made in the team, or moved to another folder there: who sees what may move.
