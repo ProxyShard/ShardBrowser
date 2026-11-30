@@ -1,8 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
-import { onSpaceMoved } from "../../../shared/api/invoke";
 import { TEAM_WARNINGS, warningRe } from "../../../shared/api/backendWarnings";
 import { TEAM_REFUSALS } from "../../../shared/api/teamRefusals";
-import { TEAM_SESSION, activeTeam, teamSessions, useSpace, type OpenSession, type SessionEnded } from "../../../entities/space";
+import { TEAM_SESSION, activeTeam, onWorkspaceChange, teamSessions, useSpace, type OpenSession, type SessionEnded } from "../../../entities/space";
 import { useProfile, useSaving } from "../../../entities/profile";
 
 /** While any is saving, `team_sessions` is read again this often. */
@@ -21,6 +20,8 @@ let settling = false;
 let settle: ReturnType<typeof setTimeout> | undefined;
 /** Seen running here, then closed: listed after that, it is being saved. */
 const closed = new Set<string>();
+// Completion events prompt a read because the same profile may already be open again.
+const ended = new Set<string>();
 let again: ReturnType<typeof setTimeout> | undefined;
 
 /** A session of the space in use: the team's own in a team, the synced ones in the personal space.
@@ -37,7 +38,9 @@ async function look(): Promise<void> {
   if (mine !== seq) return;
   const p = useProfile.getState();
   const listed = new Set(open.filter(ofSpaceInUse).map((s) => s.profile_id));
-  for (const id of [...closed]) if (!listed.has(id)) closed.delete(id);
+  for (const id of closed) if (!listed.has(id)) closed.delete(id);
+  for (const id of ended) if (!listed.has(id)) clearBusyFailure(id);
+  ended.clear();
   const ids = new Set([...listed].filter((id) =>
     !p.running[id] && !p.startBusy.has(id) && p.pending[id]?.kind !== "start" && (first || closed.has(id))));
   first = false;
@@ -46,18 +49,12 @@ async function look(): Promise<void> {
   if (ids.size > 0) again = setTimeout(() => void look(), AGAIN_MS);
 }
 
-function drop(id: string) {
-  closed.delete(id);
-  // A start refused only because this send was under way did not fail: it may start now.
+function clearBusyFailure(id: string) {
+  // A start refused only because this send was under way may start now.
   const p = useProfile.getState();
   if (p.startFailed[id] !== undefined && p.failReasons[id]?.includes(TEAM_REFUSALS.busy)) {
     useProfile.setState({ startFailed: Object.fromEntries(Object.entries(p.startFailed).filter(([k]) => k !== id)) });
   }
-  const ids = useSaving.getState().ids;
-  if (!ids.has(id)) return;
-  const next = new Set(ids);
-  next.delete(id);
-  useSaving.setState({ ids: next });
 }
 
 /** Follows closes, resends and their ends; returns the way to stop. */
@@ -78,13 +75,17 @@ export function watchSaving(): () => void {
     for (const id of [...left, ...busy]) closed.add(id);
     void look();
   }));
-  // Every end of a team profile's session, saved or not, takes it off the list.
-  keep(listen<SessionEnded>(TEAM_SESSION, (e) => { if (e.payload?.profile_id) drop(e.payload.profile_id); }));
+  keep(listen<SessionEnded>(TEAM_SESSION, ({ payload }) => {
+    if (!payload?.profile_id || payload.team_id !== activeTeam(useSpace.getState().state)?.id) return;
+    ended.add(payload.profile_id);
+    void look();
+  }));
   keep(listen<string>("launcher-warning", (e) => { if (typeof e.payload === "string" && RESENDING.test(e.payload)) void look(); }));
   // Another space: read afresh once the running list is that space's.
-  offs.push(onSpaceMoved(() => {
+  offs.push(onWorkspaceChange(() => {
     settling = true;
     closed.clear();
+    ended.clear();
     first = true;
     seq++;
     clearTimeout(again);
@@ -95,6 +96,11 @@ export function watchSaving(): () => void {
   return () => {
     gone = true;
     wired = false;
+    seq++;
+    closed.clear();
+    ended.clear();
+    first = true;
+    settling = false;
     clearTimeout(timer);
     clearTimeout(again);
     clearTimeout(settle);

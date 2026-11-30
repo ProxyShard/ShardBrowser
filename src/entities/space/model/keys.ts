@@ -1,5 +1,5 @@
 import { useSpace } from "./store";
-import type { Space } from "./types";
+import { activeTeam, type Space, type SpaceState } from "./types";
 
 const suffix = (space: Space | undefined) => (space?.kind === "team" ? `@${space.team_id}` : "");
 
@@ -13,5 +13,15 @@ export function spaceKey(base: string): string {
 export function onSpaceChange(fn: () => void): () => void {
   return useSpace.subscribe((s, prev) => {
     if (suffix(s.state?.space) !== suffix(prev.state?.space)) fn();
+  });
+}
+
+/** A new edition or a rejoin as another member of the same team. */
+export function onWorkspaceChange(fn: (state: SpaceState | null, previous: SpaceState | null) => void): () => void {
+  return useSpace.subscribe(({ state }, previous) => {
+    const team = activeTeam(state);
+    const was = activeTeam(previous.state);
+    if (state?.epoch !== previous.state?.epoch || suffix(state?.space) !== suffix(previous.state?.space)
+      || team?.member_id !== was?.member_id || team?.perm_key !== was?.perm_key) fn(state, previous.state);
   });
 }
