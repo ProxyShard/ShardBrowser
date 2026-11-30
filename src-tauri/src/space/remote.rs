@@ -9,7 +9,7 @@ use team_model::Card;
 
 use super::automation::Project;
 use super::bookmarks::Bookmark;
-use super::client::{Method, TeamClient, TeamError};
+use super::client::{Code, Method, TeamClient, TeamError};
 use super::extensions::ExtensionEntry;
 use super::folders::{FolderMeta, FolderState};
 use super::perm::{self, Create, Delete, Edit, Granted, On};
@@ -487,7 +487,13 @@ pub async fn edit_profile(
         Some(_) => return Err(wrong("a folder")),
         None => folder,
     };
-    put_profile(c, id, folder, f, base).await
+    let result = put_profile(c, id, folder, f, base).await;
+    if result.as_ref().is_err_and(|e| e.code() == Some(&Code::BadTag)) {
+        if let Some(team) = c.team() {
+            super::cache::heard(team, "tag", &super::live::default_tell());
+        }
+    }
+    result
 }
 
 /// To the team's trash; refused once the profile moved past `base`.
