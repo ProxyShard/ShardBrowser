@@ -2293,6 +2293,42 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_profile_conflict_reads_current_settings_in_the_editors_team_space() {
+            let t = Team::new(&[allow(folder("Ads"), Action::See), allow(folder("Ads"), Action::Edit)]).await;
+            t.folder("Ads").await;
+            t.profile("p-1", "Ads", "First", json!({ "other_setting": "before" })).await;
+            t.enter().await;
+            let id = "p-1".to_string();
+            let epoch = crate::team::space_epoch();
+            let opened = crate::profile_get(id.clone()).await.unwrap();
+            let revision = opened["_meta"]["rev"].as_u64().unwrap();
+            assert_eq!(opened["other_setting"], "before");
+
+            // The team server has a newer version while this device still holds what it opened.
+            t.profile(&id, "Ads", "Theirs", json!({ "other_setting": "after" })).await;
+            let mut draft = opened.clone();
+            draft["name"] = json!("Mine");
+            let error = crate::save_profile_core(None, draft, false, Door("profile_save"), &Ticket::now()).await.unwrap_err();
+            assert!(error.to_string().contains("changed after you opened it"), "{error}");
+            assert_eq!(crate::profile_get(id.clone()).await.unwrap(), opened);
+
+            let current = crate::profile_get_for_edit(id.clone(), epoch).await.unwrap();
+            assert_eq!(current["_meta"]["rev"], revision + 1);
+            assert_eq!(current["name"], "Theirs");
+            assert_eq!(current["other_setting"], "after");
+            assert_eq!(crate::profile_get(id.clone()).await.unwrap(), opened, "ordinary reads still use their cache");
+
+            t.set_grants(&[allow(folder("Ads"), Action::See)]).await;
+            let error = crate::profile_get_for_edit(id.clone(), epoch).await.unwrap_err();
+            assert!(error.contains("needs edit on the profile"), "{error}");
+
+            crate::space::switch(Space::Personal).await.unwrap();
+            let error = crate::profile_get_for_edit(id, epoch).await.unwrap_err();
+            assert_eq!(error, CmdError::SpaceChanged.to_string());
+            drop(t.srv);
+        }
+
+        #[tokio::test]
         async fn moving_a_profile_needs_create_where_it_lands() {
             let ads = [allow(folder("Ads"), Action::See), allow(folder("Ads"), Action::Edit)];
             let t = Team::new(&[ads[0].clone(), ads[1].clone(), allow(folder("Shops"), Action::See)]).await;
