@@ -259,14 +259,14 @@ const ImportRow = memo(function ImportRow({ r, i, onToggle, onTest }: {
       <Tooltip
         content={
           r.entry.kind === "vless"
-            ? `${r.entry.host}:${r.entry.port} (${vlessSummaryTags(r.entry.vless).join(" / ")})`
+            ? `${r.entry.host}:${r.entry.port} (${vlessSummaryTags(r.entry.vless, { plain: t("proxyEditor.vlessPlain") }).join(" / ")})`
             : `${r.entry.host}:${r.entry.port}${r.entry.username ? " @" + r.entry.username : ""}`
         }
       >
         <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-mono text-text-sub-600">
           {r.entry.host}:{r.entry.port}
           {r.entry.kind === "vless"
-            ? <span className="text-text-soft-400">, {vlessSummaryTags(r.entry.vless).join(" / ")}</span>
+            ? <span className="text-text-soft-400">, {vlessSummaryTags(r.entry.vless, { plain: t("proxyEditor.vlessPlain") }).join(" / ")}</span>
             : r.entry.username && <span className="text-text-soft-400">, {r.entry.username}</span>}
         </span>
       </Tooltip>

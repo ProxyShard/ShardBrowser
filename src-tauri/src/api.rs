@@ -792,29 +792,47 @@ async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq
         let port = body
             .port
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`port` required"))?;
-        let kind = match body.kind.as_deref() {
+        let kind = match body.kind.as_deref().map(|k| k.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("socks5") => crate::space::proxy::ProxyKind::Socks5,
             Some("http") => crate::space::proxy::ProxyKind::Http,
             Some("https") => crate::space::proxy::ProxyKind::Https,
             Some("vless") => crate::space::proxy::ProxyKind::Vless,
-            _ => crate::space::proxy::ProxyKind::Socks5,
+            Some(other) => {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported proxy kind `{other}`; expected socks5, http, https, or vless"),
+                ));
+            }
         };
+        let host_trimmed = host.trim().to_string();
+        if host_trimmed.is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, "`host` must not be empty"));
+        }
+        if port == 0 {
+            return Err(err(StatusCode::BAD_REQUEST, "`port` must be between 1 and 65535"));
+        }
         let vless = if kind == crate::space::proxy::ProxyKind::Vless {
             Some(body.vless.as_ref().map(|v| v.normalized()).unwrap_or_default())
         } else {
             None
         };
-        crate::space::proxy::ProxyEntry {
+        let entry = crate::space::proxy::ProxyEntry {
             id: String::new(),
-            name: String::new(),
+            name: format!("{host_trimmed}:{port}"),
             kind,
-            host,
+            host: host_trimmed,
             port,
             username: body.username.clone().unwrap_or_default(),
             password: body.password.clone().unwrap_or_default(),
             country: String::new(),
             notes: String::new(),
             vless,
+        };
+        if matches!(entry.kind, crate::space::proxy::ProxyKind::Vless) {
+            crate::vless::build_xray_config(&entry, 1080)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
         }
+        entry
     };
     // metadata overrides (applied to parsed entries too).
     if let Some(n) = body.name.filter(|s| !s.is_empty()) {

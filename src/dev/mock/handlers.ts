@@ -135,7 +135,7 @@ function cloneProfile(src: StoredProfile, name: string): StoredProfile {
 
 function testSnapshot(entry: ProxyEntry, previous?: ProxyTestSnapshot): ProxyTestSnapshot {
   const dead = !entry.host || entry.name.toLowerCase().includes("expired");
-  const isShard = (entry.kind === "socks5" || entry.kind === "vless") && /proxyshard|shardx\.|vless/.test(entry.host);
+  const isShard = entry.kind === "vless" || (entry.kind === "socks5" && /proxyshard|shardx\./.test(entry.host));
   const base = 30 + Math.round(Math.random() * 120);
   return {
     // The backend stamps "@<unix seconds>", as it does everywhere.
@@ -152,7 +152,7 @@ function testSnapshot(entry: ProxyEntry, previous?: ProxyTestSnapshot): ProxyTes
     longitude: dead ? 0 : previous?.longitude ?? 0,
     tcp_ms: dead ? null : base,
     udp_ms: dead ? null : isShard ? base + 14 : null,
-    udp_error: dead ? null : isShard ? null : `${entry.kind === "vless" ? "VLESS" : "SOCKS5"} UDP ASSOCIATE refused`,
+    udp_error: dead ? null : isShard ? null : "SOCKS5 UDP ASSOCIATE refused",
     geo_error: dead ? "connect timed out after 8000 ms" : null,
     provider: "ip-api.com",
   };
@@ -176,7 +176,11 @@ function parseProxyLines(text: string, kind: ProxyEntry["kind"]): ProxyEntry[] {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     const vlessInput =
-      /^vless:\/\//i.test(line) ? line : kind === "vless" && !line.includes("://") && line.includes("@") ? `vless://${line}` : null;
+      /^vless:\/\//i.test(line)
+        ? line
+        : kind === "vless" && !line.includes("://") && line.includes("@") && !line.slice(0, line.indexOf("@")).includes(":")
+          ? `vless://${line}`
+          : null;
     if (vlessInput) {
       const parsed = parseVlessUri(vlessInput);
       if (parsed) {
@@ -188,6 +192,7 @@ function parseProxyLines(text: string, kind: ProxyEntry["kind"]): ProxyEntry[] {
       }
       continue;
     }
+    if (kind === "vless" && !line.includes("://")) continue;
     let k = kind;
     let rest = line;
     const scheme = /^(socks5|https?):\/\//i.exec(rest);
@@ -1285,7 +1290,16 @@ export const handlers: Record<string, Handler> = {
   automation_export: ({ projectId }, { state }) => { const p = state.automation.find((x) => x.id === projectId); if (!p) throw `project ${projectId} not found`; return { format: 1, exported_at: Math.floor(Date.now() / 1000), project: p, modules: [], needs: p.blocks.filter((b) => b.secrets.length).map((b) => ({ block_id: b.id, label: b.label, params: b.secrets })) }; },
   automation_import: ({ bundle }, ctx) => { const p: Project = JSON.parse(JSON.stringify(bundle.project)); p.id = `proj-${newId().slice(0, 6)}`; ctx.state.automation.push(teamNew(ctx.state, p)); ctx.save(); return p; },
   automation_display: () => ({ server: hostPlatform() === "macOS" ? "quartz" : "x11", limited: false, note: "", browser_placement: true, panels: true }),
-  vless_status: () => ({ installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" }),
+  vless_status: (args) => {
+    const custom = typeof args?.path === "string" ? args.path.trim() : "";
+    if (custom) {
+      const ok = custom.endsWith("xray") || custom.endsWith("xray.exe") || custom.startsWith("/mock/");
+      return ok
+        ? { installed: true, path: custom, version: "Xray 26.11.9 (mock)" }
+        : { installed: false, path: custom, version: null };
+    }
+    return { installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" };
+  },
   vless_ensure: () => ({ installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" }),
 
   // ---- Tauri plugins ------------------------------------------------------------

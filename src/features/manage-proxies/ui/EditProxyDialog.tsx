@@ -12,6 +12,7 @@ import { SelectField } from "../../../shared/ui/SelectField";
 import { useT } from "../../../shared/i18n";
 import {
   emptyVlessConfig,
+  isValidUuid,
   normalizeVlessConfig,
   parseVlessUri,
   proxyRotationGet,
@@ -52,6 +53,7 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   const [blurred, setBlurred] = useState(false);
   const [tried, setTried] = useState(false);
   const [shownPassword, setShownPassword] = useState(false);
+  const [shownUuid, setShownUuid] = useState(false);
   const [vlessPaste, setVlessPaste] = useState("");
   const [vlessPasteBad, setVlessPasteBad] = useState(false);
   // The port field shows text that is not a port (emptied, a letter): the
@@ -92,10 +94,26 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
     onClose();
   }, [open, gone, dirty, opened, onClose, t]);
 
+  const vless = normalizeVlessConfig(draft?.vless);
   const hostOk = !!draft?.host.trim();
-  const uuidOk = draft?.kind !== "vless" || !!draft.username.trim();
+  const uuidEmpty = draft?.kind === "vless" && !draft.username.trim();
+  const uuidFormatOk = draft?.kind !== "vless" || isValidUuid(draft.username);
+  const uuidOk = !uuidEmpty && uuidFormatOk;
+  const realityOk = draft?.kind !== "vless" || vless.security !== "reality" || (!!vless.public_key?.trim() && !!vless.sni?.trim());
+  const httpRemoved = draft?.kind === "vless" && vless.network === "http";
+  const insecurePinOk = draft?.kind !== "vless" || vless.security !== "tls" || !vless.allow_insecure || !!vless.pinned_peer_cert_sha256?.trim();
+  const extraOk = (() => {
+    if (draft?.kind !== "vless" || vless.network !== "xhttp" || !vless.extra?.trim()) return true;
+    try {
+      const val = JSON.parse(vless.extra);
+      return val !== null && typeof val === "object" && !Array.isArray(val);
+    } catch {
+      return false;
+    }
+  })();
+  const vlessPasteOk = !vlessPasteBad && (!vlessPaste.trim() || !!parseVlessUri(vlessPaste.trim()));
   const saving = status === "saving";
-  const canSave = !!draft && hostOk && uuidOk && !portBad && linkOk && dirty && !saving;
+  const canSave = !!draft && hostOk && uuidOk && realityOk && !httpRemoved && insecurePinOk && extraOk && vlessPasteOk && !portBad && linkOk && dirty && !saving;
   const name = opened ? opened.name || `${opened.host}:${opened.port}` : "";
 
   const patch = (changes: Partial<ProxyEntry>) => {
@@ -113,7 +131,6 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   ) => items.map((o) => ({ value: o.value, label: o.label ?? fallback(o.value) }));
 
   const applyVlessUri = (raw: string) => {
-    setVlessPaste(raw);
     const trimmed = raw.trim();
     if (!trimmed) {
       setVlessPasteBad(false);
@@ -121,17 +138,25 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
     }
     const parsed = parseVlessUri(trimmed);
     if (parsed && draft) {
+      const prevDefaultName = `${draft.host}:${draft.port}`;
+      const keepName = !!draft.name.trim() && draft.name.trim() !== prevDefaultName;
+      const incoming = parsed.vless ?? emptyVlessConfig();
+      const nonEmptyIncoming = Object.fromEntries(
+        Object.entries(incoming).filter(([, val]) => val !== "" && val !== false && val !== undefined),
+      ) as Partial<VlessConfig>;
       patch({
         host: parsed.host,
         port: parsed.port,
         username: parsed.username,
         password: "",
-        name: parsed.name || draft.name,
-        vless: normalizeVlessConfig(parsed.vless),
+        name: keepName ? draft.name : parsed.name || draft.name,
+        vless: normalizeVlessConfig({ ...(draft.vless ?? emptyVlessConfig()), ...nonEmptyIncoming }),
       });
       setVlessPaste("");
       setVlessPasteBad(false);
       toast.ok(t("editProxy.vlessPasted"));
+    } else {
+      setVlessPasteBad(true);
     }
   };
 
@@ -139,7 +164,10 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
    *  elsewhere meanwhile (a test filling in the country) survives. True when written. */
   const save = async (): Promise<boolean> => {
     if (!opened || !draft || busy.current) return false;
-    if (!hostOk || !uuidOk || portBad || !linkOk) { setTried(true); return false; }
+    if (!hostOk || !uuidOk || !realityOk || httpRemoved || !insecurePinOk || !extraOk || !vlessPasteOk || portBad || !linkOk) {
+      setTried(true);
+      return false;
+    }
     if (!dirty) return true;
     const base = useProxy.getState().proxies.find((p) => p.id === id);
     if (!base) return false;
@@ -147,7 +175,9 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
     setStatus("saving");
     const merged = { ...base, ...Object.fromEntries(changed.map((k) => [k, draft[k]])) } as ProxyEntry;
     if (merged.kind === "vless") {
-      merged.vless = normalizeVlessConfig(draft.vless);
+      if (vlessChanged || base.kind !== "vless") {
+        merged.vless = { ...(base.vless ?? {}), ...normalizeVlessConfig(draft.vless) };
+      }
       merged.password = "";
     } else {
       delete merged.vless;
@@ -189,12 +219,17 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
   }, [open]);
 
   if (!draft) return null;
-  const vless = normalizeVlessConfig(draft.vless);
   const note = status === "error" ? (
     <span role="alert" className="text-error-text">{t("editProxy.saveFailed")}</span>
   ) : saving ? null
     : !hostOk ? t("editProxy.hostRequired")
-    : !uuidOk ? t("editProxy.uuidRequired")
+    : uuidEmpty ? t("editProxy.uuidRequired")
+    : !uuidFormatOk ? t("editProxy.uuidInvalid")
+    : !realityOk ? t("editProxy.vlessRealityRequired")
+    : httpRemoved ? t("editProxy.vlessHttpRemoved")
+    : !insecurePinOk ? t("editProxy.vlessPinRequiredForInsecure")
+    : !extraOk ? t("editProxy.vlessExtraInvalid")
+    : !vlessPasteOk ? t("editProxy.vlessPasteBad")
     : portBad ? t("numField.invalidRange", { min: 1, max: 65535 })
     : !dirty ? t("editProxy.noChanges")
     : null;
@@ -246,8 +281,22 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
               placeholder={t("editProxy.vlessPastePlaceholder")}
               value={vlessPaste}
               error={vlessPasteBad ? t("editProxy.vlessPasteBad") : undefined}
-              onChange={(e) => applyVlessUri(e.target.value)}
-              onBlur={() => setVlessPasteBad(!!vlessPaste.trim() && !parseVlessUri(vlessPaste.trim()))}
+              onChange={(e) => { setVlessPaste(e.target.value); setVlessPasteBad(false); }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData("text");
+                if (pasted.trim()) {
+                  e.preventDefault();
+                  setVlessPaste(pasted);
+                  applyVlessUri(pasted);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && vlessPaste.trim()) {
+                  e.preventDefault();
+                  applyVlessUri(vlessPaste);
+                }
+              }}
+              onBlur={() => { if (vlessPaste.trim()) applyVlessUri(vlessPaste); }}
             />
           )}
           <div className="grid grid-cols-[1fr_96px] gap-stack-md">
@@ -275,18 +324,18 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
                 secret
                 required
                 aria-invalid={!uuidOk || undefined}
-                type={shownPassword ? "text" : "password"}
+                type={shownUuid ? "text" : "password"}
                 value={draft.username}
-                error={!uuidOk && tried ? t("editProxy.uuidRequired") : undefined}
+                error={uuidEmpty && tried ? t("editProxy.uuidRequired") : !uuidFormatOk && tried ? t("editProxy.uuidInvalid") : undefined}
                 onChange={(e) => patch({ username: e.target.value })}
                 rightIcon={
                   <IconButton
                     size="3xsmall"
                     className="focus-ring-inset"
                     label={t("proxyPeek.showUuid")}
-                    aria-pressed={shownPassword}
-                    icon={shownPassword ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
-                    onClick={() => setShownPassword((v) => !v)}
+                    aria-pressed={shownUuid}
+                    icon={shownUuid ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                    onClick={() => setShownUuid((v) => !v)}
                   />
                 }
               />
@@ -332,13 +381,36 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
                 </>
               )}
               {vless.security === "tls" && (
-                <div className="grid grid-cols-2 items-center gap-stack-md">
-                  <Field label={t("proxyEditor.vlessAlpn")} mono placeholder="h2,http/1.1" value={vless.alpn ?? ""} onChange={(alpn) => patchVless({ alpn })} />
-                  <label className="flex items-center justify-between gap-2 pt-4 text-secondary text-text-sub-600">
-                    <span>{t("proxyEditor.vlessAllowInsecure")}</span>
-                    <Switch checked={!!vless.allow_insecure} onChange={(allow_insecure) => patchVless({ allow_insecure })} />
-                  </label>
-                </div>
+                <>
+                  <div className="grid grid-cols-2 items-center gap-stack-md">
+                    <Field label={t("proxyEditor.vlessAlpn")} mono placeholder="h2,http/1.1" value={vless.alpn ?? ""} onChange={(alpn) => patchVless({ alpn })} />
+                    <div className="pt-4">
+                      <Switch
+                        label={t("proxyEditor.vlessAllowInsecure")}
+                        checked={!!vless.allow_insecure}
+                        onChange={(allow_insecure) => patchVless({ allow_insecure })}
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-stack-md">
+                    <Field
+                      label={t("proxyEditor.vlessPinnedCert")}
+                      mono
+                      error={!insecurePinOk ? t("editProxy.vlessPinRequiredForInsecure") : undefined}
+                      value={vless.pinned_peer_cert_sha256 ?? ""}
+                      onChange={(pinned_peer_cert_sha256) => patchVless({ pinned_peer_cert_sha256 })}
+                    />
+                    <Field
+                      label={t("proxyEditor.vlessVerifyCertName")}
+                      mono
+                      value={vless.verify_peer_cert_by_name ?? ""}
+                      onChange={(verify_peer_cert_by_name) => patchVless({ verify_peer_cert_by_name })}
+                    />
+                  </div>
+                </>
+              )}
+              {httpRemoved && (
+                <p className="m-0 text-secondary text-error-text">{t("editProxy.vlessHttpRemoved")}</p>
               )}
               {vless.network === "tcp" && (
                 <div className="grid grid-cols-2 gap-stack-md">
@@ -351,7 +423,7 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
                   <Field label={t("proxyEditor.vlessHeaderType")} mono placeholder="none" value={vless.header_type ?? ""} onChange={(header_type) => patchVless({ header_type })} />
                 </div>
               )}
-              {(vless.network === "ws" || vless.network === "httpupgrade" || vless.network === "xhttp") && (
+              {(vless.network === "ws" || vless.network === "httpupgrade" || vless.network === "xhttp" || vless.network === "http" || (vless.network === "tcp" && vless.header_type === "http")) && (
                 <div className="grid grid-cols-2 gap-stack-md">
                   <Field label={t("proxyEditor.vlessHost")} mono value={vless.host ?? ""} onChange={(host) => patchVless({ host })} />
                   <Field label={t("proxyEditor.vlessPath")} mono placeholder="/" value={vless.path ?? ""} onChange={(path) => patchVless({ path })} />
@@ -360,7 +432,14 @@ function EditProxyBody({ id, open, onClose }: { id: string; open: boolean; onClo
               {vless.network === "xhttp" && (
                 <div className="grid grid-cols-2 gap-stack-md">
                   <Field label={t("proxyEditor.vlessMode")} mono placeholder="auto" value={vless.mode ?? ""} onChange={(mode) => patchVless({ mode })} />
-                  <Field label={t("proxyEditor.vlessExtra")} mono placeholder='{"xhttpSettings":{}}' value={vless.extra ?? ""} onChange={(extra) => patchVless({ extra })} />
+                  <Field
+                    label={t("proxyEditor.vlessExtra")}
+                    mono
+                    error={!extraOk ? t("editProxy.vlessExtraInvalid") : undefined}
+                    placeholder='{"xhttpSettings":{}}'
+                    value={vless.extra ?? ""}
+                    onChange={(extra) => patchVless({ extra })}
+                  />
                 </div>
               )}
               {vless.network === "grpc" && (

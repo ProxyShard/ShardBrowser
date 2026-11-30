@@ -7,12 +7,13 @@ use crate::{settings, store};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -51,16 +52,32 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve an already-present Xray binary (Settings override -> local cache -> PATH).
+/// Resolve an already-present Xray binary (override/Settings -> local cache -> PATH).
 pub fn resolve_existing_xray() -> Option<PathBuf> {
-    if let Ok(Some(configured)) = settings::load().map(|s| s.xray_path) {
-        let trimmed = configured.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
+    resolve_existing_xray_with(None)
+}
+
+fn configured_xray_path(override_path: Option<&str>) -> Option<PathBuf> {
+    match override_path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
         }
+        None => settings::load()
+            .ok()
+            .and_then(|s| s.xray_path)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+    }
+}
+
+pub fn resolve_existing_xray_with(override_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = configured_xray_path(override_path) {
+        if p.is_file() {
+            return Some(p);
+        }
+        return None;
     }
     if let Ok(cached) = cached_xray_path() {
         if cached.is_file() {
@@ -94,7 +111,20 @@ fn read_xray_version(bin: &Path) -> Option<String> {
 }
 
 pub fn status() -> VlessStatus {
-    match resolve_existing_xray() {
+    status_for(None)
+}
+
+pub fn status_for(override_path: Option<&str>) -> VlessStatus {
+    if let Some(custom) = configured_xray_path(override_path) {
+        if !custom.is_file() {
+            return VlessStatus {
+                installed: false,
+                path: Some(custom.display().to_string()),
+                version: None,
+            };
+        }
+    }
+    match resolve_existing_xray_with(override_path) {
         Some(path) => {
             let version = read_xray_version(&path);
             VlessStatus {
@@ -130,7 +160,42 @@ fn host_asset_name() -> Result<&'static str> {
     ))
 }
 
-async fn resolve_download_url(client: &reqwest::Client, asset_name: &str) -> String {
+struct DownloadSpec {
+    url: String,
+    dgst_url: Option<String>,
+    api_sha256: Option<String>,
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
+    (trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
+fn parse_sha256_dgst(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some((_, rest)) = l.split_once('=') {
+            let lower = l.to_ascii_lowercase();
+            if lower.contains("256") {
+                if let Some(hex) = rest.split_whitespace().next().and_then(normalize_sha256_hex) {
+                    return Some(hex);
+                }
+            }
+        } else if let Some(token) = l.split_whitespace().next() {
+            if let Some(hex) = normalize_sha256_hex(token) {
+                return Some(hex);
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_download_spec(client: &reqwest::Client, asset_name: &str) -> DownloadSpec {
+    let dgst_name = format!("{asset_name}.dgst");
     if let Ok(resp) = client
         .get(XRAY_RELEASE_API)
         .timeout(std::time::Duration::from_secs(10))
@@ -139,28 +204,56 @@ async fn resolve_download_url(client: &reqwest::Client, asset_name: &str) -> Str
     {
         if resp.status().is_success() {
             if let Ok(json) = resp.json::<Value>().await {
+                let mut found_url: Option<String> = None;
+                let mut api_sha256: Option<String> = None;
+                let mut dgst_url: Option<String> = None;
                 if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
                     for asset in assets {
                         let name = asset.get("name").and_then(|v| v.as_str());
                         let url = asset.get("browser_download_url").and_then(|v| v.as_str());
                         if name == Some(asset_name) {
-                            if let Some(url) = url {
-                                return url.to_string();
+                            if let Some(u) = url {
+                                found_url = Some(u.to_string());
+                                api_sha256 = asset
+                                    .get("digest")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(normalize_sha256_hex);
+                            }
+                        } else if name == Some(dgst_name.as_str()) {
+                            if let Some(u) = url {
+                                dgst_url = Some(u.to_string());
                             }
                         }
                     }
                 }
+                if let Some(url) = found_url {
+                    return DownloadSpec {
+                        dgst_url: dgst_url.or_else(|| Some(format!("{url}.dgst"))),
+                        url,
+                        api_sha256,
+                    };
+                }
                 if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                    return format!(
+                    let url = format!(
                         "https://github.com/XTLS/Xray-core/releases/download/{tag}/{asset_name}"
                     );
+                    return DownloadSpec {
+                        dgst_url: Some(format!("{url}.dgst")),
+                        url,
+                        api_sha256: None,
+                    };
                 }
             }
         }
     }
-    format!(
+    let url = format!(
         "https://github.com/XTLS/Xray-core/releases/download/{XRAY_FALLBACK_TAG}/{asset_name}"
-    )
+    );
+    DownloadSpec {
+        dgst_url: Some(format!("{url}.dgst")),
+        url,
+        api_sha256: None,
+    }
 }
 
 fn extract_xray_from_zip(zip_bytes: &[u8], dest: &Path) -> Result<()> {
@@ -201,10 +294,22 @@ fn extract_xray_from_zip(zip_bytes: &[u8], dest: &Path) -> Result<()> {
                 std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
             }
             if dest.exists() {
-                let _ = std::fs::remove_file(dest);
+                let backup = dest.with_extension("old");
+                let _ = std::fs::remove_file(&backup);
+                let backed_up = std::fs::rename(dest, &backup).is_ok();
+                if let Err(e) = std::fs::rename(&staging, dest) {
+                    if backed_up {
+                        let _ = std::fs::rename(&backup, dest);
+                    }
+                    return Err(e).with_context(|| format!("install Xray-core to {}", dest.display()));
+                }
+                if backed_up {
+                    let _ = std::fs::remove_file(&backup);
+                }
+            } else {
+                std::fs::rename(&staging, dest)
+                    .with_context(|| format!("install Xray-core to {}", dest.display()))?;
             }
-            std::fs::rename(&staging, dest)
-                .with_context(|| format!("install Xray-core to {}", dest.display()))?;
             return Ok(());
         }
     }
@@ -213,6 +318,15 @@ fn extract_xray_from_zip(zip_bytes: &[u8], dest: &Path) -> Result<()> {
 
 /// Ensure Xray-core is installed locally, downloading it from GitHub Releases if absent.
 pub async fn ensure_xray_binary() -> Result<PathBuf> {
+    if let Some(custom) = configured_xray_path(None) {
+        if !custom.is_file() {
+            bail!(
+                "Configured Xray-core binary was not found at {}",
+                custom.display()
+            );
+        }
+        return Ok(custom);
+    }
     if let Some(existing) = resolve_existing_xray() {
         return Ok(existing);
     }
@@ -223,6 +337,15 @@ pub async fn ensure_xray_binary() -> Result<PathBuf> {
         .lock()
         .await;
 
+    if let Some(custom) = configured_xray_path(None) {
+        if !custom.is_file() {
+            bail!(
+                "Configured Xray-core binary was not found at {}",
+                custom.display()
+            );
+        }
+        return Ok(custom);
+    }
     if let Some(existing) = resolve_existing_xray() {
         return Ok(existing);
     }
@@ -236,16 +359,44 @@ pub async fn ensure_xray_binary() -> Result<PathBuf> {
         .timeout(std::time::Duration::from_secs(180))
         .build()?;
 
-    let url = resolve_download_url(&client, asset_name).await;
-    eprintln!("[vless] downloading Xray-core from {url}");
+    let spec = resolve_download_spec(&client, asset_name).await;
+    let expected_sha256 = if let Some(sha) = spec.api_sha256 {
+        sha
+    } else if let Some(dgst_url) = &spec.dgst_url {
+        let dgst_text = client
+            .get(dgst_url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .with_context(|| format!("download Xray-core checksum from {dgst_url}"))?
+            .error_for_status()
+            .with_context(|| format!("Xray-core checksum request failed ({dgst_url})"))?
+            .text()
+            .await
+            .context("read Xray-core checksum body")?;
+        parse_sha256_dgst(&dgst_text)
+            .with_context(|| format!("missing SHA2-256 digest in {dgst_url}"))?
+    } else {
+        bail!("No SHA-256 checksum available to verify Xray-core download");
+    };
+
+    eprintln!("[vless] downloading Xray-core from {}", spec.url);
     let resp = client
-        .get(&url)
+        .get(&spec.url)
         .send()
         .await
-        .with_context(|| format!("download Xray-core from {url}"))?
+        .with_context(|| format!("download Xray-core from {}", spec.url))?
         .error_for_status()
-        .with_context(|| format!("Xray-core release download failed ({url})"))?;
+        .with_context(|| format!("Xray-core release download failed ({})", spec.url))?;
     let bytes = resp.bytes().await.context("read Xray-core download stream")?;
+
+    let actual_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    if actual_sha256 != expected_sha256 {
+        bail!(
+            "Xray-core archive SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256})"
+        );
+    }
+
     let dest_clone = dest.clone();
     tokio::task::spawn_blocking(move || extract_xray_from_zip(&bytes, &dest_clone))
         .await
@@ -283,23 +434,6 @@ pub fn build_xray_config(entry: &ProxyEntry, listen_port: u16) -> Result<Value> 
 
     let cfg = entry.vless.clone().unwrap_or_default().normalized();
 
-    if cfg.security == "reality" {
-        if cfg.public_key.is_empty() {
-            bail!("VLESS REALITY proxy requires a public key (pbk)");
-        }
-        if cfg.sni.is_empty() {
-            bail!("VLESS REALITY proxy requires an SNI (sni)");
-        }
-    }
-
-    let mut user = json!({
-        "id": uuid,
-        "encryption": if cfg.encryption.is_empty() { "none" } else { cfg.encryption.as_str() },
-    });
-    if !cfg.flow.is_empty() {
-        user["flow"] = json!(cfg.flow);
-    }
-
     let network = if cfg.network.is_empty() {
         "tcp"
     } else {
@@ -311,6 +445,34 @@ pub fn build_xray_config(entry: &ProxyEntry, listen_port: u16) -> Result<Value> 
         cfg.security.as_str()
     };
 
+    if matches!(network, "http" | "h2" | "h3" | "quic") {
+        bail!(
+            "VLESS transport `{network}` was removed in Xray-core 26; convert this proxy to `xhttp`, `ws`, `grpc`, or `tcp`"
+        );
+    }
+
+    if security == "reality" {
+        if cfg.public_key.is_empty() {
+            bail!("VLESS REALITY proxy requires a public key (pbk)");
+        }
+        if cfg.sni.is_empty() {
+            bail!("VLESS REALITY proxy requires an SNI (sni)");
+        }
+        if !matches!(network, "tcp" | "raw" | "xhttp" | "splithttp" | "grpc") {
+            bail!(
+                "VLESS REALITY only supports `tcp`, `xhttp`, and `grpc` transports (got `{network}`)"
+            );
+        }
+    }
+
+    let mut user = json!({
+        "id": uuid,
+        "encryption": if cfg.encryption.is_empty() { "none" } else { cfg.encryption.as_str() },
+    });
+    if !cfg.flow.is_empty() {
+        user["flow"] = json!(cfg.flow);
+    }
+
     let mut stream = serde_json::Map::new();
     stream.insert("network".into(), json!(network));
     stream.insert("security".into(), json!(security));
@@ -318,6 +480,9 @@ pub fn build_xray_config(entry: &ProxyEntry, listen_port: u16) -> Result<Value> 
     match security {
         "none" => {}
         "tls" => {
+            if cfg.allow_insecure && cfg.pinned_peer_cert_sha256.is_empty() {
+                bail!("Xray-core 26 removed allowInsecure; set `pcs` (pinnedPeerCertSha256) to pin the server certificate or disable allowInsecure");
+            }
             let mut tls = serde_json::Map::new();
             let sni = if !cfg.sni.is_empty() {
                 cfg.sni.as_str()
@@ -327,8 +492,18 @@ pub fn build_xray_config(entry: &ProxyEntry, listen_port: u16) -> Result<Value> 
                 host
             };
             tls.insert("serverName".into(), json!(sni));
-            // Xray-core 26+ removed `tlsSettings.allowInsecure` (fatal startup error);
-            // keep `allow_insecure` in the proxy entry for share-link round-trips only.
+            if !cfg.pinned_peer_cert_sha256.is_empty() {
+                tls.insert(
+                    "pinnedPeerCertSha256".into(),
+                    json!(cfg.pinned_peer_cert_sha256),
+                );
+            }
+            if !cfg.verify_peer_cert_by_name.is_empty() {
+                tls.insert(
+                    "verifyPeerCertByName".into(),
+                    json!(cfg.verify_peer_cert_by_name),
+                );
+            }
             if !cfg.fingerprint.is_empty() {
                 tls.insert("fingerprint".into(), json!(cfg.fingerprint));
             }
@@ -451,16 +626,6 @@ pub fn build_xray_config(entry: &ProxyEntry, listen_port: u16) -> Result<Value> 
             }
             stream.insert("kcpSettings".into(), Value::Object(kcp));
         }
-        "http" | "h2" => {
-            let mut http = serde_json::Map::new();
-            if !cfg.path.is_empty() {
-                http.insert("path".into(), json!(cfg.path));
-            }
-            if !cfg.host_header.is_empty() {
-                http.insert("host".into(), json!([cfg.host_header]));
-            }
-            stream.insert("httpSettings".into(), Value::Object(http));
-        }
         other => bail!("unsupported VLESS transport network `{other}`"),
     }
 
@@ -509,26 +674,31 @@ struct CanonicalKey<'a> {
 }
 
 fn canonical_key(entry: &ProxyEntry) -> String {
+    let mut vless = entry.vless.clone().unwrap_or_default().normalized();
+    if vless.security == "reality" && vless.spider_x.is_empty() {
+        vless.spider_x = "/".to_string();
+    }
     let key = CanonicalKey {
         host: entry.host.trim(),
         port: entry.port,
         uuid: entry.username.trim(),
-        vless: entry.vless.clone().unwrap_or_default().normalized(),
+        vless,
     };
     serde_json::to_string(&key).unwrap_or_else(|_| format!("{}:{}:{}", key.host, key.port, key.uuid))
 }
 
 struct TunnelEntry {
     addr: SocketAddr,
-    pid: u32,
+    pid: Arc<AtomicU32>,
     refs: Arc<AtomicUsize>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    dead: Arc<std::sync::atomic::AtomicBool>,
+    dead: Arc<AtomicBool>,
 }
 
 struct RegistryInner {
     tunnels: Mutex<HashMap<String, TunnelEntry>>,
     create_lock: tokio::sync::Mutex<()>,
+    shutdown_epoch: AtomicU64,
 }
 
 impl RegistryInner {
@@ -536,6 +706,7 @@ impl RegistryInner {
         Self {
             tunnels: Mutex::new(HashMap::new()),
             create_lock: tokio::sync::Mutex::new(()),
+            shutdown_epoch: AtomicU64::new(0),
         }
     }
 
@@ -560,6 +731,7 @@ impl RegistryInner {
     }
 
     fn shutdown_all(&self) {
+        self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
         let entries: Vec<TunnelEntry> = {
             let mut g = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
             g.drain().map(|(_, v)| v).collect()
@@ -568,9 +740,28 @@ impl RegistryInner {
             if let Some(tx) = entry.stop_tx.take() {
                 let _ = tx.send(());
             }
-            Self::force_kill_pid(entry.pid);
+            Self::force_kill_pid(entry.pid.load(Ordering::SeqCst));
         }
     }
+}
+
+async fn check_socks5_ready(addr: SocketAddr) -> bool {
+    let connect = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await;
+    let Ok(Ok(mut stream)) = connect else {
+        return false;
+    };
+    let handshake = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await?;
+        Ok::<bool, std::io::Error>(reply == [0x05, 0x00])
+    })
+    .await;
+    matches!(handshake, Ok(Ok(true)))
 }
 
 /// Manages refcounted local Xray-core SOCKS5 bridges for VLESS proxies.
@@ -601,20 +792,57 @@ impl VlessManager {
         }
         let key = canonical_key(entry);
         let _creating = self.inner.create_lock.lock().await;
+        let epoch_at_start = self.inner.shutdown_epoch.load(Ordering::SeqCst);
 
-        {
+        let candidate = {
             let mut g = self.inner.tunnels.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = g.get(&key) {
                 if !existing.dead.load(Ordering::SeqCst) {
-                    existing.refs.fetch_add(1, Ordering::SeqCst);
-                    return Ok(VlessLease {
-                        inner: Arc::clone(&self.inner),
-                        key,
-                        addr: existing.addr,
-                        refs: Arc::clone(&existing.refs),
-                    });
+                    Some((
+                        existing.addr,
+                        Arc::clone(&existing.refs),
+                        Arc::clone(&existing.dead),
+                    ))
+                } else {
+                    g.remove(&key);
+                    None
                 }
-                g.remove(&key);
+            } else {
+                None
+            }
+        };
+
+        if let Some((addr, refs, dead)) = candidate {
+            if check_socks5_ready(addr).await && !dead.load(Ordering::SeqCst) {
+                let g = self.inner.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+                if self.inner.shutdown_epoch.load(Ordering::SeqCst) == epoch_at_start {
+                    if let Some(cur) = g.get(&key) {
+                        if Arc::ptr_eq(&cur.refs, &refs) && !cur.dead.load(Ordering::SeqCst) {
+                            cur.refs.fetch_add(1, Ordering::SeqCst);
+                            return Ok(VlessLease {
+                                inner: Arc::clone(&self.inner),
+                                key,
+                                addr,
+                                refs,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let stale = {
+                    let mut g = self.inner.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.get(&key).is_some_and(|cur| Arc::ptr_eq(&cur.refs, &refs)) {
+                        g.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut entry) = stale {
+                    if let Some(tx) = entry.stop_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    RegistryInner::force_kill_pid(entry.pid.load(Ordering::SeqCst));
+                }
             }
         }
 
@@ -626,10 +854,18 @@ impl VlessManager {
             let port = addr.port();
             drop(listener);
 
-            match spawn_tunnel(entry, xray_bin, addr, port).await {
+            match spawn_tunnel(entry, xray_bin, addr, port, Arc::clone(&self.inner), epoch_at_start).await {
                 Ok(tunnel) => {
                     let refs = Arc::clone(&tunnel.refs);
                     let mut g = self.inner.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.inner.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_start {
+                        let mut aborted = tunnel;
+                        if let Some(tx) = aborted.stop_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        RegistryInner::force_kill_pid(aborted.pid.load(Ordering::SeqCst));
+                        bail!("Xray-core manager is shutting down");
+                    }
                     g.insert(key.clone(), tunnel);
                     return Ok(VlessLease {
                         inner: Arc::clone(&self.inner),
@@ -679,15 +915,11 @@ fn drain_pipe<R: tokio::io::AsyncRead + Unpin + Send + 'static>(pipe: Option<R>,
     });
 }
 
-async fn spawn_tunnel(
-    entry: &ProxyEntry,
+async fn spawn_xray_process(
     xray_bin: &Path,
-    addr: SocketAddr,
-    port: u16,
-) -> Result<TunnelEntry> {
-    let config = build_xray_config(entry, port)?;
-    let config_bytes = serde_json::to_vec(&config)?;
-
+    config_bytes: &[u8],
+    stderr_buf: &Arc<Mutex<String>>,
+) -> Result<(tokio::process::Child, crate::process::Tie)> {
     let mut cmd = Command::new(xray_bin);
     cmd.args(["run", "-c", "stdin:"])
         .stdin(Stdio::piped())
@@ -697,34 +929,91 @@ async fn spawn_tunnel(
     let (mut child, tie) = crate::process::spawn_tied(cmd)
         .await
         .with_context(|| format!("spawn Xray-core ({})", xray_bin.display()))?;
-    let pid = child.id().unwrap_or(0);
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(&config_bytes)
+            .write_all(config_bytes)
             .await
             .context("write config to Xray-core stdin")?;
         let _ = stdin.shutdown().await;
     }
 
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    drain_pipe(child.stdout.take(), &stderr_buf);
-    drain_pipe(child.stderr.take(), &stderr_buf);
+    drain_pipe(child.stdout.take(), stderr_buf);
+    drain_pipe(child.stderr.take(), stderr_buf);
+    Ok((child, tie))
+}
 
+async fn spawn_tunnel(
+    entry: &ProxyEntry,
+    xray_bin: &Path,
+    addr: SocketAddr,
+    port: u16,
+    registry: Arc<RegistryInner>,
+    epoch_at_start: u64,
+) -> Result<TunnelEntry> {
+    let config = build_xray_config(entry, port)?;
+    let config_bytes = serde_json::to_vec(&config)?;
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let (mut child, mut tie) = spawn_xray_process(xray_bin, &config_bytes, &stderr_buf).await?;
+
+    let pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
+    let pid_sup = Arc::clone(&pid);
+    let refs = Arc::new(AtomicUsize::new(1));
+    let refs_sup = Arc::clone(&refs);
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let dead_flag = Arc::clone(&dead);
+    let dead = Arc::new(AtomicBool::new(false));
+    let dead_sup = Arc::clone(&dead);
+    let startup_done = Arc::new(AtomicBool::new(false));
+    let startup_sup = Arc::clone(&startup_done);
+    let bin_sup = xray_bin.to_path_buf();
+    let cfg_sup = config_bytes.clone();
+    let stderr_sup = Arc::clone(&stderr_buf);
 
     tokio::spawn(async move {
-        let _tie = tie;
-        tokio::select! {
-            _ = child.wait() => {}
-            _ = &mut stop_rx => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+        let mut restarts = 0u32;
+        loop {
+            let _tie_guard = tie;
+            tokio::select! {
+                _ = child.wait() => {
+                    if !startup_sup.load(Ordering::SeqCst)
+                        || refs_sup.load(Ordering::SeqCst) == 0
+                        || registry.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_start
+                        || restarts >= 5
+                    {
+                        break;
+                    }
+                    restarts += 1;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                        _ = &mut stop_rx => break,
+                    }
+                    if refs_sup.load(Ordering::SeqCst) == 0
+                        || registry.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_start
+                    {
+                        break;
+                    }
+                    match spawn_xray_process(&bin_sup, &cfg_sup, &stderr_sup).await {
+                        Ok((next_child, next_tie)) => {
+                            pid_sup.store(next_child.id().unwrap_or(0), Ordering::SeqCst);
+                            child = next_child;
+                            tie = next_tie;
+                            eprintln!("[vless] respawned Xray-core on {addr} (attempt {restarts})");
+                        }
+                        Err(e) => {
+                            eprintln!("[vless] respawn failed on {addr}: {e:#}");
+                            break;
+                        }
+                    }
+                }
+                _ = &mut stop_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                }
             }
         }
-        dead_flag.store(true, Ordering::SeqCst);
+        pid_sup.store(0, Ordering::SeqCst);
+        dead_sup.store(true, Ordering::SeqCst);
     });
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -740,7 +1029,7 @@ async fn spawn_tunnel(
             }
             bail!("Xray-core failed: {err_text}");
         }
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+        if check_socks5_ready(addr).await && !dead.load(Ordering::SeqCst) {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -758,10 +1047,11 @@ async fn spawn_tunnel(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
+    startup_done.store(true, Ordering::SeqCst);
     Ok(TunnelEntry {
         addr,
         pid,
-        refs: Arc::new(AtomicUsize::new(1)),
+        refs,
         stop_tx: Some(stop_tx),
         dead,
     })
@@ -808,7 +1098,8 @@ impl Drop for VlessLease {
             return;
         }
         let mut removed = None;
-        if let Ok(mut g) = self.inner.tunnels.lock() {
+        {
+            let mut g = self.inner.tunnels.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cur) = g.get(&self.key) {
                 if cur.refs.load(Ordering::SeqCst) == 0 && Arc::ptr_eq(&cur.refs, &self.refs) {
                     removed = g.remove(&self.key);
@@ -885,7 +1176,7 @@ mod tests {
     #[test]
     fn builds_ws_xhttp_grpc_and_httpupgrade_configs() {
         let ws = parse_single(
-            "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?type=ws&security=tls&sni=ws.example.com&host=cdn.example.com&path=%2Fws%3Fed%3D2048&alpn=h2,http/1.1&allowInsecure=1#WS",
+            "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?type=ws&security=tls&sni=ws.example.com&host=cdn.example.com&path=%2Fws%3Fed%3D2048&alpn=h2,http/1.1&pcs=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789&vcn=alt.example.com#WS",
         )
         .unwrap();
         let ws_cfg = build_xray_config(&ws, 10809).unwrap();
@@ -894,9 +1185,29 @@ mod tests {
         assert_eq!(ws_cfg["outbounds"][0]["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
         assert!(ws_cfg["outbounds"][0]["streamSettings"]["tlsSettings"].get("allowInsecure").is_none());
         assert_eq!(
+            ws_cfg["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        );
+        assert_eq!(
+            ws_cfg["outbounds"][0]["streamSettings"]["tlsSettings"]["verifyPeerCertByName"],
+            "alt.example.com"
+        );
+        assert_eq!(
             ws_cfg["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"],
             json!(["h2", "http/1.1"])
         );
+
+        let insecure_without_pin = parse_single(
+            "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?type=ws&security=tls&sni=ws.example.com&allowInsecure=1",
+        )
+        .unwrap();
+        assert!(build_xray_config(&insecure_without_pin, 10809).is_err());
+
+        let h2_removed = parse_single(
+            "vless://11111111-2222-3333-4444-555555555555@h2.example.com:443?type=h2&security=tls&sni=h2.example.com",
+        )
+        .unwrap();
+        assert!(build_xray_config(&h2_removed, 10809).is_err());
 
         let xhttp = parse_single(
             "vless://11111111-2222-3333-4444-555555555555@x.example.com:443?type=xhttp&security=reality&sni=apple.com&pbk=pub&mode=packet-up&path=%2Fxhttp&host=x.example.com#XHTTP",
@@ -981,7 +1292,7 @@ mod tests {
         // 1. Validate generated JSON schemas across major VLESS modes via `xray run -test -c stdin:`.
         let samples = [
             "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=reality&encryption=none&pbk=mA1-2b3C4d5E6f7G8h9I0j1K2l3M4n5O6p7Q8r9S0tU&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=a1b2&spx=%2F",
-            "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=ws&security=tls&sni=ws.example.com&host=cdn.example.com&path=%2Fws&alpn=h2,http/1.1&allowInsecure=1",
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=ws&security=tls&sni=ws.example.com&host=cdn.example.com&path=%2Fws&alpn=h2,http/1.1&pcs=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789&vcn=ws.example.com",
             "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=grpc&security=tls&sni=g.example.com&serviceName=tunSvc&mode=multi",
             "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=xhttp&security=reality&sni=www.apple.com&pbk=mA1-2b3C4d5E6f7G8h9I0j1K2l3M4n5O6p7Q8r9S0tU&mode=auto&path=%2Fxhttp",
             "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=httpupgrade&security=tls&sni=h.example.com&path=%2Fup",

@@ -13,6 +13,8 @@ export interface VlessConfig {
   pqv?: string;
   alpn?: string;
   allow_insecure?: boolean;
+  pinned_peer_cert_sha256?: string;
+  verify_peer_cert_by_name?: string;
   host?: string;
   path?: string;
   service_name?: string;

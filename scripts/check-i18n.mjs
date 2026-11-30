@@ -26,7 +26,7 @@ const TEXT_PROPS = new Set([
 // picker's own entries, and samples of code or headers.
 const KEEP = new Set([
   "ShardBrowser", "ShardBrowser Launcher", "ProxyShard", "ShardX", "Shard Helper", "GitHub", "MCP", "GPU", "CPU",
-  "URL", "SQL", "UDP", "TCP", "HTTP", "HTTPS", "SOCKS5", "VLESS", "REALITY", "WebSocket", "XHTTP", "HTTPUpgrade", "Canvas", "WebGL",
+  "URL", "SQL", "UDP", "TCP", "HTTP", "HTTP/2", "HTTPS", "SOCKS5", "VLESS", "REALITY", "WebSocket", "XHTTP", "HTTPUpgrade", "Canvas", "WebGL",
   "WebGPU", "WebRTC", "TLS", "CDP", "API", "JSON", "Cookie", "User-Agent", "h2,http/1.1",
   "Chrome", "Firefox", "Safari", "Edge", "QQ",
   "macOS", "MacOS", "Windows", "Windows 10", "Windows 11", "Linux", "Android",

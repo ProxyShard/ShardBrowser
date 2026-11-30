@@ -40,5 +40,6 @@ export type VlessStatus = {
   path: string | null;
   version: string | null;
 };
-export const vlessStatus = () => invoke<VlessStatus>("vless_status");
+export const vlessStatus = (path?: string | null) =>
+  invoke<VlessStatus>("vless_status", { path: path?.trim() ? path.trim() : null });
 export const vlessEnsure = () => invoke<VlessStatus>("vless_ensure");

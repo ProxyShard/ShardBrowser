@@ -435,6 +435,8 @@ server.tool(
     name: z.string().optional(),
     country: z.string().optional(),
     notes: z.string().optional(),
+    change_ip_url: z.string().optional(),
+    vless: z.record(z.string(), z.unknown()).optional(),
   },
   async (args) => text(await api("/proxies", { method: "POST", body: args })),
 );

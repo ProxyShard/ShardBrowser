@@ -46,6 +46,10 @@ pub struct VlessConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_insecure: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pinned_peer_cert_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verify_peer_cert_by_name: String,
+    #[serde(rename = "host", alias = "host_header", default, skip_serializing_if = "String::is_empty")]
     pub host_header: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
@@ -79,10 +83,25 @@ impl VlessConfig {
         };
         let security = match self.security.trim().to_ascii_lowercase().as_str() {
             "" => "none".to_string(),
+            "xtls" => "tls".to_string(),
             other => other.to_string(),
         };
         let alpn = self
             .alpn
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let pinned_peer_cert_sha256 = self
+            .pinned_peer_cert_sha256
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let verify_peer_cert_by_name = self
+            .verify_peer_cert_by_name
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -96,11 +115,13 @@ impl VlessConfig {
             sni: self.sni.trim().to_string(),
             fingerprint: self.fingerprint.trim().to_ascii_lowercase(),
             public_key: self.public_key.trim().to_string(),
-            short_id: self.short_id.trim().to_string(),
+            short_id: self.short_id.trim().to_ascii_lowercase(),
             spider_x: self.spider_x.trim().to_string(),
             pqv: self.pqv.trim().to_string(),
             alpn,
             allow_insecure: self.allow_insecure,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
             host_header: self.host_header.trim().to_string(),
             path: self.path.trim().to_string(),
             service_name: self.service_name.trim().to_string(),
@@ -113,7 +134,7 @@ impl VlessConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyEntry {
     #[serde(default)]
     pub id: String,
@@ -187,6 +208,8 @@ impl ProxyEntry {
         if cfg.allow_insecure {
             push_kv("allowInsecure", "1");
         }
+        push_kv("pcs", &cfg.pinned_peer_cert_sha256);
+        push_kv("vcn", &cfg.verify_peer_cert_by_name);
         push_kv("host", &cfg.host_header);
         push_kv("path", &cfg.path);
         push_kv("serviceName", &cfg.service_name);
@@ -230,6 +253,17 @@ impl ProxyEntry {
                 percent_encode_userinfo(&self.username),
                 percent_encode_userinfo(&self.password)
             )
+        }
+    }
+
+    /// Build a `socks5h://` / `http://` / `https://` URL for HTTP clients so
+    /// SOCKS5 hostname resolution always executes through the remote proxy.
+    pub fn to_socks5h_proxy_url(&self) -> String {
+        let arg = self.to_proxy_server_arg();
+        if let Some(rest) = arg.strip_prefix("socks5://") {
+            format!("socks5h://{rest}")
+        } else {
+            arg
         }
     }
 }
@@ -779,7 +813,20 @@ pub fn parse_vless_uri(raw: &str) -> Option<ProxyEntry> {
                 "pqv" => cfg.pqv = val,
                 "alpn" => cfg.alpn = val,
                 "allowinsecure" | "insecure" => {
-                    cfg.allow_insecure = val == "1" || val.eq_ignore_ascii_case("true");
+                    cfg.allow_insecure =
+                        val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes");
+                }
+                "pcs" | "pinnedpeercertsha256" => cfg.pinned_peer_cert_sha256 = val,
+                "vcn" | "verifypeercertbyname" => cfg.verify_peer_cert_by_name = val,
+                "ed" => {
+                    let trimmed_ed = val.trim();
+                    if !trimmed_ed.is_empty() && trimmed_ed.chars().all(|c| c.is_ascii_digit()) {
+                        let base = if cfg.path.trim().is_empty() { "/" } else { cfg.path.trim() };
+                        if !base.contains("ed=") {
+                            let sep = if base.contains('?') { '&' } else { '?' };
+                            cfg.path = format!("{base}{sep}ed={trimmed_ed}");
+                        }
+                    }
                 }
                 "host" => cfg.host_header = val,
                 "path" => cfg.path = val,
@@ -820,10 +867,11 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
     {
         return parse_vless_uri(line);
     }
-    if matches!(default_kind, ProxyKind::Vless) && !line.contains("://") && line.contains('@') {
-        if let Some(p) = parse_vless_uri(&format!("vless://{line}")) {
-            return Some(p);
-        }
+    if matches!(default_kind, ProxyKind::Vless) && !line.contains("://") {
+        return line
+            .split_once('@')
+            .filter(|(u, _)| !u.is_empty() && !u.contains(':'))
+            .and_then(|_| parse_vless_uri(&format!("vless://{line}")));
     }
     // Optional trailing `# country=US note=foo`.
     let (main, comment) = match line.find('#') {
@@ -967,7 +1015,10 @@ async fn resolve_stun_ipv4() -> Result<(std::net::Ipv4Addr, u16)> {
             }
         }
     }
-    anyhow::bail!("no STUN server resolved to IPv4")
+    // Fallback to Cloudflare's public anycast STUN IP when host DNS fails (e.g. poisoned/censored local DNS).
+    let fallback = (std::net::Ipv4Addr::new(162, 159, 207, 55), 3478);
+    let _ = STUN_ADDR.set(fallback);
+    Ok(fallback)
 }
 
 /// Can THIS process send UDP at all? Answers the question the relay probe
@@ -2197,6 +2248,26 @@ mod tests {
         let split = parse_single("vless://u@example.com:443?type=splithttp&security=none&mode=packet-up").unwrap();
         let xhttp = parse_single("vless://u@example.com:443?type=xhttp&mode=packet-up").unwrap();
         assert!(split.same_proxy(&xhttp));
+
+        // Wire key "host" and legacy "host_header", xtls alias, pcs/vcn/ed parity
+        let from_wire: VlessConfig = serde_json::from_str(r#"{"network":"ws","host":"cdn.wire.example","pinned_peer_cert_sha256":"AA","verify_peer_cert_by_name":"alt.example"}"#).unwrap();
+        let serialized_wire = serde_json::to_value(&from_wire).unwrap();
+        assert_eq!(serialized_wire["host"], "cdn.wire.example");
+        assert!(serialized_wire.get("host_header").is_none());
+        let from_legacy: VlessConfig = serde_json::from_str(r#"{"host_header":"legacy.example"}"#).unwrap();
+        assert_eq!(from_legacy.host_header, "legacy.example");
+
+        let xtls_ed = parse_single("vless://11111111-2222-3333-4444-555555555555@e.example.com:443?security=xtls&type=ws&ed=2048&pcs=0011&vcn=cert.example&allowInsecure=yes&sid=ABcD").unwrap();
+        let xtls_cfg = xtls_ed.vless.as_ref().unwrap();
+        assert_eq!(xtls_cfg.security, "tls");
+        assert_eq!(xtls_cfg.path, "/?ed=2048");
+        assert_eq!(xtls_cfg.pinned_peer_cert_sha256, "0011");
+        assert_eq!(xtls_cfg.verify_peer_cert_by_name, "cert.example");
+        assert!(xtls_cfg.allow_insecure);
+        assert_eq!(xtls_cfg.short_id, "abcd");
+
+        // Bulk parse with ProxyKind::Vless ignores non-VLESS lines instead of making UUID-less Vless entries
+        assert!(parse_bulk("192.0.2.1:1080\nuser:pass@192.0.2.2:1080", ProxyKind::Vless).is_empty());
     }
 
     #[test]

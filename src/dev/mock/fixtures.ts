@@ -345,6 +345,28 @@ const PROXIES: ProxyEntry[] = [
   // below, so `proxyStatus` sees no history at all — the one seed proxy
   // whose Test result is genuinely "Not tested", not just "failed".
   { id: "px-new", name: "New DC Warsaw", kind: "socks5", host: "192.0.2.44", port: 1080, username: "shard", password: "mock-pass-7", country: "PL", notes: "Not tested yet" },
+  {
+    id: "px-vless-1",
+    name: "VLESS REALITY Amsterdam",
+    kind: "vless",
+    host: "198.51.100.77",
+    port: 443,
+    username: "11111111-2222-3333-4444-555555555555",
+    password: "",
+    country: "NL",
+    notes: "Demo VLESS REALITY + Vision node",
+    vless: {
+      encryption: "none",
+      flow: "xtls-rprx-vision",
+      network: "tcp",
+      security: "reality",
+      sni: "www.cloudflare.com",
+      fingerprint: "chrome",
+      public_key: "mA1-2b3C4d5E6f7G8h9I0j1K2l3M4n5O6p7Q8r9S0tU",
+      short_id: "a1b2",
+      spider_x: "/",
+    },
+  },
 ];
 
 function snapshot(p: ProxyEntry, minutesAgo: number, ok = true): ProxyTestSnapshot {
@@ -371,8 +393,8 @@ function snapshot(p: ProxyEntry, minutesAgo: number, ok = true): ProxyTestSnapsh
     latitude: ok ? g[5] : 0,
     longitude: ok ? g[6] : 0,
     tcp_ms: ok ? 38 + base * 2 : null,
-    udp_ms: ok && (p.kind === "socks5" || p.kind === "vless") && /proxyshard|shardx\.|vless/.test(p.host) ? 52 + base * 2 : null,
-    udp_error: ok && !((p.kind === "socks5" || p.kind === "vless") && /proxyshard|shardx\.|vless/.test(p.host)) ? `${p.kind === "vless" ? "VLESS" : "SOCKS5"} UDP ASSOCIATE refused` : null,
+    udp_ms: ok && (p.kind === "vless" || (p.kind === "socks5" && /proxyshard|shardx\./.test(p.host))) ? 52 + base * 2 : null,
+    udp_error: ok && !(p.kind === "vless" || (p.kind === "socks5" && /proxyshard|shardx\./.test(p.host))) ? "SOCKS5 UDP ASSOCIATE refused" : null,
     geo_error: ok ? null : "connect timed out after 8000 ms",
     provider: "ip-api.com",
   };

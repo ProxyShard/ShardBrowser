@@ -448,7 +448,12 @@ pub async fn save_proxy_for_binding(
     }
     let own = bound_id.filter(|b| !b.is_empty()).and_then(|b| {
         held.into_iter().find(|p| {
-            p.id == b && p.kind == entry.kind && p.host == entry.host && p.port == entry.port && p.username == entry.username
+            p.id == b
+                && p.kind == entry.kind
+                && p.host == entry.host
+                && p.port == entry.port
+                && p.username == entry.username
+                && !matches!(entry.kind, super::proxy::ProxyKind::Vless)
         })
     });
     match own {

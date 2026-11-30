@@ -2469,7 +2469,7 @@ components:
 
     AddProxyRequest:
       type: object
-      description: A proxy string OR explicit fields (string wins).
+      description: A proxy string OR explicit fields (if `proxy` is set, it wins and `vless` is ignored).
       properties:
         proxy:
           type: string
@@ -2477,7 +2477,7 @@ components:
         kind: { type: string, enum: [socks5, http, https, vless] }
         host: { type: string }
         port: { type: integer }
-        username: { type: string }
+        username: { type: string, description: "Proxy username, or VLESS UUID when `kind` is `vless`." }
         password: { type: string }
         name: { type: string }
         country: { type: string }
@@ -2490,7 +2490,7 @@ components:
 
     VlessConfig:
       type: object
-      description: Extra transport and security parameters for VLESS proxies (the UUID sits in `username`).
+      description: Extra transport and security parameters for VLESS proxies (the UUID sits in `username`; only `encryption=none` is supported).
       properties:
         encryption: { type: string, default: none }
         flow: { type: string }
@@ -2504,6 +2504,8 @@ components:
         pqv: { type: string }
         alpn: { type: string }
         allow_insecure: { type: boolean }
+        pinned_peer_cert_sha256: { type: string }
+        verify_peer_cert_by_name: { type: string }
         host: { type: string }
         path: { type: string }
         service_name: { type: string }

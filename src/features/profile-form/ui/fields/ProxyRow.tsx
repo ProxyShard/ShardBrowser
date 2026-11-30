@@ -202,7 +202,7 @@ function NewLinePanel({ initial, onCancel, onAdd }: { initial: string; onCancel:
             {", "}
             <ProxyAddress kind={parsed.kind} host={parsed.host} port={parsed.port} country={parsed.country} />
             {parsed.kind === "vless"
-              ? `, ${vlessSummaryTags(parsed.vless).join(" / ")}`
+              ? `, ${vlessSummaryTags(parsed.vless, { plain: t("proxyEditor.vlessPlain") }).join(" / ")}`
               : parsed.username && `, ${parsed.username}`}
           </span>
         ) : (

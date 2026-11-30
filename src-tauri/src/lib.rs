@@ -977,6 +977,12 @@ async fn automation_call(
     #[cfg(feature = "automation")]
     {
         space::cdp_pass(&profile_id)?;
+        if method == "Traffic.setProxy" {
+            let raw = params.get("proxy").and_then(|v| v.as_str()).unwrap_or("");
+            return runner::swap_browser_proxy(&profile_id, raw)
+                .await
+                .map_err(|e| e.to_string());
+        }
         return cdp::page_call(&profile_id, &method, params)
             .await
             .map_err(|e| e.to_string());
@@ -1732,7 +1738,7 @@ fn proxy_last_test(id: String) -> Option<space::proxy::TestSnapshot> {
 #[tauri::command]
 async fn proxy_bulk_import(text: String, kind: String, epoch: Option<u64>) -> Result<usize, String> {
     let t = ticket(epoch)?;
-    let default_kind = match kind.as_str() {
+    let default_kind = match kind.trim().to_ascii_lowercase().as_str() {
         "http" => space::proxy::ProxyKind::Http,
         "https" => space::proxy::ProxyKind::Https,
         "vless" => space::proxy::ProxyKind::Vless,
@@ -1745,7 +1751,7 @@ async fn proxy_bulk_import(text: String, kind: String, epoch: Option<u64>) -> Re
 /// Parse bulk-import text without saving (preview list with per-row test).
 #[tauri::command]
 fn proxy_bulk_parse(text: String, kind: String) -> Vec<space::proxy::ProxyEntry> {
-    let default_kind = match kind.as_str() {
+    let default_kind = match kind.trim().to_ascii_lowercase().as_str() {
         "http" => space::proxy::ProxyKind::Http,
         "https" => space::proxy::ProxyKind::Https,
         "vless" => space::proxy::ProxyKind::Vless,
@@ -1755,14 +1761,16 @@ fn proxy_bulk_parse(text: String, kind: String) -> Vec<space::proxy::ProxyEntry>
 }
 
 #[tauri::command]
-fn vless_status() -> vless::VlessStatus {
-    vless::status()
+async fn vless_status(path: Option<String>) -> Result<vless::VlessStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || vless::status_for(path.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn vless_ensure() -> Result<vless::VlessStatus, String> {
     vless::ensure_xray_binary().await.map_err(|e| e.to_string())?;
-    Ok(vless::status())
+    vless_status(None).await
 }
 
 /// Persist pre-tested proxies (bulk dialog).
@@ -3143,7 +3151,11 @@ pub fn run() {
                 if reset::active() && code != Some(tauri::RESTART_EXIT_CODE) {
                     api.prevent_exit();
                     notify_warning(reset::WAIT);
-                } else if (space::open::any_open() || space::profile::any_unsealed()) && code != Some(tauri::RESTART_EXIT_CODE) {
+                } else if (space::open::any_open()
+                    || space::profile::any_unsealed()
+                    || process::Tracker::shared().has_vless())
+                    && code != Some(tauri::RESTART_EXIT_CODE)
+                {
                     api.prevent_exit();
                     exit_app(app, code.unwrap_or(0));
                 }
@@ -3153,11 +3165,12 @@ pub fn run() {
         });
 }
 
-/// Exit, once the team profiles open here are closed, sent back and wiped.
+/// Exit, once the team, synced, protected, and VLESS-bridged profiles open here close.
 fn exit_app(app: &tauri::AppHandle, code: i32) {
     use std::sync::atomic::Ordering::SeqCst;
     static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !space::open::any_open() && !space::profile::any_unsealed() {
+    let has_vless = process::Tracker::shared().has_vless();
+    if !space::open::any_open() && !space::profile::any_unsealed() && !has_vless {
         vless::shutdown_all();
         app.exit(code);
         return;
@@ -3165,9 +3178,10 @@ fn exit_app(app: &tauri::AppHandle, code: i32) {
     if CLOSING.swap(true, SeqCst) {
         return;
     }
-    notify_warning("Saving the team, synced and protected profiles open here before quitting…");
+    notify_warning("Closing VLESS-bridged and synced profiles open here before quitting…");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        process::Tracker::shared().close_vless(space::open::QUIT_WAIT).await;
         space::open::close_all(space::open::QUIT_WAIT).await;
         space::profile::close_unsealed(space::open::QUIT_WAIT).await;
         vless::shutdown_all();

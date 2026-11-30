@@ -56,6 +56,8 @@ struct ChildEntry {
     started_at: Instant,
     /// Library extensions it started with: their folders are not swapped under it.
     extensions: Vec<String>,
+    /// Held local Xray bridge lease for VLESS profiles (swappable via `proxy.swap`).
+    vless: Option<crate::vless::VlessLease>,
 }
 
 /// What is done once a browser has closed for good.
@@ -125,7 +127,15 @@ impl Tracker {
             let mut g = self.inner.lock().unwrap();
             let previous = g.insert(
                 profile_id.clone(),
-                ChildEntry { pid, gen, killer: tx, cdp: None, started_at: Instant::now(), extensions },
+                ChildEntry {
+                    pid,
+                    gen,
+                    killer: tx,
+                    cdp: None,
+                    started_at: Instant::now(),
+                    extensions,
+                    vless,
+                },
             );
             // Replacing the entry drops the old killer and orphans that browser.
             // `launch` refuses a second launch up front; this is the backstop.
@@ -145,7 +155,6 @@ impl Tracker {
         // whole time, so a channel nobody reads is a button that does nothing.
         let started_at = Instant::now();
         tokio::spawn(async move {
-            let _vless = vless;
             watch_child(&profile_id, &udd, &mut child, &mut rx).await;
             // The process we started is gone — which is not the same as the
             // browser being gone.
@@ -215,6 +224,35 @@ impl Tracker {
 
     pub fn cdp(&self, profile_id: &str) -> Option<CdpInfo> {
         self.inner.lock().ok()?.get(profile_id)?.cdp.clone()
+    }
+
+    pub fn set_vless_lease(&self, profile_id: &str, lease: Option<crate::vless::VlessLease>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.get_mut(profile_id) {
+            entry.vless = lease;
+        }
+    }
+
+    pub fn has_vless(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().any(|e| e.vless.is_some())
+    }
+
+    pub async fn close_vless(&self, limit: Duration) {
+        let ids: Vec<String> = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|(_, e)| e.vless.is_some())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in &ids {
+            let _ = self.kill(id).await;
+        }
+        let until = std::time::Instant::now() + limit;
+        while self.has_vless() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     /// Profiles running with library extension `lib_id`.

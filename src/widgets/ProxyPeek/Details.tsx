@@ -84,12 +84,14 @@ export function Details({ proxy: p }: { proxy: ProxyEntry }) {
             </PropertyRow>
           </>
         )}
-        {vless && row("vless-summary", t("proxyPeek.vlessConfig"), vlessSummaryTags(vless).join(" / "))}
+        {vless && row("vless-summary", t("proxyPeek.vlessConfig"), vlessSummaryTags(vless, { plain: t("proxyEditor.vlessPlain") }).join(" / "))}
         {vless?.flow && row("vless-flow", t("proxyEditor.vlessFlow"), vless.flow, { mono: true, selectable: true })}
         {vless?.sni && row("vless-sni", t("proxyEditor.vlessSni"), vless.sni, { mono: true, selectable: true })}
         {vless?.fingerprint && row("vless-fp", t("proxyEditor.vlessFingerprint"), vless.fingerprint, { mono: true })}
         {vless?.public_key && row("vless-pbk", t("proxyEditor.vlessPublicKey"), vless.public_key, { mono: true, selectable: true })}
         {vless?.short_id && row("vless-sid", t("proxyEditor.vlessShortId"), vless.short_id, { mono: true, selectable: true })}
+        {vless?.pinned_peer_cert_sha256 && row("vless-pcs", t("proxyEditor.vlessPinnedCert"), vless.pinned_peer_cert_sha256, { mono: true, selectable: true })}
+        {vless?.verify_peer_cert_by_name && row("vless-vcn", t("proxyEditor.vlessVerifyCertName"), vless.verify_peer_cert_by_name, { mono: true, selectable: true })}
         {vless?.host && row("vless-host", t("proxyEditor.vlessHost"), vless.host, { mono: true, selectable: true })}
         {vless?.path && row("vless-path", t("proxyEditor.vlessPath"), vless.path, { mono: true, selectable: true })}
         {vless?.service_name && row("vless-svc", t("proxyEditor.vlessServiceName"), vless.service_name, { mono: true, selectable: true })}

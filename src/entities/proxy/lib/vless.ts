@@ -12,6 +12,7 @@ export const VLESS_NETWORKS: readonly VlessOption[] = [
   { value: "xhttp", label: "XHTTP" },
   { value: "httpupgrade", label: "HTTPUpgrade" },
   { value: "kcp", label: "mKCP" },
+  { value: "http", label: "HTTP/2" },
 ];
 
 export const VLESS_SECURITIES: readonly VlessOption[] = [
@@ -54,6 +55,8 @@ export function emptyVlessConfig(): VlessConfig {
     pqv: "",
     alpn: "",
     allow_insecure: false,
+    pinned_peer_cert_sha256: "",
+    verify_peer_cert_by_name: "",
     host: "",
     path: "",
     service_name: "",
@@ -69,6 +72,7 @@ function normNetwork(raw?: string): string {
   const s = (raw ?? "").trim().toLowerCase();
   if (!s || s === "raw") return "tcp";
   if (s === "splithttp") return "xhttp";
+  if (s === "h2") return "http";
   return s;
 }
 
@@ -79,27 +83,42 @@ function normSecurity(raw?: string): string {
   return s;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(raw?: string | null): boolean {
+  return UUID_RE.test((raw ?? "").trim());
+}
+
+const commaTrim = (raw?: string): string =>
+  (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(",");
+
 export function normalizeVlessConfig(raw?: Partial<VlessConfig> | null): VlessConfig {
   const enc = (raw?.encryption ?? "").trim();
   const v: VlessConfig = {
-    encryption: enc || "none",
+    encryption: !enc || enc.toLowerCase() === "none" ? "none" : enc,
     flow: (raw?.flow ?? "").trim(),
     network: normNetwork(raw?.network),
     security: normSecurity(raw?.security),
     sni: (raw?.sni ?? "").trim(),
-    fingerprint: (raw?.fingerprint ?? "").trim(),
+    fingerprint: (raw?.fingerprint ?? "").trim().toLowerCase(),
     public_key: (raw?.public_key ?? "").trim(),
-    short_id: (raw?.short_id ?? "").trim(),
+    short_id: (raw?.short_id ?? "").trim().toLowerCase(),
     spider_x: (raw?.spider_x ?? "").trim(),
     pqv: (raw?.pqv ?? "").trim(),
-    alpn: (raw?.alpn ?? "").trim(),
+    alpn: commaTrim(raw?.alpn),
     allow_insecure: Boolean(raw?.allow_insecure),
+    pinned_peer_cert_sha256: commaTrim(raw?.pinned_peer_cert_sha256),
+    verify_peer_cert_by_name: commaTrim(raw?.verify_peer_cert_by_name),
     host: (raw?.host ?? "").trim(),
     path: (raw?.path ?? "").trim(),
     service_name: (raw?.service_name ?? "").trim(),
     authority: (raw?.authority ?? "").trim(),
-    mode: (raw?.mode ?? "").trim(),
-    header_type: (raw?.header_type ?? "").trim(),
+    mode: (raw?.mode ?? "").trim().toLowerCase(),
+    header_type: (raw?.header_type ?? "").trim().toLowerCase(),
     seed: (raw?.seed ?? "").trim(),
     extra: (raw?.extra ?? "").trim(),
   };
@@ -119,6 +138,8 @@ const VLESS_KEYS: (keyof VlessConfig)[] = [
   "pqv",
   "alpn",
   "allow_insecure",
+  "pinned_peer_cert_sha256",
+  "verify_peer_cert_by_name",
   "host",
   "path",
   "service_name",
@@ -165,7 +186,7 @@ export function parseVlessUri(rawLine: string): Omit<ProxyEntry, "id"> | null {
 
   // Authority may include trailing `/` before `?`
   rest = rest.replace(/\/+$/, "");
-  const atIdx = rest.indexOf("@");
+  const atIdx = rest.lastIndexOf("@");
   if (atIdx < 0) return null;
   const uuid = decodePctKeepPlus(rest.slice(0, atIdx)).trim();
   const hostPort = rest.slice(atIdx + 1).trim();
@@ -187,17 +208,20 @@ export function parseVlessUri(rawLine: string): Omit<ProxyEntry, "id"> | null {
     portStr = hostPort.slice(colonIdx + 1);
   }
 
-  const port = Number(portStr);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const trimmedPort = portStr.trim();
+  if (!/^\d{1,5}$/.test(trimmedPort)) return null;
+  const port = Number(trimmedPort);
+  if (!host || /\s/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
 
   const cfg = emptyVlessConfig();
+  let edVal = "";
   if (query) {
     for (const part of query.split("&")) {
       if (!part) continue;
       const eqIdx = part.indexOf("=");
       const k = (eqIdx >= 0 ? decodePctKeepPlus(part.slice(0, eqIdx)) : decodePctKeepPlus(part)).trim();
       const v = (eqIdx >= 0 ? decodePctKeepPlus(part.slice(eqIdx + 1)) : "").trim();
-      switch (k) {
+      switch (k.toLowerCase()) {
         case "encryption":
           cfg.encryption = v || "none";
           break;
@@ -234,9 +258,20 @@ export function parseVlessUri(rawLine: string): Omit<ProxyEntry, "id"> | null {
         case "alpn":
           cfg.alpn = v;
           break;
-        case "allowInsecure":
+        case "allowinsecure":
         case "insecure":
           cfg.allow_insecure = v === "1" || v.toLowerCase() === "true" || v.toLowerCase() === "yes";
+          break;
+        case "pcs":
+        case "pinnedpeercertsha256":
+          cfg.pinned_peer_cert_sha256 = v;
+          break;
+        case "vcn":
+        case "verifypeercertbyname":
+          cfg.verify_peer_cert_by_name = v;
+          break;
+        case "ed":
+          edVal = v;
           break;
         case "host":
           cfg.host = v;
@@ -244,7 +279,7 @@ export function parseVlessUri(rawLine: string): Omit<ProxyEntry, "id"> | null {
         case "path":
           cfg.path = v;
           break;
-        case "serviceName":
+        case "servicename":
           cfg.service_name = v;
           break;
         case "authority":
@@ -253,7 +288,7 @@ export function parseVlessUri(rawLine: string): Omit<ProxyEntry, "id"> | null {
         case "mode":
           cfg.mode = v;
           break;
-        case "headerType":
+        case "headertype":
           cfg.header_type = v;
           break;
         case "seed":
@@ -263,6 +298,12 @@ export function parseVlessUri(rawLine: string): Omit<ProxyEntry, "id"> | null {
           cfg.extra = v;
           break;
       }
+    }
+  }
+  if (edVal && /^\d+$/.test(edVal)) {
+    const base = (cfg.path ?? "").trim() || "/";
+    if (!base.includes("ed=")) {
+      cfg.path = `${base}${base.includes("?") ? "&" : "?"}ed=${edVal}`;
     }
   }
 
@@ -303,6 +344,8 @@ export function formatVlessUri(
   push("pqv", cfg.pqv);
   push("alpn", cfg.alpn);
   if (cfg.allow_insecure) params.push(["allowInsecure", "1"]);
+  push("pcs", cfg.pinned_peer_cert_sha256);
+  push("vcn", cfg.verify_peer_cert_by_name);
   push("host", cfg.host);
   push("path", cfg.path);
   push("serviceName", cfg.service_name);
@@ -314,19 +357,23 @@ export function formatVlessUri(
 
   const qs = params.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
   const base = `vless://${encodeURIComponent(proxy.username)}@${host}:${proxy.port}?${qs}`;
-  return proxy.name.trim() ? `${base}#${encodeURIComponent(proxy.name.trim())}` : base;
+  const trimmedName = proxy.name.trim();
+  return trimmedName && trimmedName !== `${proxy.host}:${proxy.port}` ? `${base}#${encodeURIComponent(trimmedName)}` : base;
 }
 
-export function vlessSummaryTags(vless?: Partial<VlessConfig> | null): string[] {
+export function vlessSummaryTags(
+  vless?: Partial<VlessConfig> | null,
+  labels?: { plain?: string; vision?: string },
+): string[] {
   const cfg = normalizeVlessConfig(vless);
   const tags: string[] = [];
   if (cfg.security === "reality") tags.push("REALITY");
   else if (cfg.security === "tls") tags.push("TLS");
-  else tags.push("Plain");
+  else tags.push(labels?.plain ?? "Plain");
 
   const net = cfg.network ?? "tcp";
   const netLabel = VLESS_NETWORKS.find((n) => n.value === net)?.label ?? net.toUpperCase();
   tags.push(netLabel);
-  if (cfg.flow) tags.push(cfg.flow.includes("vision") ? "Vision" : cfg.flow);
+  if (cfg.flow) tags.push(cfg.flow.includes("vision") ? (labels?.vision ?? "Vision") : cfg.flow);
   return tags;
 }

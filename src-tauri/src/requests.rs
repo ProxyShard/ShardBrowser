@@ -23,11 +23,16 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+struct SessionEntry {
+    client: wreq::Client,
+    _vless_lease: Option<crate::vless::VlessLease>,
+}
+
 /// Clients held open by name. Never keyed on the URL: a session is the
 /// operator's idea of "the same visitor", and only they know which calls
 /// belong to one.
-fn sessions() -> &'static Mutex<HashMap<String, wreq::Client>> {
-    static S: OnceLock<Mutex<HashMap<String, wreq::Client>>> = OnceLock::new();
+fn sessions() -> &'static Mutex<HashMap<String, SessionEntry>> {
+    static S: OnceLock<Mutex<HashMap<String, SessionEntry>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -61,6 +66,7 @@ pub struct Request {
     pub fingerprint: Option<String>,
     pub session: Option<String>,
     pub proxy: Option<String>,
+    pub vless_lease: Option<crate::vless::VlessLease>,
     pub timeout_s: f64,
 }
 
@@ -98,7 +104,7 @@ pub async fn send(req: Request) -> Result<Value> {
                 .lock()
                 .map_err(|_| anyhow!("session lock poisoned"))?
                 .get(name)
-                .cloned();
+                .map(|e| e.client.clone());
             match existing {
                 Some(c) => c,
                 None => {
@@ -111,7 +117,13 @@ pub async fn send(req: Request) -> Result<Value> {
                     sessions()
                         .lock()
                         .map_err(|_| anyhow!("session lock poisoned"))?
-                        .insert(name.to_string(), c.clone());
+                        .insert(
+                            name.to_string(),
+                            SessionEntry {
+                                client: c.clone(),
+                                _vless_lease: req.vless_lease,
+                            },
+                        );
                     c
                 }
             }
