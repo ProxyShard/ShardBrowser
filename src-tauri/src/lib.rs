@@ -487,9 +487,14 @@ pub fn save_profile_here(
 
 /// Into the trash: this machine's for a week, or the team's on its server.
 #[tauri::command]
-async fn profile_delete(id: String, epoch: Option<u64>) -> Result<(), String> {
+async fn profile_delete(id: String, epoch: Option<u64>, expected_folder: Option<String>) -> Result<Option<bool>, String> {
     let t = ticket(epoch)?;
-    space::profile::remove(space::Door("profile_delete"), &t, &id).await.map_err(|e| e.to_string())
+    let door = space::Door("profile_delete");
+    if let Some(folder) = expected_folder {
+        return space::profile::remove_from_folder(door, &t, &id, &folder).await.map(Some).map_err(|e| e.to_string());
+    }
+    space::profile::remove(door, &t, &id).await.map_err(|e| e.to_string())?;
+    Ok(None)
 }
 
 /// The ticket for a write the interface asked under `epoch`.
@@ -1345,9 +1350,14 @@ async fn folder_rename(old: String, new: String, epoch: Option<u64>) -> Result<u
 
 /// Delete folder; `delete_profiles` true → remove, false → unfile.
 #[tauri::command]
-async fn folder_delete(folder: String, delete_profiles: bool, epoch: Option<u64>) -> Result<usize, String> {
+async fn folder_delete(folder: String, delete_profiles: bool, epoch: Option<u64>, empty_only: Option<bool>) -> Result<usize, String> {
     let t = ticket(epoch)?;
-    space::profile::delete_folder(space::Door("folder_delete"), &t, &folder, delete_profiles)
+    let door = space::Door("folder_delete");
+    if empty_only == Some(true) {
+        space::profile::delete_empty_team_folder(door, &t, &folder).await.map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    space::profile::delete_folder(door, &t, &folder, delete_profiles)
         .await
         .map_err(|e| e.to_string())
 }

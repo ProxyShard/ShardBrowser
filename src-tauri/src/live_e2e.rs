@@ -272,7 +272,7 @@ mod device {
                 let ((r1, d1), (r2, d2)) = tokio::join!(one, two);
                 Ok(json!({ "first": show(r1, d1), "second": show(r2, d2) }))
             }
-            "profile_delete" => crate::profile_delete(s(&a, "id"), epoch()).await.map(|_| Value::Null),
+            "profile_delete" => crate::profile_delete(s(&a, "id"), epoch(), a["expected_folder"].as_str().map(str::to_owned)).await.map(val),
             "admin_member_reissue" => {
                 let m = crate::team_admin_member_reissue(team()?, s(&a, "member")).await?;
                 Ok(json!({ "member": val(&m.member), "invite": m.invite }))
