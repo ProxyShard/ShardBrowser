@@ -106,6 +106,7 @@ const KNOWN: ReadonlyArray<readonly [RegExp, string]> = [
   [/\balready_in_library \{/, "errors.alreadyInLibrary"],
   [/\bAn extension of this profile is being updated\b/i, "errors.extensionUpdating"],
   [phrase(TEAM_REFUSALS.badProxy), "errors.teamBadProxy"],
+  [phrase(TEAM_REFUSALS.badTag), "errors.teamBadTag"],
   [phrase(TEAM_REFUSALS.stillOpen), "errors.teamStillOpen"],
   [phrase(TEAM_REFUSALS.switchWhileStarting), "errors.switchWhileStarting"],
   [phrase(TEAM_REFUSALS.switchWhileMoving), "errors.switchWhileMoving"],
