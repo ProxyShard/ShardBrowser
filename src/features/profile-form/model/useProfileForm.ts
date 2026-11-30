@@ -113,11 +113,12 @@ const EXTENSIONS = new Set<keyof ProfileForm>(["extensions"]);
 /** Not the person's to change: never counted as a change. */
 const OWN = new Set<keyof ProfileForm>(["id", "rev", "cookies_file"]);
 
+const settingsChanges = (opened: ProfileForm, draft: ProfileForm) => (Object.keys(draft) as (keyof ProfileForm)[])
+  .filter((field) => !OWN.has(field) && JSON.stringify(opened[field]) !== JSON.stringify(draft[field]));
+
 /** Use the latest team version as the base for fields the editor left alone. */
 function reapplyEdits(opened: ProfileForm, draft: ProfileForm, latest: ProfileForm): ProfileForm {
-  const changes = Object.fromEntries((Object.keys(draft) as (keyof ProfileForm)[])
-    .filter((field) => !OWN.has(field) && JSON.stringify(opened[field]) !== JSON.stringify(draft[field]))
-    .map((field) => [field, draft[field]]));
+  const changes = Object.fromEntries(settingsChanges(opened, draft).map((field) => [field, draft[field]]));
   return { ...latest, ...changes };
 }
 const tabOf = (k: keyof ProfileForm): ProfileFormTab =>
@@ -563,9 +564,8 @@ export async function saveProfileForm(): Promise<boolean> {
     return false;
   };
 
-  // The profile exists but one step did not land: the form goes on as its
-  // edit form, with what did not land still to save, and says what that was.
-  const stayOpen = async (id: string, line: string, why: unknown) => {
+  // A partial create continues as an edit of the profile that already exists.
+  const partlyCreated = async (id: string, line: string, why: unknown) => {
     const stored = await reread(id).catch(() => null);
     if (!here()) return false;
     if (!stored) { closeProfileForm(); return false; }
@@ -607,7 +607,7 @@ export async function saveProfileForm(): Promise<boolean> {
         : made.failed.step === "proxy" ? t("profileForm.createdNoProxy")
         : t("profileForm.createdNoFingerprint");
       toast.fail({ title: t("profileForm.createdPartly", { name: meta.name }), detail: made.failed.error, subject: meta.name });
-      return stayOpen(meta.id, line, made.failed.error);
+      return partlyCreated(meta.id, line, made.failed.error);
     }
     await importPickedCookies(meta.id, meta.name, draft.cookies);
     if (s.password) await protectNew(meta.id, meta.name, s.password);
@@ -625,20 +625,22 @@ export async function saveProfileForm(): Promise<boolean> {
   const form = team && s.theirs ? reapplyEdits(opened.form, draft.form, s.theirs.form) : draft.form;
   name = form.name.trim();
   const rev = s.theirs?.form.rev ?? form.rev;
-  let why: unknown;
-  const result = await useProfile.getState().saveProfile({ ...form, name, rev }, {
-    onFailed: (e) => { why = e; }, password: s.unlocked ?? undefined, backing: s.theirs?.backing,
-  });
-  if (!here()) return false;
-  if (result === "conflict") {
-    if (team) await readTeamConflict(id, session, epoch);
-    else {
-      const latest = await reread(id).catch(() => null);
-      if (here()) set({ status: "conflict", theirs: latest ? { form: latest } : null });
+  if (settingsChanges(opened.form, draft.form).length > 0) {
+    let why: unknown;
+    const result = await useProfile.getState().saveProfile({ ...form, name, rev }, {
+      onFailed: (e) => { why = e; }, password: s.unlocked ?? undefined, backing: s.theirs?.backing,
+    });
+    if (!here()) return false;
+    if (result === "conflict") {
+      if (team) await readTeamConflict(id, session, epoch);
+      else {
+        const latest = await reread(id).catch(() => null);
+        if (here()) set({ status: "conflict", theirs: latest ? { form: latest } : null });
+      }
+      return false;
     }
-    return false;
+    if (result === "failed") return failed(t("profileForm.saveFailed"), t("useProfile.saveFailed", { name }), why);
   }
-  if (result === "failed") return failed(t("profileForm.saveFailed"), t("useProfile.saveFailed", { name }), why);
   draft = { ...draft, form: { ...form, name, rev } };
 
   // 3 and 4. Its tags and its Folder, only what changed.
@@ -654,7 +656,23 @@ export async function saveProfileForm(): Promise<boolean> {
     // Quiet: this form's own "saved" says it. A move that fails has told why
     // already; the form stays open with the Folder still to save.
     if (!(await store.moveMany([id], draft.folder, { quiet: true }))) {
-      return stayOpen(id, t("profileForm.savedNoFolder", { folder: draft.folder }), null);
+      if (!here()) return false;
+      const read = team
+        ? profileGetForEdit(id, epoch).then((stored) => draftOf(fromStored(stored), stored._meta?.folder))
+        : reread(id).then((form) => draftOf(form));
+      const latest = await read.catch(() => null);
+      if (!here()) return false;
+      if (latest?.folder !== draft.folder) {
+        // The settings step already settled. Keep its version on both sides
+        // even if the server cannot answer a read while the move is failing.
+        const saved = latest ?? draftOf(draft.form, opened.folder);
+        set({
+          saved, draft: { ...draft, form: saved.form, tagIds: saved.tagIds, newTags: [] },
+          status: "error", error: t("profileForm.savedNoFolder", { folder: draft.folder }), errorDetail: null, theirs: null,
+        });
+        return false;
+      }
+      name = latest.form.name;
     }
     if (!here()) return false;
   }

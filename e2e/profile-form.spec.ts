@@ -460,6 +460,72 @@ test("an edit whose Folder move fails stays open with the move still to save, an
   await expect(toastText(page, "Sandbox saved")).toBeVisible();
 });
 
+async function failTeamFolderMove(page: Page, failRead = false) {
+  await openApp(page);
+  await joinTeam(page, ADMIN_INVITE);
+  const form = await openEdit(page, "Etsy main");
+  const name = "Etsy edited here";
+  await form.getByRole("textbox", { name: "Name" }).fill(name);
+  await form.locator("[data-property='folder'] button").click();
+  await page.getByRole("option", { name: "Ads", exact: true }).click();
+
+  await page.evaluate(({ id, failRead }) => {
+    const w = window as unknown as Mock & {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> };
+      __shardxMockFailWith?: Record<string, string>;
+    };
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    ipc.invoke = (cmd, args, options) => {
+      if (cmd !== "profile_set_folder" || args?.id !== id) return invoke(cmd, args, options);
+      ipc.invoke = invoke;
+      // The name was just written. Before the separate move fails, a teammate saves Notes.
+      const profile = w.__shardxMock.state.profiles[id];
+      profile.notes = "Teammate's notes";
+      profile._meta.rev++;
+      if (failRead) {
+        const refusing = "the team server did not answer";
+        w.__shardxMockFailWith = { profile_get: refusing, profile_get_for_edit: refusing };
+      }
+      return Promise.reject("Mock folder move refused once");
+    };
+  }, { id: ETSY_MAIN, failRead });
+
+  const saves = await calls(page, "profile_save");
+  const reads = await calls(page, "profile_get_for_edit");
+  await form.getByRole("button", { name: "Save", exact: true }).click();
+  const edit = dialog(page, `Edit ${name}`);
+  await expect(edit.getByText("Saved, but couldn’t move it to Ads. Save tries again.")).toBeVisible();
+  await expect(edit.locator("[data-property='folder'] button")).toContainText("Ads");
+  expect(await stored(page, ETSY_MAIN)).toMatchObject({ name, notes: "Teammate's notes", _meta: { folder: "Shops" } });
+  expect(await calls(page, "profile_save")).toBe(saves + 1);
+  return { edit, name, saves, reads };
+}
+
+test("a failed team Folder move shows a teammate's latest Notes and retries only the move", async ({ page }) => {
+  const { edit, name, saves, reads } = await failTeamFolderMove(page);
+  await expect(edit.getByRole("textbox", { name: "Notes" })).toHaveValue("Teammate's notes");
+  expect(await calls(page, "profile_get_for_edit")).toBe(reads + 1);
+
+  await edit.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(edit).toHaveCount(0);
+  expect(await calls(page, "profile_save")).toBe(saves + 1);
+  expect(await stored(page, ETSY_MAIN)).toMatchObject({ name, notes: "Teammate's notes", _meta: { folder: "Ads" } });
+});
+
+test("a failed team Folder move can still be retried if refreshing the saved settings fails", async ({ page }) => {
+  const { edit, name, saves, reads } = await failTeamFolderMove(page, true);
+  expect(await calls(page, "profile_get_for_edit")).toBe(reads + 1);
+  await expect(edit.getByRole("textbox", { name: "Name" })).toHaveValue(name);
+  const save = edit.getByRole("button", { name: "Save", exact: true });
+  await expect(save).toBeEnabled();
+
+  await save.click();
+  await expect(edit).toHaveCount(0);
+  expect(await calls(page, "profile_save")).toBe(saves + 1);
+  expect(await stored(page, ETSY_MAIN)).toMatchObject({ name, notes: "Teammate's notes", _meta: { folder: "Ads" } });
+});
+
 test("a new profile keeps the hardware the form shows, not what the backend rolls", async ({ page }) => {
   await openApp(page);
   await page.getByRole("button", { name: "New profile" }).first().click();
