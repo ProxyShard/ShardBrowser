@@ -3,6 +3,8 @@ import type { ProfileMeta } from "./types";
 
 export const profileList = () => invoke<ProfileMeta[]>("profile_list");
 export const profileGet = (id: string) => invoke<any>("profile_get", { id });
+/** Reads the current team record in the workspace where the edit began. */
+export const profileGetForEdit = (id: string, epoch: number | undefined) => invoke<any>("profile_get_for_edit", { id, epoch });
 /** `password` saves a protected profile whole: its fingerprint and proxy are sealed again. */
 export const profileSave = (payload: any, password?: string) =>
   invoke<ProfileMeta>("profile_save", password === undefined ? { payload } : { payload, password });
