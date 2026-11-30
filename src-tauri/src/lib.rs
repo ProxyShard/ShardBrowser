@@ -1164,9 +1164,22 @@ async fn tag_delete(id: String, epoch: Option<u64>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn tag_assign(by_profile: std::collections::BTreeMap<String, Vec<String>>, epoch: Option<u64>) -> Result<(), String> {
+async fn tag_assign(
+    by_profile: std::collections::BTreeMap<String, Vec<String>>,
+    changes: Option<std::collections::BTreeMap<String, space::tags::TagChange>>,
+    epoch: Option<u64>,
+) -> Result<(), String> {
     let t = ticket(epoch)?;
-    space::tags::assign(space::Door("tag_assign"), &t, by_profile).await.map_err(|e| e.to_string())
+    let door = space::Door("tag_assign");
+    if let Some(changes) = changes {
+        let result = space::tags::change(door, &t, changes).await;
+        // A bulk edit can have changed earlier profiles before a later one was refused.
+        notify_store_changed("profiles");
+        notify_store_changed("tags");
+        result.map_err(|e| e.to_string())
+    } else {
+        space::tags::assign(door, &t, by_profile).await.map_err(|e| e.to_string())
+    }
 }
 
 /// The tags the interface kept in its own storage, taken once.

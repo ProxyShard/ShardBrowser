@@ -11,5 +11,8 @@ export const tagSave = (tag: Tag, at?: number) => invoke<Tag>("tag_save", { tag,
 export const tagDelete = (id: string) => invoke<null>("tag_delete", { id });
 /** Gives each listed profile exactly these tags; an empty list clears it. */
 export const tagAssign = (byProfile: Record<string, string[]>) => invoke<null>("tag_assign", { byProfile });
+/** Applies only the additions and removals a team member made. */
+export type TagChange = { add: string[]; remove: string[] };
+export const tagChange = (changes: Record<string, TagChange>) => invoke<null>("tag_assign", { byProfile: {}, changes });
 /** Hands over the copy an older build kept in this window; false when the backend had tags already. */
 export const tagImport = (state: TagState) => invoke<boolean>("tag_import", { state });

@@ -245,7 +245,7 @@ export function teamDoor(state: MockState, cmd: string, args: Record<string, unk
       return onTeam(id && (state.templates ?? []).some((x) => x.id === id) ? "edit" : "create");
     }
     case "tag_assign":
-      return Object.keys((args.byProfile ?? {}) as Record<string, unknown>).map((id) => onProfile(id, "edit")).find((r) => r) ?? null;
+      return Object.keys((args.changes ?? args.byProfile ?? {}) as Record<string, unknown>).map((id) => onProfile(id, "edit")).find((r) => r) ?? null;
     case "bookmark_save": {
       const id = (args.entry as { id?: string } | undefined)?.id;
       return onTeam(id && state.bookmarks.some((b) => b.id === id) ? "edit" : "create");
