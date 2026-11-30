@@ -111,7 +111,7 @@ export function TeamTrashPage() {
   useEffect(() => {
     if (!team?.admin) return;
     const a = useTeamAdmin.getState();
-    if (a.teamId !== team.id || !a.overview) void a.load(team.id, true);
+    if (a.teamId !== team.id || !a.overview) void a.load(team.id);
   }, [team?.id, team?.admin]);
 
   const items = useMemo((): Item[] => rows.map((r) => ({
