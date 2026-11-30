@@ -83,12 +83,20 @@ impl TeamClient {
 
     /// The client for a team this launcher has joined, held to the key kept for it.
     pub fn for_team(team_id: &str) -> anyhow::Result<Self> {
-        let reach = crate::team::reach(team_id)?;
+        Ok(Self::for_saved_team(team_id, crate::team::reach(team_id)?))
+    }
+
+    /// A shared session can use only the membership that opened it.
+    pub fn for_team_session(team_id: &str, owner: &str) -> anyhow::Result<Self> {
+        Ok(Self::for_saved_team(team_id, crate::team::session_reach(team_id, owner)?))
+    }
+
+    fn for_saved_team(team_id: &str, reach: crate::team::Reach) -> Self {
         let mut c = TeamClient::reaching(&reach.server, &reach.token, &reach.device_id, team_wire::key_from_text(&reach.key));
         c.team_id = Some(team_id.to_string());
         // A reaper leaves a lost token to the launcher: it writes nothing of the team's.
         c.report_lost = !super::reap::in_reaper();
-        Ok(c)
+        c
     }
 
     /// The client for the server holding the person's own space for sync. A
@@ -1543,7 +1551,7 @@ mod tests {
                     }
                 }
                 // The team token, and sync's, are handed out only to the client.
-                let hands_out = line.contains("team::reach(") || line.contains("sync_reach(");
+                let hands_out = line.contains("team::reach(") || line.contains("session_reach(") || line.contains("sync_reach(");
                 if (hands_out && rel != "team.rs") || (rel != "team.rs" && line.contains("fn reach(")) {
                     bad.push(format!("{rel}:{}: {}", n + 1, line.trim()));
                 }

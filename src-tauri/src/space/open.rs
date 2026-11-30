@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -114,12 +114,16 @@ pub enum Outcome {
     Unsent(String),
     Discarded,
     Kept,
+    /// A copy from before membership was recorded, kept locally for inspection.
+    Unverified,
 }
 
 /// The marker beside an open copy: what a sweep needs after a crash.
 #[derive(Debug, Serialize, Deserialize)]
 struct Marker {
     home: Home,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
     id: String,
     #[serde(default)]
     name: String,
@@ -139,12 +143,17 @@ struct Marker {
 
 const MARKER: &str = "open.json";
 const ARCHIVE: &str = "session.zip";
+/// Older copies without ownership evidence are set aside here.
+const UNVERIFIED: &str = ".unverified";
+/// Moved here before releasing the recovery lock, which blocks renames on Windows.
+const UNVERIFIED_MARKER: &str = "unverified.json";
 /// Locked by whoever closes a copy whose launcher died: its reaper, or a sweep.
 const REAPING: &str = "reaping";
 
 /// One profile open, or opening, or closing, on this device.
 pub struct Session {
     home: Home,
+    owner: Option<String>,
     id: String,
     name: String,
     nonce: String,
@@ -420,7 +429,7 @@ impl Handoff {
     pub async fn take_servers(&self) -> Result<()> {
         let Some(s) = &self.0 else { bail!("the profile is not open") };
         let path = s.home.path(&s.id, "session").map_err(|e| s.refusal(e))?;
-        let c = s.home.client()?;
+        let c = s.client()?;
         let front = c.download(&path, &s.archive()).await.map_err(|e| s.refusal(e))?;
         let (zip, udd, incoming) = (s.archive(), s.udd(), s.work.join("incoming"));
         let size = front.size;
@@ -473,18 +482,27 @@ impl Session {
     /// Take the profile's place on this device: its folder made fresh, marked,
     /// watched by a reaper, registered.
     fn claim(home: Home, id: &str, name: &str, cdp: bool, own: Option<PathBuf>) -> Result<Arc<Session>> {
+        let owner = if home.mine { None } else { Some(crate::team::session_owner(&home.team)?) };
         let work = root()?.join(home.folder()).join(safe(id));
         let mut all = open_now();
         if all.iter().any(|s| s.home == home && s.id == id) {
             bail!("{BUSY}");
+        }
+        check_copy_path(&work, false)?;
+        if work.join(UNVERIFIED_MARKER).is_file() {
+            move_unverified(&work)?;
         }
         // A reaper still closing what a launcher that died left in this folder.
         if work.join(REAPING).exists() && take_reaping(&work).is_none() {
             bail!("{BUSY}");
         }
         // A copy left unsent: it is sent first, never wiped by this opening.
-        if let Some(m) = read_marker(&work).filter(|m| m.home == home && m.id == id) {
+        if let Some(mark) = read_marker(&work) {
+            if mark.home != home || mark.id != id || !mark.at(&work) {
+                bail!("the existing session copy does not match this profile");
+            }
             if let Some(lock) = take_reaping(&work) {
+                let Some(m) = same_marker(&work, &mark) else { bail!("{BUSY}") };
                 let left = Session::adopt(m, work, lock);
                 all.push(left.clone());
                 drop(all);
@@ -497,6 +515,7 @@ impl Session {
         let dir = Materialized::fresh(work.clone())?;
         let s = Arc::new(Session {
             home,
+            owner,
             id: id.to_string(),
             name: name.to_string(),
             nonce: uuid::Uuid::new_v4().simple().to_string(),
@@ -534,6 +553,7 @@ impl Session {
         Arc::new(Session {
             name: if m.name.is_empty() { m.id.clone() } else { m.name },
             home: m.home,
+            owner: m.owner,
             id: m.id,
             nonce: m.nonce,
             work,
@@ -556,6 +576,15 @@ impl Session {
         self.work.join(ARCHIVE)
     }
 
+    fn client(&self) -> Result<TeamClient, CmdError> {
+        if self.home.mine {
+            return self.home.client();
+        }
+        self.owner.as_deref().context("the original team membership is unknown")
+            .and_then(|owner| TeamClient::for_team_session(&self.home.team, owner))
+            .map_err(|e| CmdError::Refused { status: 403, code: "no_access".into(), message: format!("{e:#}") })
+    }
+
     /// Written whole or not at all: its reaper reads it at any moment. Once the
     /// copy is taken to be wiped or kept, nothing more is written there.
     fn mark(&self) -> Result<()> {
@@ -565,6 +594,7 @@ impl Session {
         }
         let m = Marker {
             home: self.home.clone(),
+            owner: self.owner.clone(),
             id: self.id.clone(),
             name: self.name.clone(),
             base: st.base,
@@ -590,7 +620,7 @@ impl Session {
 
     /// The lease, kept alive from here on.
     async fn take_lease(self: &Arc<Self>) -> Result<()> {
-        let c = self.home.client()?;
+        let c = self.client()?;
         let lease = self.home.path(&self.id, "lease").map_err(|e| self.refusal(e))?;
         c.call(Method::POST, &lease, None).await.map_err(|e| self.refusal(e))?;
         self.state().leased = true;
@@ -606,7 +636,7 @@ impl Session {
             #[serde(default)]
             session_rev: u64,
         }
-        let c = self.home.client()?;
+        let c = self.client()?;
         let path = format!("{}/profiles/{}", if self.home.mine { "/me" } else { "" }, super::admin::seg(&self.id)?);
         let row: Row = c.get(&path).await.map_err(|e| self.refusal(e))?;
         Ok(row.session_rev)
@@ -615,7 +645,7 @@ impl Session {
     /// The lease, then the session into the folder; renewals start with the lease.
     async fn begin(self: &Arc<Self>) -> Result<SessionFront> {
         self.take_lease().await?;
-        let c = self.home.client()?;
+        let c = self.client()?;
         let path = self.home.path(&self.id, "session").map_err(|e| self.refusal(e))?;
         let front = c.download(&path, &self.archive()).await.map_err(|e| self.refusal(e))?;
         self.state().base = Some(front.session_rev);
@@ -690,7 +720,7 @@ impl Session {
     }
 
     async fn renew(&self) -> Result<(), TeamError> {
-        let c = self.home.client().map_err(|e| TeamError::Garbled(e.to_string()))?;
+        let c = self.client().map_err(|e| TeamError::Garbled(e.to_string()))?;
         c.call(Method::POST, &self.home.path(&self.id, "lease")?, None).await.map(|_| ())
     }
 
@@ -840,44 +870,54 @@ impl Session {
             st.end.unwrap_or(End::Upload)
         };
         let outcome = match end {
-            End::Upload => self.send_back(by).await,
+            End::Upload => match self.recovery_outcome() {
+                Some(outcome) => outcome,
+                None => self.send_back(by).await,
+            },
             End::Keep => Outcome::Kept,
             End::Discard => Outcome::Discarded,
         };
         self.stop_watch().await;
-        // A close request or membership change may have arrived while packing,
-        // uploading or waiting for a renewal to finish.
-        let outcome = match outcome {
-            Outcome::NotSaved(_) | Outcome::Unsent(_) | Outcome::Kept => {
-                let requested = self.state().end;
-                match requested.max(self.stored_team_end()) {
-                    Some(End::Discard) => Outcome::Discarded,
-                    Some(End::Keep) => Outcome::Kept,
-                    _ => outcome,
+        let (outcome, retained) = {
+            // Coordinate with a withdrawal scan: it must see either the
+            // active session or the retained copy, never the gap between.
+            let mut open = open_now();
+            let outcome = match outcome {
+                Outcome::NotSaved(_) | Outcome::Unsent(_) | Outcome::Kept => {
+                    let requested = self.state().end;
+                    match requested.max(self.stored_team_end().ok().flatten()) {
+                        Some(End::Discard) => Outcome::Discarded,
+                        Some(End::Keep) => Outcome::Kept,
+                        _ => outcome,
+                    }
+                }
+                outcome => outcome,
+            };
+            let retained = match &outcome {
+                Outcome::Unverified => { self.take_copy().quarantine(); true }
+                Outcome::Kept | Outcome::Unsent(_) => { self.take_copy().keep(); true }
+                _ => false,
+            };
+            if retained {
+                open.retain(|other| !Arc::ptr_eq(other, &self));
+            }
+            (outcome, retained)
+        };
+        if !retained {
+            match by {
+                None => self.give_back().await,
+                Some(_) => {
+                    let _ = tokio::time::timeout(GIVE_BACK_WITHIN, self.give_back()).await;
                 }
             }
-            outcome => outcome,
-        };
-        // Kept: the lease stays, so nobody opens the older session meanwhile.
-        let keep = matches!(outcome, Outcome::Kept | Outcome::Unsent(_));
-        match (keep, by) {
-            (true, _) => {}
-            (_, None) => self.give_back().await,
-            (_, Some(_)) => {
-                let _ = tokio::time::timeout(GIVE_BACK_WITHIN, self.give_back()).await;
-            }
+            let copy = self.take_copy();
+            let _ = tokio::task::spawn_blocking(move || copy.wipe()).await;
+            unregister(&self);
         }
         let (ran, lost) = {
             let st = self.state();
             (st.tracked, st.lost)
         };
-        let copy = self.take_copy();
-        if keep {
-            copy.keep();
-        } else {
-            let _ = tokio::task::spawn_blocking(move || copy.wipe()).await;
-        }
-        unregister(&self);
         if !self.home.mine {
             super::live::closed(&self.home.team, &self.id);
         }
@@ -887,6 +927,13 @@ impl Session {
             super::sync::session_closed(&self.id, &outcome, ran);
         }
         self.tell(&outcome);
+        // The new invite may have been pasted while this close was still
+        // registered, too soon for the invite's recovery sweep to see it.
+        if matches!(outcome, Outcome::Kept)
+            && matches!(self.session_access(), Ok(Some(crate::team::SessionAccess::Current)))
+        {
+            sweep_where(|m| m.home == self.home && m.id == self.id && m.nonce == self.nonce && m.owner == self.owner, false);
+        }
         outcome
     }
 
@@ -976,9 +1023,9 @@ impl Session {
 
     /// One upload of the packed session; `Err` when it is worth sending again.
     async fn send_once(&self, base: u64) -> Result<Outcome, String> {
-        let c = match self.home.client() {
+        let c = match self.client() {
             Ok(c) => c,
-            Err(e) => return Ok(Outcome::NotSaved(e.to_string())),
+            Err(e) => return Ok(self.unsent(e.to_string())),
         };
         let path = match self.home.path(&self.id, "session") {
             Ok(p) => format!("{p}?base_session_rev={base}"),
@@ -987,6 +1034,8 @@ impl Session {
         match c.upload(&path, &self.archive()).await {
             Ok(info) => Ok(Outcome::Saved(info.session_rev)),
             Err(e) if e.code() == Some(&Code::Stale) => Ok(Outcome::Stale),
+            // The live channel may still be confirming the replacement.
+            Err(e) if e.code() == Some(&Code::TokenReplaced) => Ok(self.unsent(e.to_string())),
             // Another of the person's devices took it: theirs stays on the server.
             Err(e) if self.own.is_some() && e.code() == Some(&Code::Leased) => Ok(Outcome::Stale),
             Err(e) if resend(&e) => Err(e.to_string()),
@@ -1007,7 +1056,7 @@ impl Session {
         if !std::mem::take(&mut self.state().leased) {
             return;
         }
-        let (Ok(c), Ok(path)) = (self.home.client(), self.home.path(&self.id, "lease")) else {
+        let (Ok(c), Ok(path)) = (self.client(), self.home.path(&self.id, "lease")) else {
             return;
         };
         if let Err(e) = c.call(Method::DELETE, &path, None).await {
@@ -1040,6 +1089,10 @@ impl Session {
             }
             Outcome::Discarded => ("discarded", None),
             Outcome::Kept => ("kept", None),
+            Outcome::Unverified => {
+                crate::notify_warning("A team session from an older version was kept locally because its original membership could not be verified.");
+                return;
+            }
         };
         if let Some(w) = warning {
             crate::notify_warning(w);
@@ -1139,6 +1192,38 @@ impl Copy {
             d.keep();
         }
     }
+
+    /// Move an unowned copy out of the recovery search. Keep it at its
+    /// original path if the move fails, so a later retry can set it aside.
+    fn quarantine(mut self) {
+        let Some(mut dir) = self.dir.take() else { return };
+        let Some(path) = dir.path.take() else { return };
+        let moved = fs::rename(path.join(MARKER), path.join(UNVERIFIED_MARKER))
+            .context("mark the unverified session")
+            .and_then(|()| {
+                drop(self._reaping.take());
+                move_unverified(&path)
+            });
+        if let Err(e) = moved {
+            eprintln!("[launcher] {} could not be set aside: {e:#}", path.display());
+        }
+    }
+}
+
+fn move_unverified(path: &Path) -> Result<()> {
+    check_copy_path(path, true)?;
+    if path.join(MARKER).exists() || !path.join(UNVERIFIED_MARKER).is_file() {
+        bail!("the session is not marked for local retention");
+    }
+    let held = root()?.join(UNVERIFIED);
+    fs::create_dir_all(&held)?;
+    if !fs::symlink_metadata(&held)?.file_type().is_dir() {
+        bail!("the local recovery path is not a directory");
+    }
+    fs::rename(path, held.join(uuid::Uuid::new_v4().simple().to_string()))
+        .context("set aside the unverified session")?;
+    prune(path);
+    Ok(())
 }
 
 /// Remove `dir`; what cannot go now (a Windows lock) is tried again every minute.
@@ -1242,15 +1327,45 @@ pub fn sweep() {
 
 /// The copies kept for a team's new invite, once it is pasted.
 pub fn sweep_team(team: &str) {
-    sweep_where(|h| h.team == team, false);
+    close_team_sessions_with_end(team, End::Discard);
+    sweep_where(|m| m.home.team == team, false);
 }
 
-fn sweep_where(pick: impl Fn(&Home) -> bool, everything: bool) {
+/// A withdrawal or leave was recorded. A newer membership is untouched.
+pub fn discard_unowned_team(team: &str) {
+    use crate::team::SessionAccess;
+    close_team_sessions_with_end(team, End::Discard);
+    sweep_where(|m| {
+        m.home.team == team && !m.home.mine && m.owner.as_deref().is_some_and(|owner| {
+            matches!(crate::team::session_access(team, owner), Ok(SessionAccess::Gone))
+        })
+    }, false);
+}
+
+pub fn close_team_sessions_with_end(team: &str, end: End) {
+    let sessions: Vec<_> = open_now().iter().filter(|s| s.home.team == team && !s.home.mine).cloned().collect();
+    for session in sessions {
+        if session.stored_team_end().ok().flatten() == Some(end) {
+            session.ask(end);
+        }
+    }
+}
+
+fn sweep_where(pick: impl Fn(&Marker) -> bool, everything: bool) {
     let Ok(root) = root() else { return };
     let Ok(homes) = fs::read_dir(&root) else { return };
     let mut orphans = Vec::new();
     let mut reaped = Vec::new();
     for h in homes.flatten() {
+        if h.file_name() == UNVERIFIED {
+            continue;
+        }
+        if !h.file_type().is_ok_and(|t| t.is_dir()) {
+            if everything {
+                let _ = fs::remove_file(h.path());
+            }
+            continue;
+        }
         let Ok(copies) = fs::read_dir(h.path()) else {
             if everything {
                 let _ = fs::remove_file(h.path());
@@ -1259,22 +1374,38 @@ fn sweep_where(pick: impl Fn(&Home) -> bool, everything: bool) {
         };
         for c in copies.flatten() {
             let dir = c.path();
+            if !c.file_type().is_ok_and(|t| t.is_dir()) {
+                if everything {
+                    let _ = fs::remove_file(&dir);
+                }
+                continue;
+            }
             match read_marker(&dir) {
-                Some(m) if pick(&m.home) => {
+                Some(m) if m.at(&dir) && pick(&m) => {
                     // A reaper on it closes it; nothing here does it twice.
-                    if find(&m.home, &m.id).is_none() {
+                    let mut open = open_now();
+                    if find_in(&open, &m.home, &m.id).is_none() {
                         match take_reaping(&dir) {
-                            Some(lock) => orphans.push(Session::adopt(m, dir, lock)),
-                            None => reaped.push(dir),
+                            Some(lock) => {
+                                if let Some(m) = same_marker(&dir, &m) {
+                                    let session = Session::adopt(m, dir, lock);
+                                    open.push(session.clone());
+                                    orphans.push(session);
+                                }
+                            }
+                            None => reaped.push((dir, m)),
                         }
                     }
                 }
                 Some(_) => {}
                 None if everything => {
-                    if c.file_type().is_ok_and(|t| t.is_dir()) {
-                        wipe(&dir);
+                    if dir.join(UNVERIFIED_MARKER).is_file() {
+                        let _open = open_now();
+                        if let Err(e) = move_unverified(&dir) {
+                            eprintln!("[launcher] {} could not be set aside: {e:#}", dir.display());
+                        }
                     } else {
-                        let _ = fs::remove_file(&dir);
+                        wipe(&dir);
                     }
                 }
                 None => {}
@@ -1284,28 +1415,27 @@ fn sweep_where(pick: impl Fn(&Home) -> bool, everything: bool) {
     }
     let _ = fs::remove_dir(&root);
     for s in orphans {
-        open_now().push(s.clone());
         super::live::spawn(async move {
             s.close_orphan(None).await;
         });
     }
-    for dir in reaped {
-        super::live::spawn(after_its_reaper(dir));
+    for (dir, marker) in reaped {
+        super::live::spawn(after_its_reaper(dir, marker));
     }
 }
 
 /// A copy its reaper is closing: what the reaper leaves unsent is sent from here.
-async fn after_its_reaper(dir: PathBuf) {
+async fn after_its_reaper(dir: PathBuf, marker: Marker) {
     let until = tokio::time::Instant::now() + REAP_UPLOAD + Duration::from_secs(60);
     while tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if read_marker(&dir).is_none() {
+        if !still_there(&dir, &marker.nonce) {
             return;
         }
         let Some(lock) = take_reaping(&dir) else { continue };
         let taken = {
             let mut open = open_now();
-            read_marker(&dir).filter(|m| find_in(&open, &m.home, &m.id).is_none()).map(|m| {
+            same_marker(&dir, &marker).filter(|m| find_in(&open, &m.home, &m.id).is_none()).map(|m| {
                 let s = Session::adopt(m, dir, lock);
                 open.push(s.clone());
                 s
@@ -1329,11 +1459,10 @@ impl Session {
     async fn close_orphan(self: Arc<Self>, limit: Option<Duration>) -> Outcome {
         let spawned = self.state().browser;
         crate::process::end_browser(&self.udd(), spawned).await;
-        if let Some(end) = self.stored_team_end() {
-            self.ask(end);
-            return self.finish_by(None).await;
-        }
         let by = limit.map(|l| tokio::time::Instant::now() + l);
+        if self.recovery_outcome().is_some() {
+            return self.finish_by(by).await;
+        }
         if self.state().base.is_none() {
             self.ask(End::Discard);
         } else {
@@ -1359,22 +1488,66 @@ impl Session {
 }
 
 impl Session {
-    /// What a saved membership change means for a team copy.
-    fn stored_team_end(&self) -> Option<End> {
+    fn session_access(&self) -> Result<Option<crate::team::SessionAccess>> {
         if self.home.mine {
-            return None;
+            return Ok(None);
         }
-        match crate::team::link(&self.home.team) {
-            Ok(Some(link)) if link.revoked => Some(End::Discard),
-            Ok(Some(link)) if link.needs_invite => Some(End::Keep),
-            Ok(None) => Some(End::Discard),
-            _ => None,
+        self.owner.as_deref().map(|owner| crate::team::session_access(&self.home.team, owner)).transpose()
+    }
+
+    /// What a saved membership change means for a team copy.
+    fn stored_team_end(&self) -> Result<Option<End>> {
+        use crate::team::SessionAccess;
+        match self.session_access()? {
+            Some(SessionAccess::Gone) => Ok(Some(End::Discard)),
+            Some(SessionAccess::WaitingForInvite) => Ok(Some(End::Keep)),
+            _ => Ok(None),
+        }
+    }
+
+    fn recovery_outcome(&self) -> Option<Outcome> {
+        if !self.home.mine && self.owner.is_none() {
+            return Some(Outcome::Unverified);
+        }
+        match self.stored_team_end() {
+            Ok(Some(End::Discard)) => Some(Outcome::Discarded),
+            Ok(Some(End::Keep)) => Some(Outcome::Kept),
+            Ok(_) => None,
+            Err(e) => Some(self.unsent(format!("{e:#}"))),
         }
     }
 }
 
 fn read_marker(dir: &Path) -> Option<Marker> {
     fs::read(dir.join(MARKER)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn same_marker(dir: &Path, expected: &Marker) -> Option<Marker> {
+    read_marker(dir).filter(|m| {
+        m.nonce == expected.nonce && m.home == expected.home && m.id == expected.id
+            && m.owner == expected.owner && m.own == expected.own && m.at(dir)
+    })
+}
+
+fn check_copy_path(dir: &Path, exists: bool) -> Result<()> {
+    for path in [dir.parent().context("the session copy has no parent")?, dir] {
+        match fs::symlink_metadata(path) {
+            Ok(info) if info.file_type().is_dir() => {}
+            Ok(_) => bail!("the session copy path is not a directory"),
+            Err(e) if !exists && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+impl Marker {
+    fn at(&self, dir: &Path) -> bool {
+        self.home.mine == self.own.is_some()
+            && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == safe(&self.id))
+            && dir.parent().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|n| n == self.home.folder())
+            && check_copy_path(dir, true).is_ok()
+    }
 }
 
 /// The lock on a copy whose launcher died; None while someone else closes it.
@@ -1411,8 +1584,12 @@ pub(super) fn still_there(dir: &Path, nonce: &str) -> bool {
 /// would close it, the upload cut off at 20 s. False when it was not this
 /// reaper's to close (opened again since, or a sweep is on it).
 pub(super) async fn reap(dir: PathBuf, nonce: &str) -> bool {
-    let Some(m) = read_marker(&dir).filter(|m| m.nonce == nonce) else { return false };
+    if check_copy_path(&dir, true).is_err() {
+        return false;
+    }
+    let Some(mark) = read_marker(&dir).filter(|m| m.nonce == nonce && m.at(&dir)) else { return false };
     let Some(lock) = take_reaping(&dir) else { return false };
+    let Some(m) = same_marker(&dir, &mark) else { return false };
     let s = Session::adopt(m, dir, lock);
     let outcome = s.clone().close_orphan(Some(REAP_UPLOAD)).await;
     eprintln!("[reaper] {}: {outcome:?}", s.id);

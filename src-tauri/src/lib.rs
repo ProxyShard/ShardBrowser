@@ -2359,6 +2359,7 @@ async fn team_leave(app: tauri::AppHandle, team_id: String) -> Result<team::Spac
     // Its profiles open here go back first: once it is left, nothing reaches it.
     space::open::close_team_and_wait(&team_id, space::open::QUIT_WAIT).await;
     team::leave(&team_id).map_err(|e| e.to_string())?;
+    space::open::discard_unowned_team(&team_id);
     space::perm::forget(&team_id);
     space::cache::forget(&team_id);
     space::secrets::forget(&team_id);

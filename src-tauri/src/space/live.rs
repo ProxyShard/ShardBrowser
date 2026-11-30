@@ -422,17 +422,20 @@ fn close_team_profile(team_id: &str, id: &str) {
 fn revoke(team_id: &str, lost: impl Fn(&str, &str) -> bool, tell: &Tell) {
     let name = crate::team::link(team_id).ok().flatten().map(|t| t.name);
     let Some(saved) = crate::team::revoke(team_id, lost).transpose() else { return };
-    close_and_wipe_open_team_profiles(team_id);
     perm::forget(team_id);
     super::cache::forget(team_id);
     super::secrets::forget(team_id);
     match saved {
         Ok(st) => {
+            super::open::discard_unowned_team(team_id);
             tell("space-changed", serde_json::to_value(&st.space).unwrap_or_default());
             let name = name.unwrap_or_else(|| "A team".into());
             crate::notify_warning(format!("{name} withdrew this launcher's access."));
         }
-        Err(e) => eprintln!("[launcher] team {team_id} withdrew access, and saving that failed: {e:#}"),
+        Err(e) => {
+            close_and_wipe_open_team_profiles(team_id);
+            eprintln!("[launcher] team {team_id} withdrew access, and saving that failed: {e:#}");
+        }
     }
 }
 
@@ -448,16 +451,19 @@ fn close_and_wipe_open_team_profiles(team_id: &str) {
 fn replaced(team_id: &str, lost: impl Fn(&str, &str) -> bool, tell: &Tell) {
     let name = crate::team::link(team_id).ok().flatten().map(|t| t.name);
     let Some(saved) = crate::team::token_replaced(team_id, lost).transpose() else { return };
-    close_open_team_profiles(team_id);
     perm::forget(team_id);
     super::cache::forget(team_id);
     match saved {
         Ok(st) => {
+            super::open::close_team_sessions_with_end(team_id, super::open::End::Keep);
             tell("space-changed", serde_json::to_value(&st.space).unwrap_or_default());
             let name = name.unwrap_or_else(|| "A team".into());
             crate::notify_warning(format!("{name} replaced this launcher's invite: paste the new one from the team's admin."));
         }
-        Err(e) => eprintln!("[launcher] team {team_id} replaced this token, and saving that failed: {e:#}"),
+        Err(e) => {
+            close_open_team_profiles(team_id);
+            eprintln!("[launcher] team {team_id} replaced this token, and saving that failed: {e:#}");
+        }
     }
 }
 
