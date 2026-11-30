@@ -509,7 +509,7 @@ impl Session {
         });
         s.mark()?;
         // Without one, a launcher that is killed leaves the browser up and nobody renewing its lease.
-        let reaper = super::reap::spawn(&s.work).map_err(|e| anyhow::anyhow!("the profile's guard process did not start: {e}"))?;
+        let reaper = super::reap::spawn(&s.work, &s.nonce).map_err(|e| anyhow::anyhow!("the profile's guard process did not start: {e}"))?;
         s.state().reaper = Some(reaper);
         all.push(s.clone());
         drop(all);
@@ -1388,8 +1388,11 @@ pub(super) fn still_there(dir: &Path, nonce: &str) -> bool {
 /// would close it, the upload cut off at 20 s. False when it was not this
 /// reaper's to close (opened again since, or a sweep is on it).
 pub(super) async fn reap(dir: PathBuf, nonce: &str) -> bool {
-    let Some(m) = read_marker(&dir).filter(|m| m.nonce == nonce) else { return false };
+    if nonce_at(&dir).as_deref() != Some(nonce) {
+        return false;
+    }
     let Some(lock) = take_reaping(&dir) else { return false };
+    let Some(m) = read_marker(&dir).filter(|m| m.nonce == nonce) else { return false };
     let s = Session::adopt(m, dir, lock);
     let outcome = s.clone().close_orphan(Some(REAP_UPLOAD)).await;
     eprintln!("[reaper] {}: {outcome:?}", s.id);
