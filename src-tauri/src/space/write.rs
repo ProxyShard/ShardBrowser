@@ -256,18 +256,30 @@ async fn rewrite(
 ) -> Result<(), CmdError> {
     let c = client(team)?;
     let now = fresh(&c, id).await?;
-    let edit = perm::team_write::<Edit>(team, On::Profile { id: id.to_string(), folder: now.row.folder.clone() })?;
+    let mut card = now.row.card.clone();
+    change(&mut card);
+    write_card(t, team, &c, &now, dest, card).await
+}
+
+async fn write_card(
+    t: &Ticket,
+    team: &str,
+    c: &TeamClient,
+    now: &ProfileWithData,
+    dest: Option<&str>,
+    card: team_model::Card,
+) -> Result<(), CmdError> {
+    let id = &now.row.id;
+    let edit = perm::team_write::<Edit>(team, On::Profile { id: id.clone(), folder: now.row.folder.clone() })?;
     let to = match dest.filter(|d| *d != now.row.folder) {
         Some(d) => Some(perm::team_write::<Create>(team, On::Folder(d.to_string()))?),
         None => None,
     };
-    let mut card = now.row.card.clone();
-    change(&mut card);
     let created_at = remote::made_at(&now.row, &now.data);
     let fields = ProfileFields { name: &now.row.name, data: &now.data, card: Some(&card), created_at };
     let base = now.row.revision;
     t.commit().await?;
-    let w = remote::edit_profile(&c, &edit, to.as_ref(), &fields, base)
+    let w = remote::edit_profile(c, &edit, to.as_ref(), &fields, base)
         .await
         .map_err(|e| CmdError::from_team(e, &doing(need("edit", "profile"), "profile", id, Some(base))))?;
     cache::wrote_profile(team, remote::row_after(&w, Some(card), Some(&now.row)), Some(&now.data));
@@ -306,6 +318,46 @@ pub async fn assign_tags(door: Door, t: &Ticket, team: &str, by_profile: BTreeMa
             continue;
         }
         rewrite(t, team, &id, None, |card| card.tags = tags).await?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct TagChange {
+    add: Vec<String>,
+    remove: Vec<String>,
+}
+
+/// Adds or removes only the requested tags, preserving changes made elsewhere.
+pub async fn change_tags(door: Door, t: &Ticket, team: &str, changes: BTreeMap<String, TagChange>) -> Result<(), CmdError> {
+    const MAX_RETRIES: usize = 2;
+    let c = client(team)?;
+    for (id, change) in changes {
+        let mut retries = MAX_RETRIES;
+        loop {
+            let now = fresh(&c, &id).await?;
+            doors::clear(door, team, &Ask { profile: Some((&id, &now.row.folder)), ..Default::default() })?;
+            let mut card = now.row.card.clone();
+            card.tags.retain(|tag| !change.remove.contains(tag));
+            for tag in &change.add {
+                if !card.tags.contains(tag) {
+                    card.tags.push(tag.clone());
+                }
+            }
+            if card.tags == now.row.card.tags {
+                // Someone else may already have made this change. Make it visible here too.
+                t.still()?;
+                cache::remember_profile_read(team, now);
+                break;
+            }
+            match write_card(t, team, &c, &now, None, card).await {
+                Err(CmdError::Stale { .. }) if retries > 0 => retries -= 1,
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
     }
     Ok(())
 }

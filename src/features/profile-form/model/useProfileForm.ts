@@ -648,7 +648,7 @@ export async function saveProfileForm(): Promise<boolean> {
     // A name typed in becomes a tag only now.
     const tags = useTags.getState();
     const made = draft.newTags.map((n) => tags.create(n)?.id).filter((x): x is string => !!x);
-    tags.setTags(id, [...draft.tagIds, ...made]);
+    tags.setTags(id, [...draft.tagIds, ...made], opened.tagIds);
   }
   if (draft.folder !== opened.folder) {
     const store = useProfile.getState();

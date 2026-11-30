@@ -23,6 +23,7 @@ import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
 import type { ProxyEntry, ProxyTestSnapshot } from "../../entities/proxy/model/types";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
 import type { Project, RunState, ModuleInfo } from "../../entities/automation/model/types";
+import type { TagChange } from "../../entities/tag/model/api";
 import type { ProfileTemplate } from "../../entities/template/model/types";
 import { osOfPlatform, templateSettingsOf } from "../../entities/template/lib/settings";
 
@@ -85,6 +86,15 @@ function assignTags(s: MockTags, byProfile: Record<string, string[]>) {
     const kept = [...new Set(ids.filter((id) => known.has(id)))];
     if (kept.length) s.by_profile[pid] = kept; else delete s.by_profile[pid];
   }
+}
+
+/** Apply explicit edits to the team's current assignments. */
+function changeTags(s: MockTags, changes: Record<string, TagChange>) {
+  const byProfile = Object.fromEntries(Object.entries(changes).map(([pid, { add, remove }]) => {
+    const kept = (s.by_profile[pid] ?? []).filter((id) => !remove.includes(id));
+    return [pid, [...kept, ...add]];
+  }));
+  assignTags(s, byProfile);
 }
 
 /** As folders.rs `rename`: a kept entry keeps its place, the look follows; a folder never kept stays unkept. */
@@ -865,7 +875,19 @@ export const handlers: Record<string, Handler> = {
     ctx.save();
     return null;
   },
-  tag_assign: ({ byProfile }, ctx) => { if (ctx.state.tags) { assignTags(ctx.state.tags, byProfile ?? {}); ctx.save(); } return null; },
+  tag_assign: ({ byProfile, changes }, ctx) => {
+    const s = ctx.state.tags;
+    if (changes != null) {
+      if (!teamInUse(ctx.state)) throw "tag changes require a team space";
+      if (s) changeTags(s, changes);
+      changed(ctx, "tags");
+      ctx.emit("store-changed", "profiles");
+    } else if (s) {
+      assignTags(s, byProfile ?? {});
+      ctx.save();
+    }
+    return null;
+  },
   // Taken only while nothing was ever saved: a second import changes nothing.
   tag_import: ({ state: given }, ctx) => {
     personalOnly(ctx.state);
