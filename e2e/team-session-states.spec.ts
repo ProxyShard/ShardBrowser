@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { TEAM_REFUSALS } from "../src/shared/api/teamRefusals";
+import { TEAM_WARNINGS } from "../src/shared/api/backendWarnings";
 import { openApp, row, waitForIdle } from "./support/app";
 import { ADMIN_INVITE, MEMBER_INVITE, joinTeam, menu, space, toast } from "./support/team";
 
@@ -119,6 +121,66 @@ test("a session kept here for the next start says so in its own words", async ({
   const kept = toast(page, "“Google Ads 01” is saved on this computer");
   await expect(kept).toContainText("It goes to the team when ShardBrowser starts next.");
   await expect(toast(page, "wasn’t saved to the team")).toHaveCount(0);
+});
+
+test("a legacy team session defers Start while its data is kept on this computer", async ({ page }) => {
+  await inAdsTeam(page);
+  await page.evaluate((why) => {
+    const { __TAURI_INTERNALS__: internals } = window as unknown as M;
+    const invoke = internals.invoke.bind(internals);
+    let recovering = false;
+    let first = true;
+    internals.invoke = async (cmd, args) => {
+      if (cmd === "launch" && args?.profileId === "tp-ads-1") {
+        recovering = first;
+        first = false;
+        if (recovering) throw why;
+      }
+      const reply = await invoke(cmd, args);
+      if (cmd === "team_sessions" && recovering && Array.isArray(reply)) {
+        return [...reply, { team_id: "", profile_id: "", name: "", mine: false, local_only: true }];
+      }
+      return reply;
+    };
+  }, TEAM_REFUSALS.localRecovery);
+
+  const fb = row(page, "FB Ads 01");
+  await fb.hover();
+  await fb.getByRole("button", { name: "Start" }).click();
+  await expect(toast(page, "Preserving older session data"))
+    .toContainText("Try again in a moment.");
+  await expect(status(page, "FB Ads 01")).not.toContainText(/Failed|Saving/);
+
+  await requestQuit(page);
+  await expect(question(page).locator("[data-confirm-items] li"))
+    .toHaveText(["Older team sessionKeeping its browser data on this computer."]);
+  await question(page).getByRole("button", { name: "Cancel" }).click();
+  await warn(page, TEAM_WARNINGS.localSessionKept);
+  await expect(toast(page, "Older team session kept on this computer"))
+    .toContainText("ShardBrowser couldn’t verify the original team membership.");
+
+  await fb.hover();
+  await fb.getByRole("button", { name: "Start" }).click();
+  await expect(status(page, "FB Ads 01")).toContainText("Running");
+});
+
+test("bulk Start counts a configuration kept on this computer as deferred", async ({ page }) => {
+  await inAdsTeam(page);
+  await page.evaluate((why) => {
+    const { __TAURI_INTERNALS__: internals } = window as unknown as M;
+    const invoke = internals.invoke.bind(internals);
+    internals.invoke = (cmd, args) => cmd === "launch" && args?.profileId === "tp-ads-1"
+      ? Promise.reject(why)
+      : invoke(cmd, args);
+  }, TEAM_REFUSALS.localRecovery);
+  for (const name of ["FB Ads 01", "FB Ads 02"]) {
+    await status(page, name).click({ modifiers: ["ControlOrMeta"] });
+  }
+  await page.getByRole("toolbar", { name: "2 selected" }).getByRole("button", { name: "Start", exact: true }).click();
+  await expect(toast(page, "Started 1 of 2 profiles")).not.toContainText("failed");
+  await expect(toast(page, "Preserving older session data")).toBeVisible();
+  await expect(status(page, "FB Ads 01")).not.toContainText("Failed");
+  await expect(status(page, "FB Ads 02")).toContainText("Running");
 });
 
 test("the clock and missing extensions warnings are said in words", async ({ page }) => {

@@ -70,6 +70,7 @@ const KNOWN: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bthe profile was closed before its browser started\b/i, "errors.closedBeforeStart"],
   [/\bstill opening or being saved here\b/i, "errors.teamBusy"],
   [phrase(TEAM_REFUSALS.folderInTrash), "errors.teamFolderInTrash"],
+  [phrase(TEAM_REFUSALS.localRecovery), "errors.teamLocalRecovery"],
   [phrase(TEAM_REFUSALS.teamExtensionsNotYet), "errors.teamExtensionsNotYet"],
   // A profile's own password (#127).
   [phrase(LOCK_REFUSALS.needsPassword), "errors.passwordNeeded"],

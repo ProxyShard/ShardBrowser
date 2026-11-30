@@ -26,6 +26,7 @@ let again: ReturnType<typeof setTimeout> | undefined;
 /** A session of the space in use: the team's own in a team, the synced ones in the personal space.
  *  Another space's profiles are not in the running list, so nothing is said of them. */
 function ofSpaceInUse(s: OpenSession): boolean {
+  if (s.local_only) return false;
   const team = activeTeam(useSpace.getState().state);
   return team ? !s.mine && s.team_id === team.id : s.mine;
 }

@@ -23,6 +23,8 @@ export const TEAM_REFUSALS = {
   launchWhileSwitching: "the launcher is switching spaces: start the profile again in a moment",
   /** Still opening or being saved here, or a dead launcher's guard still closing it (open.rs BUSY). */
   busy: "this profile is still opening or being saved here: start it again in a moment",
+  /** Temporarily deferred while keeping a legacy team session on this computer (open.rs LOCAL_RECOVERY). */
+  localRecovery: "an older team session is being kept locally: start the profile again in a moment",
   /** Delete all data and moving the data wait for these (open.rs STILL_OPEN). */
   stillOpen: "A team profile is open or being saved here. Close it, wait until it is saved, then try again.",
   /** The process that closes a team or synced profile if the launcher dies did not start (open.rs). */
