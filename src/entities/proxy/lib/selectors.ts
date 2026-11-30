@@ -9,10 +9,11 @@ export function useFilteredProxies() {
     const search = useProxy((s) => s.search);
     const filters = useProxy((s) => s.filters);
     const sort = useProxy((s) => s.sort);
+    const activeSubscription = useProxy((s) => s.activeSubscription);
     const used = useProfileCountByProxy();
     return useMemo(
-        () => sortProxies(filterProxies(proxies, snapshots, search, filters, used), sort, snapshots, used),
-        [proxies, snapshots, search, filters, sort, used],
+        () => sortProxies(filterProxies(proxies, snapshots, search, filters, used, activeSubscription), sort, snapshots, used),
+        [proxies, snapshots, search, filters, sort, activeSubscription, used],
     );
 }
 

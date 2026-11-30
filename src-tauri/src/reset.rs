@@ -46,6 +46,8 @@ const CONFIG_ENTRIES: &[&str] = &[
     "proxies.json",
     "proxies-history.json",
     "proxy-rotation.json",
+    "proxy-subscriptions.json",
+    "proxy-subscriptions.json.tmp",
     "bookmarks.json",
     "tags.json",
     "tags.json.tmp",

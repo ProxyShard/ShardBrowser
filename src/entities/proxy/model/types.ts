@@ -36,6 +36,43 @@ export type ProxyEntry = {
   country: string;
   notes: string;
   vless?: VlessConfig;
+  subscription_id?: string | null;
+};
+
+export type ProxySubscription = {
+  id: string;
+  url: string;
+  name: string;
+  name_override: boolean;
+  auto_update: boolean;
+  update_interval_hours: number;
+  upload_bytes?: number | null;
+  download_bytes?: number | null;
+  total_bytes?: number | null;
+  expire_at?: number | null;
+  web_page_url?: string | null;
+  support_url?: string | null;
+  announce?: string | null;
+  announce_url?: string | null;
+  node_count: number;
+  skipped_count: number;
+  last_updated?: string | null;
+  last_error?: string | null;
+};
+
+export type SubscriptionSyncResult = {
+  subscription: ProxySubscription;
+  added: number;
+  updated: number;
+  removed: number;
+  skipped: number;
+};
+
+export type SubscriptionUpdatePatch = {
+  name?: string;
+  url?: string;
+  auto_update?: boolean;
+  update_interval_hours?: number;
 };
 
 export type ProxyTestSnapshot = {

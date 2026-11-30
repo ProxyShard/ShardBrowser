@@ -126,6 +126,18 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
 
   const allSel = rows.length > 0 && rows.every((r) => r.selected);
   const selCount = rows.filter((r) => r.selected).length;
+  const trimmedText = text.trim();
+  const isSubscriptionUrl = (() => {
+    if (rows.length > 0 || !trimmedText || /\s/.test(trimmedText)) return false;
+    if (!/^https?:\/\/\S+$/i.test(trimmedText)) return false;
+    if (/^https?:\/\/[^/@]+:[^/@]+@[^/]+:\d+\/?$/i.test(trimmedText)) return false;
+    try {
+      const u = new URL(trimmedText);
+      return !!u.hostname && (u.pathname !== "/" || u.search.length > 0 || !u.port);
+    } catch {
+      return false;
+    }
+  })();
 
   return (
     <Modal
@@ -174,6 +186,24 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
               onChange={(e) => setText(e.target.value)}
               placeholder={t("proxyBulkImporter.pastePlaceholder")}
             />
+            {isSubscriptionUrl && (
+              <div className="flex items-center justify-between gap-3 rounded-control bg-bg-weak-50 px-3 py-2 text-secondary text-text-sub-600">
+                <span>{t("proxyBulkImporter.subHint")}</span>
+                <Button
+                  variant="primary"
+                  mode="lighter"
+                  size="3xsmall"
+                  onClick={() => {
+                    const u = trimmedText;
+                    setText("");
+                    onClose();
+                    useProxy.getState().openAddSubscription(u);
+                  }}
+                >
+                  {t("proxyBulkImporter.subHintAction")}
+                </Button>
+              </div>
+            )}
             <p className="m-0 text-secondary text-text-soft-400">
               {t("proxyBulkImporter.duplicatesNote")}
             </p>

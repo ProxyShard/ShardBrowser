@@ -827,6 +827,7 @@ async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq
             country: String::new(),
             notes: String::new(),
             vless,
+            subscription_id: None,
         };
         if matches!(entry.kind, crate::space::proxy::ProxyKind::Vless) {
             crate::vless::build_xray_config(&entry, 1080)

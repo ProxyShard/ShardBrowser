@@ -154,6 +154,8 @@ pub struct ProxyEntry {
     pub notes: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vless: Option<VlessConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
 }
 
 impl ProxyEntry {
@@ -336,7 +338,26 @@ pub(in crate::space) fn load() -> Result<ProxyStore> {
     Ok(serde_json::from_str(&body).unwrap_or_default())
 }
 
-fn save(s: &ProxyStore) -> Result<()> {
+/// Extract an ISO 3166-1 alpha-2 country code from the first Unicode
+/// regional-indicator flag emoji (e.g. `🇳🇱` -> `"NL"`).
+pub fn extract_flag_country(text: &str) -> String {
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&code) {
+            let letter = char::from_u32((code - 0x1F1E6) + ('A' as u32)).unwrap();
+            if let Some(first) = prev {
+                return format!("{first}{letter}");
+            }
+            prev = Some(letter);
+        } else {
+            prev = None;
+        }
+    }
+    String::new()
+}
+
+pub(in crate::space::local) fn save(s: &ProxyStore) -> Result<()> {
     let body = serde_json::to_string_pretty(s)?;
     fs::write(store::proxies_path()?, body)?;
     Ok(())
@@ -418,9 +439,21 @@ pub(in crate::space) fn delete(id: &str) -> Result<()> {
     let mut s = load()?;
     s.proxies.retain(|p| p.id != id);
     save(&s)?;
-    // Also wipe persisted test history.
+    purge_history(&[id.to_string()])?;
+    Ok(())
+}
+
+pub(in crate::space::local) fn purge_history(ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     with_history(|hs| {
-        let gone = hs.by_proxy.remove(id).is_some();
+        let mut gone = false;
+        for id in ids {
+            if hs.by_proxy.remove(id).is_some() {
+                gone = true;
+            }
+        }
         Ok(((), gone))
     })?;
     Ok(())
@@ -845,6 +878,7 @@ pub fn parse_vless_uri(raw: &str) -> Option<ProxyEntry> {
         .map(|f| percent_decode_userinfo(f).trim().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("{host}:{port}"));
+    let country = extract_flag_country(&name);
 
     Some(ProxyEntry {
         id: uuid::Uuid::new_v4().to_string(),
@@ -854,9 +888,10 @@ pub fn parse_vless_uri(raw: &str) -> Option<ProxyEntry> {
         port,
         username: uuid,
         password: String::new(),
-        country: String::new(),
+        country,
         notes: String::new(),
         vless: Some(cfg.normalized()),
+        subscription_id: None,
     })
 }
 
@@ -878,12 +913,14 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         Some(i) => (line[..i].trim(), Some(line[i + 1..].trim())),
         None => (line, None),
     };
-    let (kind, rest) = if let Some(r) = main.strip_prefix("socks5://") {
-        (ProxyKind::Socks5, r)
-    } else if let Some(r) = main.strip_prefix("https://") {
-        (ProxyKind::Https, r)
-    } else if let Some(r) = main.strip_prefix("http://") {
-        (ProxyKind::Http, r)
+    let (kind, rest) = if line.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("socks5h://")) {
+        (ProxyKind::Socks5, &main[10..])
+    } else if line.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("socks5://")) {
+        (ProxyKind::Socks5, &main[9..])
+    } else if line.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        (ProxyKind::Https, &main[8..])
+    } else if line.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        (ProxyKind::Http, &main[7..])
     } else {
         (default_kind.clone(), main)
     };
@@ -918,19 +955,23 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
     let mut country = String::new();
     let mut notes = String::new();
     // The comment is the name; `key=value` is only for lines older builds wrote.
-    let mut name_parts: Vec<&str> = Vec::new();
+    let mut name_parts: Vec<String> = Vec::new();
     if let Some(c) = comment {
-        for kv in c.split_whitespace() {
+        let decoded = percent_decode_userinfo(c);
+        for kv in decoded.split_whitespace() {
             if let Some(v) = kv.strip_prefix("country=") {
                 country = v.to_string();
             } else if let Some(v) = kv.strip_prefix("note=") {
                 notes = v.to_string();
             } else {
-                name_parts.push(kv.trim_start_matches('#'));
+                name_parts.push(kv.trim_start_matches('#').to_string());
             }
         }
     }
     let name = name_parts.join(" ");
+    if country.is_empty() {
+        country = extract_flag_country(&name);
+    }
     Some(ProxyEntry {
         // ID assigned now so pre-save test snapshots key under the kept uuid.
         id: uuid::Uuid::new_v4().to_string(),
@@ -943,6 +984,7 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         country,
         notes,
         vless: None,
+        subscription_id: None,
     })
 }
 

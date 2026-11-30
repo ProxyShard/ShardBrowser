@@ -1773,6 +1773,58 @@ async fn vless_ensure() -> Result<vless::VlessStatus, String> {
     vless_status(None).await
 }
 
+#[tauri::command]
+async fn proxy_subscription_list() -> Result<Vec<space::proxy_subscription::ProxySubscription>, String> {
+    space::ready().await;
+    space::proxy_subscription::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn proxy_subscription_add(
+    url: String,
+    name: Option<String>,
+    auto_update: Option<bool>,
+    update_interval_hours: Option<u32>,
+) -> Result<space::proxy_subscription::SubscriptionSyncResult, String> {
+    space::ready().await;
+    let res = space::proxy_subscription::add(url, name, auto_update, update_interval_hours)
+        .await
+        .map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(res)
+}
+
+#[tauri::command]
+async fn proxy_subscription_refresh(
+    id: String,
+) -> Result<space::proxy_subscription::SubscriptionSyncResult, String> {
+    space::ready().await;
+    let res = space::proxy_subscription::refresh(&id)
+        .await
+        .map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(res)
+}
+
+#[tauri::command]
+async fn proxy_subscription_update(
+    id: String,
+    patch: space::proxy_subscription::SubscriptionUpdatePatch,
+) -> Result<space::proxy_subscription::ProxySubscription, String> {
+    space::ready().await;
+    let sub = space::proxy_subscription::update(&id, patch).map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(sub)
+}
+
+#[tauri::command]
+async fn proxy_subscription_delete(id: String, remove_proxies: bool) -> Result<usize, String> {
+    space::ready().await;
+    let removed = space::proxy_subscription::delete(&id, remove_proxies).map_err(|e| e.to_string())?;
+    notify_store_changed("proxies");
+    Ok(removed)
+}
+
 /// Persist pre-tested proxies (bulk dialog).
 #[tauri::command]
 async fn proxy_bulk_save(entries: Vec<space::proxy::ProxyEntry>, epoch: Option<u64>) -> Result<usize, String> {
@@ -2922,6 +2974,11 @@ pub fn run() {
             proxy_bulk_save,
             vless_status,
             vless_ensure,
+            proxy_subscription_list,
+            proxy_subscription_add,
+            proxy_subscription_refresh,
+            proxy_subscription_update,
+            proxy_subscription_delete,
             launch,
             settings_get,
             settings_save,

@@ -20,7 +20,7 @@ import { AUTOMATION_REFUSALS } from "../../shared/api/automationRefusals";
 import { NOT_IN_TEAM, profileFromFingerprint, settle, spaceStateOf, teamInUse, teamUnreachable, told } from "./spaces";
 import { SYNC_REFUSALS } from "../../entities/sync/model/types";
 import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
-import type { ProxyEntry, ProxyTestSnapshot } from "../../entities/proxy/model/types";
+import type { ProxyEntry, ProxySubscription, ProxyTestSnapshot, SubscriptionSyncResult, SubscriptionUpdatePatch } from "../../entities/proxy/model/types";
 import { sameProxy } from "../../entities/proxy/lib/identity";
 import { parseVlessUri } from "../../entities/proxy/lib/vless";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
@@ -1301,6 +1301,148 @@ export const handlers: Record<string, Handler> = {
     return { installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" };
   },
   vless_ensure: () => ({ installed: true, path: "/mock/xray", version: "Xray 26.11.9 (mock)" }),
+
+  proxy_subscription_list: (_a, { state }) => (teamInUse(state) ? [] : state.subscriptions ?? []),
+  proxy_subscription_add: async ({ url, name, autoUpdate, updateIntervalHours }, ctx): Promise<SubscriptionSyncResult> => {
+    if (teamInUse(ctx.state)) throw NOT_IN_TEAM;
+    const rawUrl = String(url ?? "").trim();
+    let host = "subscription.example";
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("scheme");
+      host = u.hostname;
+    } catch {
+      throw "subscription URL must start with http:// or https://";
+    }
+    const list = (ctx.state.subscriptions ??= []);
+    if (list.some((s) => s.url === rawUrl)) throw "a subscription with this URL already exists";
+    await sleep(350);
+    const id = `sub-${newId().slice(0, 6)}`;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const subNodes: ProxyEntry[] = [
+      {
+        id: `px-${newId().slice(0, 6)}`,
+        name: `🇳🇱 ${host} Node 01`,
+        kind: "vless",
+        host,
+        port: 443,
+        username: "33333333-1111-4444-8888-111111111101",
+        password: "",
+        country: "NL",
+        notes: "",
+        subscription_id: id,
+        vless: {
+          encryption: "none",
+          flow: "xtls-rprx-vision",
+          network: "tcp",
+          security: "reality",
+          sni: "www.cloudflare.com",
+          fingerprint: "chrome",
+          public_key: "mockPubKeySubAdd01",
+          short_id: "a1b2",
+        },
+      },
+      {
+        id: `px-${newId().slice(0, 6)}`,
+        name: `🇩🇪 ${host} Node 02`,
+        kind: "vless",
+        host,
+        port: 8443,
+        username: "33333333-1111-4444-8888-111111111102",
+        password: "",
+        country: "DE",
+        notes: "",
+        subscription_id: id,
+        vless: {
+          encryption: "none",
+          flow: "xtls-rprx-vision",
+          network: "tcp",
+          security: "reality",
+          sni: "www.microsoft.com",
+          fingerprint: "chrome",
+          public_key: "mockPubKeySubAdd02",
+          short_id: "c3d4",
+        },
+      },
+    ];
+    for (const node of subNodes) {
+      ctx.state.proxies.push(node);
+      ctx.state.snapshots[node.id] = [testSnapshot(node)];
+    }
+    const trimmedName = typeof name === "string" ? name.trim() : "";
+    const sub: ProxySubscription = {
+      id,
+      url: rawUrl,
+      name: trimmedName || host,
+      name_override: !!trimmedName,
+      auto_update: autoUpdate !== false,
+      update_interval_hours: Number(updateIntervalHours) || 12,
+      upload_bytes: 0,
+      download_bytes: 2_400_000_000,
+      total_bytes: 107_374_182_400,
+      expire_at: nowSecs + 30 * 86_400,
+      web_page_url: `https://${host}`,
+      support_url: null,
+      announce: null,
+      announce_url: null,
+      node_count: subNodes.length,
+      skipped_count: 0,
+      last_updated: nowStamp(),
+      last_error: null,
+    };
+    list.push(sub);
+    ctx.save();
+    return { subscription: sub, added: subNodes.length, updated: 0, removed: 0, skipped: 0 };
+  },
+  proxy_subscription_refresh: async ({ id }, ctx): Promise<SubscriptionSyncResult> => {
+    if (teamInUse(ctx.state)) throw NOT_IN_TEAM;
+    const sub = (ctx.state.subscriptions ?? []).find((s) => s.id === id);
+    if (!sub) throw `no subscription with id ${id}`;
+    await sleep(300);
+    sub.last_updated = nowStamp();
+    sub.last_error = null;
+    const count = ctx.state.proxies.filter((p) => p.subscription_id === id).length;
+    sub.node_count = count;
+    ctx.save();
+    return { subscription: { ...sub }, added: 0, updated: count, removed: 0, skipped: sub.skipped_count };
+  },
+  proxy_subscription_update: ({ id, patch }, ctx): ProxySubscription => {
+    if (teamInUse(ctx.state)) throw NOT_IN_TEAM;
+    const sub = (ctx.state.subscriptions ?? []).find((s) => s.id === id);
+    if (!sub) throw `no subscription with id ${id}`;
+    const p = (patch ?? {}) as SubscriptionUpdatePatch;
+    if (typeof p.url === "string" && p.url.trim()) sub.url = p.url.trim();
+    if (typeof p.name === "string") {
+      const trimmed = p.name.trim();
+      if (trimmed) { sub.name = trimmed; sub.name_override = true; }
+      else {
+        sub.name_override = false;
+        try { sub.name = new URL(sub.url).hostname; } catch { /* keep */ }
+      }
+    }
+    if (typeof p.auto_update === "boolean") sub.auto_update = p.auto_update;
+    if (typeof p.update_interval_hours === "number") sub.update_interval_hours = p.update_interval_hours;
+    ctx.save();
+    return { ...sub };
+  },
+  proxy_subscription_delete: ({ id, removeProxies }, ctx): number => {
+    if (teamInUse(ctx.state)) throw NOT_IN_TEAM;
+    const list = ctx.state.subscriptions ?? [];
+    if (!list.some((s) => s.id === id)) throw `no subscription with id ${id}`;
+    ctx.state.subscriptions = list.filter((s) => s.id !== id);
+    let removed = 0;
+    if (removeProxies) {
+      const before = ctx.state.proxies.length;
+      ctx.state.proxies = ctx.state.proxies.filter((p) => p.subscription_id !== id);
+      removed = before - ctx.state.proxies.length;
+    } else {
+      for (const p of ctx.state.proxies) {
+        if (p.subscription_id === id) p.subscription_id = undefined;
+      }
+    }
+    ctx.save();
+    return removed;
+  },
 
   // ---- Tauri plugins ------------------------------------------------------------
   "plugin:app|version": () => "2.0.3",

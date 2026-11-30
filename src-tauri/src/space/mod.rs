@@ -801,6 +801,46 @@ pub mod proxy {
     }
 }
 
+pub mod proxy_subscription {
+    use super::local::subscriptions as local;
+    use super::{personal_only, team_now};
+    use anyhow::Result;
+
+    pub use local::{ProxySubscription, SubscriptionSyncResult, SubscriptionUpdatePatch};
+
+    pub fn list() -> Result<Vec<ProxySubscription>> {
+        if team_now().is_some() {
+            return Ok(Vec::new());
+        }
+        local::list()
+    }
+
+    pub async fn add(
+        url: String,
+        name: Option<String>,
+        auto_update: Option<bool>,
+        update_interval_hours: Option<u32>,
+    ) -> Result<SubscriptionSyncResult> {
+        personal_only()?;
+        local::add(url, name, auto_update, update_interval_hours).await
+    }
+
+    pub async fn refresh(id: &str) -> Result<SubscriptionSyncResult> {
+        personal_only()?;
+        local::refresh(id).await
+    }
+
+    pub fn update(id: &str, patch: SubscriptionUpdatePatch) -> Result<ProxySubscription> {
+        personal_only()?;
+        local::update(id, patch)
+    }
+
+    pub fn delete(id: &str, remove_proxies: bool) -> Result<usize> {
+        personal_only()?;
+        local::delete(id, remove_proxies)
+    }
+}
+
 pub mod tags {
     use super::local::tags as local;
     use super::{cache, items, team_now, write, Door, Ticket, NOT_IN_TEAM};

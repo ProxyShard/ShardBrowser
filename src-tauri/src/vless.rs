@@ -1087,6 +1087,7 @@ impl VlessLease {
             country: String::new(),
             notes: String::new(),
             vless: None,
+            subscription_id: None,
         }
     }
 }

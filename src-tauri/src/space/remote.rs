@@ -220,6 +220,7 @@ pub fn proxy(row: &ProxyRow, login: Option<&str>) -> ProxyEntry {
         country: String::new(),
         notes: String::new(),
         vless: None,
+        subscription_id: None,
     });
     e.id = row.id.clone();
     e.name = row.name.clone();

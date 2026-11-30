@@ -6,7 +6,7 @@ import { SelectField } from "../../shared/ui/SelectField";
 import { PropertyRow, PropertySheet, PropertyValue } from "../../shared/ui/peek";
 import { toast } from "../../shared/model/toast";
 import { useT } from "../../shared/i18n";
-import { normalizeVlessConfig, vlessSummaryTags, type ProxyEntry } from "../../entities/proxy";
+import { normalizeVlessConfig, useProxy, vlessSummaryTags, type ProxyEntry } from "../../entities/proxy";
 import { PS_SIGNATURES, psActive, psSignatureSet } from "../../entities/proxyshard";
 
 const KIND = { socks5: "SOCKS5", http: "HTTP", https: "HTTPS", vless: "VLESS" } as const;
@@ -18,6 +18,9 @@ const KIND = { socks5: "SOCKS5", http: "HTTP", https: "HTTPS", vless: "VLESS" } 
 export function Details({ proxy: p }: { proxy: ProxyEntry }) {
   const t = useT();
   const [shown, setShown] = useState(false);
+  const subName = useProxy((s) =>
+    p.subscription_id ? s.subscriptions.find((sub) => sub.id === p.subscription_id)?.name : undefined,
+  );
   const none = t("proxyPeek.none");
   const isVless = p.kind === "vless";
   const vless = isVless ? normalizeVlessConfig(p.vless) : null;
@@ -112,6 +115,7 @@ export function Details({ proxy: p }: { proxy: ProxyEntry }) {
           )}
         </PropertyRow>
         {row("notes", t("proxyPeek.notes"), p.notes || t("peek.noNotes"), { empty: !p.notes, wrap: true, selectable: !!p.notes })}
+        {subName && row("subscription", t("proxyPeek.subscription"), subName, { selectable: true })}
       </div>
       <Signature proxy={p} />
     </PropertySheet>

@@ -150,6 +150,10 @@ pub fn proxies_path() -> Result<PathBuf> {
     Ok(config_root()?.join("proxies.json"))
 }
 
+pub fn subscriptions_path() -> Result<PathBuf> {
+    Ok(config_root()?.join("proxy-subscriptions.json"))
+}
+
 pub fn settings_path() -> Result<PathBuf> {
     Ok(config_root()?.join("settings.json"))
 }
