@@ -1,4 +1,4 @@
-//! `<launcher> --reap <ppid> <dir>`: one detached process per team or synced profile open here.
+//! `<launcher> --reap <ppid> <nonce> <dir>`: one detached process per team or synced profile open here.
 //! If the launcher dies, it closes the browser, sends the session back and wipes the copy.
 
 use std::ffi::OsString;
@@ -24,8 +24,8 @@ pub fn in_reaper() -> bool {
 }
 
 /// What follows the program on a reaper's command line.
-pub fn argv(ppid: u32, dir: &Path) -> Vec<OsString> {
-    vec![FLAG.into(), ppid.to_string().into(), dir.as_os_str().to_owned()]
+pub fn argv(ppid: u32, nonce: &str, dir: &Path) -> Vec<OsString> {
+    vec![FLAG.into(), ppid.to_string().into(), nonce.into(), dir.as_os_str().to_owned()]
 }
 
 /// Run as a reaper when the command line asks for one: its exit code then.
@@ -34,13 +34,16 @@ pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
     if args.next()? != FLAG {
         return None;
     }
-    let (Some(ppid), Some(dir), None) = (args.next(), args.next(), args.next()) else {
+    let (Some(ppid), Some(nonce), Some(dir), None) = (args.next(), args.next(), args.next(), args.next()) else {
         return Some(2);
     };
     let Some(ppid) = ppid.to_str().and_then(|p| p.parse::<u32>().ok()) else {
         return Some(2);
     };
-    Some(run(ppid, PathBuf::from(dir)))
+    let Some(nonce) = nonce.to_str().filter(|nonce| !nonce.is_empty()) else {
+        return Some(2);
+    };
+    Some(run(ppid, nonce, PathBuf::from(dir)))
 }
 
 /// The data root a copy lives under: only `<root>/team-open/<home>/<id>` is reaped.
@@ -54,17 +57,20 @@ fn data_root_of(dir: &Path) -> Option<PathBuf> {
     open.parent().map(Path::to_path_buf)
 }
 
-fn run(ppid: u32, dir: PathBuf) -> i32 {
-    REAPER.store(true, Ordering::Relaxed);
+fn run(ppid: u32, nonce: &str, dir: PathBuf) -> i32 {
     let Some(root) = data_root_of(&dir) else {
         eprintln!("[reaper] {} is not an open copy", dir.display());
         return 2;
     };
+    // The parent may already have closed this opening and left a new one at the same path.
+    if super::open::nonce_at(&dir).as_deref() != Some(nonce) {
+        return 0;
+    }
+    REAPER.store(true, Ordering::Relaxed);
     crate::store::set_data_root(Some(root));
-    let Some(nonce) = super::open::nonce_at(&dir) else { return 0 };
     let mut parent = parent::Parent::watch(ppid);
     loop {
-        if !super::open::still_there(&dir, &nonce) {
+        if !super::open::still_there(&dir, nonce) {
             return 0;
         }
         if parent.ended_within(LOOK_EVERY) {
@@ -73,7 +79,7 @@ fn run(ppid: u32, dir: PathBuf) -> i32 {
     }
     eprintln!("[reaper] the launcher (pid {ppid}) is gone; closing {}", dir.display());
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return 1 };
-    let mine = rt.block_on(super::open::reap(dir.clone(), &nonce));
+    let mine = rt.block_on(super::open::reap(dir.clone(), nonce));
     drop(rt);
     // What a lock held up is tried again a while; the next start's sweep has the rest.
     let until = Instant::now() + WIPE_FOR;
@@ -106,15 +112,15 @@ impl Reaper {
 }
 
 /// Start the reaper of the copy at `dir`, detached: it outlives this process.
-pub fn spawn(dir: &Path) -> std::io::Result<Reaper> {
+pub fn spawn(dir: &Path, nonce: &str) -> std::io::Result<Reaper> {
     #[cfg(test)]
     if !tests::spawning() {
         return Ok(Reaper::default());
     }
-    let mut child = match command(dir, true)?.spawn() {
+    let mut child = match command(dir, nonce, true)?.spawn() {
         Ok(c) => c,
         // Inside a job that lets nothing break away: started inside it.
-        Err(_) if cfg!(windows) => command(dir, false)?.spawn()?,
+        Err(_) if cfg!(windows) => command(dir, nonce, false)?.spawn()?,
         Err(e) => return Err(e),
     };
     #[cfg(test)]
@@ -133,15 +139,15 @@ pub fn spawn(dir: &Path) -> std::io::Result<Reaper> {
     Ok(reaper)
 }
 
-fn command(dir: &Path, _break_away: bool) -> std::io::Result<tokio::process::Command> {
+fn command(dir: &Path, nonce: &str, _break_away: bool) -> std::io::Result<tokio::process::Command> {
     use std::process::Stdio;
     // On Linux the running binary even when an update replaced it on disk.
     let exe = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe()? };
     let mut cmd = tokio::process::Command::new(exe);
     #[cfg(not(test))]
-    cmd.args(argv(std::process::id(), dir));
+    cmd.args(argv(std::process::id(), nonce, dir));
     #[cfg(test)]
-    tests::as_reaper_command(&mut cmd, dir);
+    tests::as_reaper_command(&mut cmd, dir, nonce);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     // SAFETY: setsid is async-signal-safe. A session of its own: no hangup or group signal reaches it.
