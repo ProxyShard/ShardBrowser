@@ -7,14 +7,13 @@ import { useUnsaved } from "../../../shared/model/unsaved";
 import { LoadError, LoadingRows } from "../../../shared/ui/ListStates";
 import { useT } from "../../../shared/i18n";
 import { settingsRefusal, useProfile } from "../../../entities/profile";
-import { useRightsChange } from "../../../entities/space";
+import { inTeam, teamRefusal, useRightsChange } from "../../../entities/space";
 import { walkTheForm } from "../../tour/lib/profileTour";
 import {
   PROFILE_FORM_TABS, canSave, changedTabs, closeProfileForm, isDirty, openProfileForm, openTemplateForm, passwordProblemOf, problemsOf, readOnlyWhy, reloadProfileForm,
-  rightsProblem, saveProfileForm, setProfileFormTab, useProfileForm, type ProfileFormTab,
+  retryProfileConflict, rightsProblem, saveProfileForm, setProfileFormTab, useProfileForm, type ProfileFormTab,
 } from "../model/useProfileForm";
 import { saveFormAsTemplate } from "../model/saveTemplate";
-import { teamRefusal } from "../../../entities/space";
 import { useTemplates } from "../../../entities/template";
 import { BasicsTab } from "./BasicsTab";
 import { ProxyTab } from "./ProxyTab";
@@ -49,7 +48,8 @@ export function ProfileFormDialog() {
   const problems = problemsOf(draft);
   // A new profile's password, while one is typed: too short, or the repeat differs.
   const passwordProblem = passwordProblemOf(s);
-  const saving = status === "saving";
+  const readingConflict = status === "reading-conflict";
+  const saving = status === "saving" || readingConflict;
   // The list's name until the form has loaded, so the title never reads "Edit ".
   const listed = useProfile((st) => st.profiles.find((p) => p.id === s.id));
   const templateMode = mode === "template";
@@ -106,9 +106,18 @@ export function ProfileFormDialog() {
       : undefined,
   }));
 
-  const note = status === "conflict" ? (
+  const team = inTeam();
+  const note = status === "conflict" && team && !s.theirs ? (
+    <span role="alert" className="flex flex-col">
+      <span>
+        {t("profileForm.conflictReadFailed")}{" "}
+        <Button mode="link" size="3xsmall" onClick={() => void retryProfileConflict()}>{t("listStates.retry")}</Button>
+      </span>
+      {s.errorDetail && <span data-error-detail>{s.errorDetail}</span>}
+    </span>
+  ) : status === "conflict" ? (
     <span role="alert">
-      {t("profileForm.conflict")}{" "}
+      {team ? t("profileForm.teamConflict") : t("profileForm.conflict")}{" "}
       {s.theirs && <Button mode="link" size="3xsmall" onClick={reloadProfileForm}>{t("profileForm.reload")}</Button>}
     </span>
   ) : status === "error" && draft ? (
@@ -143,7 +152,7 @@ export function ProfileFormDialog() {
   );
   const title = templateMode ? (s.template ? t("templates.editTitle", { name }) : t("templates.newTitle"))
     : mode === "create" ? t("profileForm.newTitle") : readOnly ? t("profileForm.viewTitle", { name }) : t("profileForm.editTitle", { name });
-  const confirmLabel = saving ? t("profileForm.saving") : mode === "create" ? t("profileForm.create")
+  const confirmLabel = readingConflict ? t("profileForm.readingLatest") : saving ? t("profileForm.saving") : mode === "create" ? t("profileForm.create")
     : templateMode && !s.template ? t("templates.create") : t("profileForm.save");
 
   return (

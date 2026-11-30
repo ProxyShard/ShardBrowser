@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { appModule, openApp, row, seedATag, storedTags, waitForIdle } from "./support/app";
 import { pickOption } from "./support/select";
+import { ADMIN_INVITE, joinTeam } from "./support/team";
 
 // One profile form for creating and editing a profile (manual save, Tasks 3
 // and 4): nothing is written until Save or Create profile.
@@ -9,6 +10,7 @@ type Stored = {
   navigator: { hardware_concurrency: number; device_memory: number };
   _meta: { id: string; rev: number; folder: string; proxy_id: string | null };
   geolocation?: { mode: string; latitude: number };
+  extra_setting?: string;
 };
 type Mock = {
   __shardxMock: {
@@ -19,6 +21,7 @@ type Mock = {
   };
 };
 const SANDBOX = "f62a9d43";
+const ETSY_MAIN = "tp-shop-1";
 const dialog = (page: Page, name: string) => page.getByRole("dialog", { name, exact: true });
 const calls = (page: Page, cmd: string) => page.evaluate((c) => (window as unknown as Mock).__shardxMock.calls[c] ?? 0, cmd);
 const stored = (page: Page, id: string) => page.evaluate((i) => (window as unknown as Mock).__shardxMock.state.profiles[i], id);
@@ -35,6 +38,25 @@ async function openEdit(page: Page, name = "Sandbox") {
   const d = dialog(page, `Edit ${name}`);
   await expect(d.getByRole("textbox", { name: "Name" })).toHaveValue(name);
   return d;
+}
+
+/** The team server has advanced, but the normal detail cache has not heard yet. */
+function editOnTeamServer(page: Page, changes: Partial<Pick<Stored, "name" | "notes" | "extra_setting">>) {
+  return page.evaluate(async ({ id, changes }) => {
+    const w = window as unknown as Mock & {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> };
+    };
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const cached = await invoke("profile_get", { id });
+    ipc.invoke = (cmd, args, options) => cmd === "profile_get" && args?.id === id
+      ? Promise.resolve(structuredClone(cached))
+      : invoke(cmd, args, options);
+    const profile = w.__shardxMock.state.profiles[id];
+    Object.assign(profile, changes);
+    profile._meta.rev++;
+    return profile._meta.rev;
+  }, { id: ETSY_MAIN, changes });
 }
 
 // ---- Edit (Task 3) ---------------------------------------------------------
@@ -149,6 +171,71 @@ test("rev conflict keeps the form open with the conflict message", async ({ page
   // Reload takes their version.
   await d.getByRole("button", { name: "Reload" }).click();
   await expect(d.getByRole("textbox", { name: "Notes" })).toHaveValue("Theirs");
+});
+
+test("saving after a team profile conflict preserves the teammate's other changes", async ({ page }) => {
+  await openApp(page);
+  await joinTeam(page, ADMIN_INVITE);
+  const d = await openEdit(page, "Etsy main");
+  const notes = d.getByRole("textbox", { name: "Notes" });
+  const save = d.getByRole("button", { name: "Save", exact: true });
+  await notes.fill("My new notes");
+  const latest = await editOnTeamServer(page, { name: "Teammate's name", extra_setting: "server value" });
+
+  await save.click();
+  await expect(d.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
+  await expect(notes).toHaveValue("My new notes");
+  expect((await stored(page, ETSY_MAIN))._meta.rev).toBe(latest);
+
+  await save.click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(await stored(page, ETSY_MAIN)).toMatchObject({
+    name: "Teammate's name", notes: "My new notes", extra_setting: "server value", _meta: { rev: latest + 1 },
+  });
+  const payload = await page.evaluate(() => {
+    const { log } = (window as unknown as Mock).__shardxMock;
+    return log.filter((x) => x.cmd === "profile_save").at(-1)?.args.payload;
+  });
+  expect(payload).toMatchObject({ _meta: { rev: latest } });
+});
+
+test("retrying a failed team conflict read keeps the draft until Reload is chosen", async ({ page }) => {
+  await openApp(page);
+  await joinTeam(page, ADMIN_INVITE);
+  await row(page, "Etsy main").locator("[data-cell='name']").click();
+  await page.locator("aside[data-peek] [data-peek-edit]").click();
+  const d = dialog(page, "Edit Etsy main");
+  const notes = d.getByRole("textbox", { name: "Notes" });
+  const save = d.getByRole("button", { name: "Save", exact: true });
+  await notes.fill("My unsaved notes");
+  const latest = await editOnTeamServer(page, { notes: "Teammate's new notes", extra_setting: "server value" });
+  await knob(page, "__shardxMockFailWith", { profile_get_for_edit: "the team server did not answer" });
+
+  const before = await calls(page, "profile_save");
+  await save.click();
+  const retry = d.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(notes).toHaveValue("My unsaved notes");
+  expect(await calls(page, "profile_save")).toBe(before + 1);
+
+  await retry.click();
+  const reload = d.getByRole("button", { name: "Reload", exact: true });
+  await expect(reload).toBeVisible();
+  await expect(notes).toHaveValue("My unsaved notes");
+  expect(await calls(page, "profile_save")).toBe(before + 1);
+
+  await reload.click();
+  await expect(notes).toHaveValue("Teammate's new notes");
+  await expect(save).toBeDisabled();
+  expect((await stored(page, ETSY_MAIN))._meta.rev).toBe(latest);
+
+  await notes.fill("Notes edited after reloading");
+  await save.click();
+  await expect(d).toHaveCount(0);
+  expect(await stored(page, ETSY_MAIN)).toMatchObject({
+    notes: "Notes edited after reloading", extra_setting: "server value", _meta: { rev: latest + 1 },
+  });
 });
 
 test("failed save shows the error next to Save and keeps values", async ({ page }) => {

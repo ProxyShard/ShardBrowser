@@ -70,9 +70,19 @@ async fn fresh(c: &TeamClient, id: &str) -> Result<ProfileWithData, CmdError> {
 }
 
 /// A team profile's settings to change, as the server has them now.
-pub async fn read_for_edit(team: &str, id: &str) -> Result<StoredProfile, CmdError> {
+pub async fn read_for_edit(team: &str, id: &str, ticket: Option<&Ticket>) -> Result<StoredProfile, CmdError> {
+    if let Some(t) = ticket {
+        t.still()?;
+    }
     row_of(team, id)?;
-    let now = fresh(&client(team)?, id).await?;
+    let c = client(team)?;
+    let now = fresh(&c, id).await?;
+    if let Some(t) = ticket {
+        t.still()?;
+        if !c.is_current() {
+            return Err(CmdError::SpaceChanged);
+        }
+    }
     Ok(remote::stored(&now.row, Some(&now.data)))
 }
 
