@@ -356,6 +356,16 @@ pub fn wrote_profile(team: &str, row: ProfileRow, data: Option<&str>) {
     });
 }
 
+/// Advance a visible row learned from a fresh read, if the list is still older.
+pub fn remember_profile_read(team: &str, got: ProfileWithData) {
+    change(team, |s| {
+        if let Some(row) = s.profiles.iter_mut().find(|r| r.id == got.row.id && r.revision < got.row.revision) {
+            s.details.insert(got.row.id.clone(), remote::stored(&got.row, Some(&got.data)));
+            *row = got.row;
+        }
+    });
+}
+
 pub fn dropped_profile(team: &str, id: &str) {
     change(team, |s| {
         s.profiles.retain(|r| r.id != id);
@@ -676,6 +686,13 @@ async fn refresh_held(team: &str, kinds: Kinds, tell: &Tell) {
 #[cfg(test)]
 static FILLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+fn tag_assignments(rows: &[ProfileRow]) -> HashMap<&str, &[String]> {
+    rows.iter()
+        .filter(|row| !row.card.tags.is_empty())
+        .map(|row| (row.id.as_str(), row.card.tags.as_slice()))
+        .collect()
+}
+
 /// Put what came back in place; answers the lists that changed and the new status, if it moved.
 fn keep(team: &str, kinds: Kinds, got: Result<Got, Failed>) -> (Kinds, Option<TeamStatus>) {
     let mut g = state();
@@ -700,6 +717,9 @@ fn keep(team: &str, kinds: Kinds, got: Result<Got, Failed>) -> (Kinds, Option<Te
             if let Some(rows) = got.profiles {
                 if rows != s.profiles {
                     changed = changed.with(Kinds::PROFILES);
+                    if tag_assignments(&rows) != tag_assignments(&s.profiles) {
+                        changed = changed.with(Kinds::TAGS);
+                    }
                 }
                 s.profiles = rows;
                 let rows = &s.profiles;
@@ -949,6 +969,26 @@ mod tests {
         let host = |id: &str| list.iter().find(|p| p.id == id).map(|p| p.host.clone()).unwrap();
         assert_eq!((host("x1").as_str(), host("x2").as_str()), ("", "x2.example"));
         assert_eq!(super::super::proxy::get("x2").unwrap().unwrap().port, 8080);
+        drop(t.srv);
+    }
+
+    #[tokio::test]
+    async fn a_profile_refresh_tells_tags_only_when_assignments_change() {
+        let t = Team::new(&[on(Scope::Team, Action::See)]).await;
+        t.profile("p-1", "", json!({})).await;
+        reload(&t.team_id, t.tell()).await;
+        t.told.lock().unwrap().clear();
+
+        let lease = "/profiles/p-1/lease";
+        t.admin().call(Method::POST, lease, None).await.unwrap();
+        reload(&t.team_id, t.tell()).await;
+        assert_eq!(t.topics(), ["profiles"]);
+        t.told.lock().unwrap().clear();
+
+        t.admin().call(Method::DELETE, lease, None).await.unwrap();
+        t.put("/profiles/p-1", json!({ "name": "name of p-1", "data": b64(json!({})), "card": { "tags": [] } })).await;
+        reload(&t.team_id, t.tell()).await;
+        assert_eq!(t.topics(), ["profiles", "tags"]);
         drop(t.srv);
     }
 

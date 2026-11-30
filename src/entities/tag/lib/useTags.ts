@@ -6,9 +6,9 @@ import { onSpaceMoved } from "../../../shared/api/invoke";
 import { toast } from "../../../shared/model/toast";
 import { t } from "../../../shared/i18n";
 import type { Tag } from "../model/types";
-import { tagAssign, tagDelete, tagImport, tagList, tagSave } from "../model/api";
+import { tagAssign, tagChange, tagDelete, tagImport, tagList, tagSave, type TagChange } from "../model/api";
 import { fromLegacy, whole } from "./stored";
-import { teamRefusal } from "../../space";
+import { inTeam, teamRefusal } from "../../space";
 
 /** Which of these profiles a team lets this person tag (Edit on each), and why not the rest.
  *  The profile store says (it holds the rows); everyone may, until it does. */
@@ -80,8 +80,8 @@ export type TagStore = {
   toggle: (profileIds: string[], tagId: string) => void;
   /** Takes one tag off one profile. */
   untag: (profileId: string, tagId: string) => void;
-  /** Gives one profile exactly these tags (the profile form's Save). */
-  setTags: (profileId: string, tagIds: string[]) => void;
+  /** Gives a profile the chosen tags. An open team form passes the tags it started with. */
+  setTags: (profileId: string, tagIds: string[], openedTagIds?: readonly string[]) => void;
   /** Drops the tags of profiles deleted for good. */
   forgetProfiles: (profileIds: string[]) => void;
   /** A profile got another id (one being created got its real one): its tags follow. */
@@ -113,18 +113,42 @@ export const useTags = create<TagStore>((set, get) => {
   };
   /** Shows the new lists and sends the profiles whose list changed. A profile a
    *  team does not let this person tag keeps its list, and the toast says why. */
-  const assign = (wanted: Record<string, string[]>, touched: Iterable<string>) => {
+  const assign = (wanted: Record<string, string[]>, touched: Iterable<string>, opened?: Record<string, readonly string[]>) => {
     const asked = [...touched];
     const { refused, reason } = assignGuard(asked);
+    if (refused.length > 0) toast.fail({ title: t("useTags.saveFailed"), detail: reason });
+    const allowed = asked.filter((pid) => !refused.includes(pid));
+    const before = get().byProfile;
+    if (inTeam()) {
+      const byProfile = { ...before };
+      const changes: Record<string, TagChange> = {};
+      for (const pid of allowed) {
+        const current = before[pid] ?? [];
+        const base = opened?.[pid] ?? current;
+        const next = wanted[pid] ?? [];
+        const add = next.filter((id) => !base.includes(id));
+        const remove = base.filter((id) => !next.includes(id));
+        if (add.length === 0 && remove.length === 0) continue;
+        changes[pid] = { add, remove };
+        const kept = current.filter((id) => !remove.includes(id));
+        const visible = [...new Set([...kept, ...add])];
+        if (visible.length) byProfile[pid] = visible; else delete byProfile[pid];
+      }
+      if (Object.keys(changes).length === 0) return;
+      set({ byProfile });
+      // Resolve tag ids at send time, after any queued tag creation.
+      send(() => tagChange(Object.fromEntries(Object.entries(changes).map(([pid, { add, remove }]) => [
+        pid, { add: add.map(finalId), remove: remove.map(finalId) },
+      ]))));
+      return;
+    }
     const byProfile = { ...wanted };
     for (const pid of refused) {
-      const had = get().byProfile[pid];
+      const had = before[pid];
       if (had) byProfile[pid] = had; else delete byProfile[pid];
     }
-    if (refused.length > 0) toast.fail({ title: t("useTags.saveFailed"), detail: reason });
-    const changes = changedLists(get().byProfile, byProfile, asked.filter((pid) => !refused.includes(pid)));
+    const changes = changedLists(before, byProfile, allowed);
     set({ byProfile });
-    // Ids read as it goes: a tag the team saved under another id is sent by that one.
     if (Object.keys(changes).length) send(() => tagAssign(remapped(changes)));
   };
   /** A team's server answered a new tag with its own id: everything that names it follows. */
@@ -228,12 +252,13 @@ export const useTags = create<TagStore>((set, get) => {
       if (ids.length) byProfile[profileId] = ids; else delete byProfile[profileId];
       assign(byProfile, [profileId]);
     },
-    setTags: (profileId, tagIds) => {
+    setTags: (profileId, tagIds, openedTagIds) => {
       const known = new Set(get().tags.map((t) => t.id));
-      const ids = [...new Set(tagIds)].filter((id) => known.has(id));
+      const ids = [...new Set(tagIds.map(finalId))].filter((id) => known.has(id));
       const byProfile = { ...get().byProfile };
       if (ids.length) byProfile[profileId] = ids; else delete byProfile[profileId];
-      assign(byProfile, [profileId]);
+      const opened = openedTagIds ? { [profileId]: openedTagIds.map(finalId) } : undefined;
+      assign(byProfile, [profileId], opened);
     },
     forgetProfiles: (profileIds) => {
       const byProfile = { ...get().byProfile };

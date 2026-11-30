@@ -2251,6 +2251,60 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn team_tag_changes_preserve_other_members_tags_and_retry_a_stale_write() {
+            let t = Team::new(&[
+                allow(folder("Ads"), Action::See),
+                allow(folder("Ads"), Action::Edit),
+                allow(folder("Shops"), Action::See),
+                allow(folder("Shops"), Action::Start),
+            ]).await;
+            t.folder("Ads").await;
+            t.folder("Shops").await;
+            let path = "/profiles/p-1";
+            let profile = |tags: &[&str]| {
+                json!({ "name": "Shop", "folder": "Ads", "data": b64(json!({})), "card": { "tags": tags } })
+            };
+            let change = |add: &[&str], remove: &[&str]| {
+                serde_json::from_value(json!({ "p-1": { "add": add, "remove": remove } })).unwrap()
+            };
+            t.admin_call(Method::PUT, path, Some(profile(&[]))).await;
+            t.enter().await;
+            let epoch = Some(crate::team::space_epoch());
+
+            t.admin_call(Method::PUT, path, Some(profile(&["red"]))).await;
+            let rows = crate::space::profile::list_all().unwrap();
+            assert!(rows[0].tags.as_ref().unwrap().is_empty(), "this launcher still has the old list");
+
+            // The server moves on once more, after the launcher has read the latest card.
+            crate::space::hold::arm();
+            let save = tokio::spawn(crate::tag_assign(Default::default(), change(&["blue"], &[]), epoch));
+            crate::space::hold::wait_reached().await;
+            t.admin_call(Method::PUT, path, Some(profile(&["red", "green"]))).await;
+            crate::space::hold::release();
+            save.await.unwrap().unwrap();
+
+            let there = t.on_server("p-1").await;
+            assert_eq!(there["card"]["tags"], json!(["red", "green", "blue"]));
+
+            t.admin_call(Method::PUT, path, Some(profile(&["red", "green", "blue", "gold"]))).await;
+            let revision = t.on_server("p-1").await["revision"].clone();
+            crate::tag_assign(Default::default(), change(&["blue"], &[]), epoch).await.unwrap();
+            assert_eq!(t.on_server("p-1").await["revision"], revision, "already applied");
+            assert_eq!(crate::space::profile::list_all().unwrap()[0].tags.as_deref().unwrap(), ["red", "green", "blue", "gold"]);
+
+            crate::tag_assign(Default::default(), change(&[], &["green"]), epoch).await.unwrap();
+            assert_eq!(t.on_server("p-1").await["card"]["tags"], json!(["red", "blue", "gold"]));
+
+            let mut moved = profile(&["red", "blue", "gold"]);
+            moved["folder"] = json!("Shops");
+            t.admin_call(Method::PUT, path, Some(moved)).await;
+            let error = crate::tag_assign(Default::default(), change(&["green"], &[]), epoch).await.unwrap_err();
+            assert!(error.contains("needs edit on the profile"), "{error}");
+            assert_eq!(t.on_server("p-1").await["card"]["tags"], json!(["red", "blue", "gold"]));
+            drop(t.srv);
+        }
+
+        #[tokio::test]
         async fn a_write_from_an_old_revision_is_stale_and_one_under_a_lease_is_leased() {
             let t = Team::new(&[allow(folder("Ads"), Action::See), allow(folder("Ads"), Action::Edit)]).await;
             t.folder("Ads").await;

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openApp, waitForIdle } from "./support/app";
+import { openApp, storedTags, waitForIdle } from "./support/app";
 import { ADMIN_INVITE, MEMBER_INVITE, joinTeam, menu, space, toast } from "./support/team";
 
 // A team's member and admin against the backend as the Rust and the team server judge them
@@ -287,6 +287,41 @@ test("leaving a team closes its profiles open here, saved to it; a withdrawal cl
   await expect(space(page)).toHaveText("Personal");
   await expect(toast(page, /withdrew this launcher’s access|withdrew/)).toBeVisible();
   expect(await page.evaluate(() => Object.keys((window as unknown as M).__shardxMock.state.running))).not.toContain("tp-misc-1");
+});
+
+test("a bulk team tag edit preserves tags added by teammates before the list refreshes", async ({ page }) => {
+  await asMember(page, allow(TEAM, "see", "edit"));
+  const profiles = ["tp-shop-1", "tp-misc-1"];
+  await page.evaluate(() => {
+    const mock = (window as unknown as M).__shardxMock;
+    mock.state.tags = {
+      tags: [
+        { id: "t-review", name: "Needs review", color: "orange" },
+        { id: "t-handoff", name: "Handoff", color: "violet" },
+        { id: "t-verified", name: "Verified", color: "green" },
+      ],
+      by_profile: {},
+    };
+    mock.emit("store-changed", "tags");
+  });
+  for (const id of profiles) await row(page, id).locator("[data-cell='checkbox'] input").check({ force: true });
+  await page.getByRole("toolbar", { name: /selected/ }).getByRole("button", { name: "Edit tags" }).click();
+  const review = page.getByRole("option", { name: "Needs review" });
+  await expect(review).toHaveAttribute("aria-selected", "false");
+
+  // The server has a teammate's changes, but the open picker has not read them yet.
+  await page.evaluate(() => {
+    const mock = (window as unknown as M).__shardxMock;
+    mock.state.tags.by_profile["tp-shop-1"] = ["t-handoff"];
+    mock.state.tags.by_profile["tp-misc-1"] = ["t-verified"];
+  });
+  await expect(page.getByRole("option", { name: "Handoff" })).toHaveAttribute("aria-selected", "false");
+  await review.click();
+  await expect(review).toHaveAttribute("aria-selected", "true");
+  await expect.poll(async () => {
+    const { by_profile } = await storedTags(page);
+    return profiles.map((id) => [...(by_profile[id] ?? [])].sort());
+  }).toEqual([["t-handoff", "t-review"], ["t-review", "t-verified"]]);
 });
 
 test("a queued write goes to the space it was made in, never the one in use after a switch", async ({ page }) => {

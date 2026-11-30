@@ -808,6 +808,7 @@ pub mod tags {
     use std::collections::BTreeMap;
 
     pub use local::{Tag, TagState};
+    pub use write::TagChange;
 
     pub fn list() -> Result<TagState> {
         match team_now() {
@@ -848,6 +849,12 @@ pub mod tags {
                 local::assign(by_profile)
             }
         }
+    }
+
+    /// Changes the listed tags on a team's profiles without replacing the rest.
+    pub async fn change(door: Door, t: &Ticket, changes: BTreeMap<String, TagChange>) -> Result<()> {
+        let team = t.team().ok_or(super::CmdError::NotOffered("tag changes require a team space"))?;
+        Ok(write::change_tags(door, t, team, changes).await?)
     }
 
     /// The interface's old copy, taken once: false when tags were saved here already.
