@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 pub const PUB_BASE: &str = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
-pub const CHROMIUM_VERSION: &str = "158.0.8127.36";
+pub const CHROMIUM_VERSION: &str = "158.0.8127.88";
 /// This SDK's own version, compared against the manifest's `min_sdk_version`.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Version manifest (GitHub raw) — one tiny GET yields every archive's current
@@ -251,6 +251,11 @@ impl Runtime {
     /// The Widevine CDM fetched from Google, copied into each profile at launch.
     pub fn widevine_cache_dir(&self) -> PathBuf {
         self.root.join("widevine-cdm")
+    }
+
+    /// proxy_tls_sticky.json: the floor of the irreversible switch of the proxy TLS check.
+    pub fn proxy_tls_sticky_path(&self) -> PathBuf {
+        self.root.join(crate::proxy_tls::STICKY_FILE)
     }
 
     pub fn fingerprints_dir(&self) -> PathBuf {
@@ -1295,6 +1300,116 @@ fn pid_alive(_pid: i64) -> bool {
     true
 }
 
+// ---- a profile's folder (#176) ----
+// Read and removed the same way by the three SDKs and the launcher.
+
+/// How long a profile is waited for after its browser is asked to close: its last processes
+/// ending, an antivirus reading a file Windows will not delete meanwhile.
+pub(crate) const PROFILE_RELEASE_WAIT: Duration = Duration::from_secs(10);
+
+/// A browser holds `udd`, read as Chromium reads its lock: Windows keeps `lockfile` open
+/// for reading only, so an open that shares nothing fails with a sharing violation (32).
+#[cfg(windows)]
+pub(crate) fn profile_in_use(udd: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = udd.join("lockfile");
+    if fs::symlink_metadata(&lock).is_err() {
+        return false;
+    }
+    match fs::OpenOptions::new().read(true).share_mode(0).open(&lock) {
+        Ok(_) => false,
+        Err(e) => e.raw_os_error() == Some(32),
+    }
+}
+
+/// Elsewhere `SingletonLock` links to "<host>-<pid>" of a live process on this computer.
+#[cfg(not(windows))]
+pub(crate) fn profile_in_use(udd: &Path) -> bool {
+    let Ok(target) = fs::read_link(udd.join("SingletonLock")) else { return false };
+    let Some((name, pid)) = target.to_str().and_then(|t| t.rsplit_once('-')) else { return false };
+    // A lock another computer wrote names a pid that is not ours to look at.
+    if name.is_empty() || name.to_lowercase() != host() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    pid.parse::<i64>().is_ok_and(pid_alive)
+}
+
+/// True once no browser holds `udd`; false if one still does after `wait`.
+pub(crate) fn wait_profile_released(udd: &Path, wait: Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    let mut pause = Duration::from_millis(50);
+    while profile_in_use(udd) {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(500));
+    }
+    true
+}
+
+/// [`wait_profile_released`] for async callers.
+pub(crate) async fn wait_profile_released_async(udd: &Path, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    let mut pause = Duration::from_millis(50);
+    while profile_in_use(udd) {
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(500));
+    }
+    true
+}
+
+/// A folder still listing a file that goes once its last holder closes it (Windows 145).
+fn not_empty(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(145)
+    }
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENOTEMPTY)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Removes a profile's folder for good, or fails: a browser still closing on it and files
+/// Windows holds a moment longer are waited out, never skipped.
+pub(crate) fn remove_profile_dir(dir: &Path, wait: Duration, remove: impl Fn(&Path) -> io::Result<()>) -> Result<()> {
+    if !wait_profile_released(dir, wait) {
+        return Err(anyhow!("the profile at {} is open in a running browser; stop its session first", dir.display()));
+    }
+    let until = std::time::Instant::now() + wait;
+    let mut pause = Duration::from_millis(100);
+    loop {
+        let mut held = None;
+        match remove(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if transient(&e) || not_empty(&e) => held = Some(e),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("could not delete the profile at {}", dir.display()))),
+        }
+        if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= until {
+            let msg = format!("could not delete the profile at {}; close what uses it and try again", dir.display());
+            return Err(match held {
+                Some(e) => anyhow::Error::new(e).context(msg),
+                None => anyhow!("{msg}: it is still there"),
+            });
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
 #[derive(Default)]
 struct LockInfo {
     pid: Option<i64>,
@@ -2195,5 +2310,210 @@ mod swap_tests {
         assert_eq!(rt.claimed_chromium_version("Android", true).as_deref(), Some("158.0.8127.42"));
         assert_eq!(rt.claimed_chromium_version("ChromeOS", false), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod profile_dir_tests {
+    //! #176: a profile is removed after its session, or the call fails; never a silent no-op.
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    pub(crate) struct Dir(pub(crate) PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            for e in walk_dirs(&self.0) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(e, fs::Permissions::from_mode(0o755));
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn walk_dirs(d: &Path) -> Vec<PathBuf> {
+        let mut out = vec![d.to_path_buf()];
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk_dirs(&e.path()));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn tmp() -> Dir {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("shardx-sdk-delete-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+
+    pub(crate) fn profile(root: &Path) -> PathBuf {
+        let d = root.join("a".repeat(32));
+        fs::create_dir_all(d.join("Default").join("Network")).unwrap();
+        fs::write(d.join("profile.json"), "{}").unwrap();
+        fs::write(d.join("Default").join("Network").join("Cookies"), "x").unwrap();
+        d
+    }
+
+    /// A remover that finds the folder held `times` times, then removes it.
+    fn held_for(times: u32, code: i32) -> (impl Fn(&Path) -> io::Result<()>, Arc<AtomicU32>) {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let rm = move |p: &Path| {
+            if c.fetch_add(1, Ordering::SeqCst) < times {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            fs::remove_dir_all(p)
+        };
+        (rm, calls)
+    }
+
+    // A sharing violation / EBUSY, and an error that is no hold (EIO; a code Windows does not retry).
+    const HELD: i32 = if cfg!(windows) { 32 } else { 16 };
+    const NOT_HELD: i32 = if cfg!(windows) { 1005 } else { 5 };
+
+    #[test]
+    fn files_held_for_a_moment_are_waited_for_then_the_profile_goes() {
+        let t = tmp();
+        let d = profile(&t.0);
+        let (rm, calls) = held_for(3, HELD);
+        remove_profile_dir(&d, Duration::from_secs(5), rm).unwrap();
+        assert!(!d.exists());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_folder_that_stays_held_fails_instead_of_passing_for_deleted() {
+        let t = tmp();
+        let d = profile(&t.0);
+        let (rm, _) = held_for(u32::MAX, HELD);
+        let e = remove_profile_dir(&d, Duration::from_millis(300), rm).unwrap_err();
+        assert!(format!("{e:#}").contains(&d.display().to_string()));
+        assert!(d.join("profile.json").exists());
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_hold_fails_at_once() {
+        let t = tmp();
+        let d = profile(&t.0);
+        let (rm, calls) = held_for(u32::MAX, NOT_HELD);
+        let at = std::time::Instant::now();
+        assert!(remove_profile_dir(&d, Duration::from_secs(5), rm).is_err());
+        assert!(at.elapsed() < Duration::from_secs(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_missing_folder_is_already_gone() {
+        let t = tmp();
+        remove_profile_dir(&t.0.join("nothing"), Duration::from_millis(100), |p| fs::remove_dir_all(p)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_file_that_will_not_go_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tmp();
+        let d = profile(&t.0);
+        fs::set_permissions(d.join("Default").join("Network"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(remove_profile_dir(&d, Duration::from_millis(300), |p| fs::remove_dir_all(p)).is_err());
+        assert!(d.exists());
+    }
+
+    /// A process that ends after `secs`, reaped as it does, as a browser not ours would be.
+    #[cfg(unix)]
+    pub(crate) fn sleeper(secs: f32) -> u32 {
+        let mut c = std::process::Command::new("sleep").arg(secs.to_string()).spawn().unwrap();
+        let pid = c.id();
+        std::thread::spawn(move || c.wait());
+        pid
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn this_host() -> String {
+        host()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn lock(d: &Path, name: &str, pid: u32) {
+        std::os::unix::fs::symlink(format!("{name}-{pid}"), d.join("SingletonLock")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_lock_on_this_computer_holds_the_profile() {
+        let t = tmp();
+        let d = profile(&t.0);
+        assert!(!profile_in_use(&d));
+        let pid = sleeper(0.5);
+        lock(&d, &host(), pid);
+        assert!(profile_in_use(&d));
+        assert!(wait_profile_released(&d, Duration::from_secs(5)));
+        assert!(!profile_in_use(&d));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_written_on_another_computer_is_not_read() {
+        let t = tmp();
+        let d = profile(&t.0);
+        lock(&d, &format!("not-{}", host()), std::process::id());
+        assert!(!profile_in_use(&d));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_still_closing_is_waited_for() {
+        let t = tmp();
+        let d = profile(&t.0);
+        lock(&d, &host(), sleeper(0.6));
+        let at = std::time::Instant::now();
+        remove_profile_dir(&d, Duration::from_secs(5), |p| fs::remove_dir_all(p)).unwrap();
+        assert!(!d.exists());
+        assert!(at.elapsed() > Duration::from_millis(300));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_browser_is_not_deleted_under() {
+        let t = tmp();
+        let d = profile(&t.0);
+        let mut c = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        lock(&d, &host(), c.id());
+        let e = remove_profile_dir(&d, Duration::from_millis(300), |p| fs::remove_dir_all(p));
+        let _ = c.kill();
+        let _ = c.wait();
+        assert!(format!("{:#}", e.unwrap_err()).contains("running browser"));
+        assert!(d.join("Default").join("Network").join("Cookies").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lockfile_held_without_sharing_holds_the_profile() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tmp();
+        let d = profile(&t.0);
+        // As Chromium's ProcessSingleton: write access, shared for reading, gone on close.
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .share_mode(1)
+            .custom_flags(0x0400_0000)
+            .open(d.join("lockfile"))
+            .unwrap();
+        assert!(profile_in_use(&d));
+        assert!(remove_profile_dir(&d, Duration::from_millis(300), |p| fs::remove_dir_all(p)).is_err());
+        drop(f);
+        assert!(!profile_in_use(&d));
+        remove_profile_dir(&d, Duration::from_secs(5), |p| fs::remove_dir_all(p)).unwrap();
+        assert!(!d.exists());
     }
 }

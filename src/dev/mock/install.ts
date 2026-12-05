@@ -33,7 +33,7 @@ type Callback = (payload: unknown) => void;
  *  must settle before the test advances the clock. Tag and folder writes land
  *  at once too: a reload right after one finds it, as in the app. */
 const FAST = new Set([
-  "process_list", "helper_profiles", "automation_run_status", "automation_fleet", "sync_status",
+  "process_list", "helper_profiles", "automation_runs", "automation_run_log", "sync_status",
   "plugin:event|listen", "plugin:event|unlisten", "plugin:event|emit", "clipboard_write", "clipboard_read",
   "tag_save", "tag_delete", "tag_assign", "tag_import", "folder_add", "folder_meta_set", "folder_import",
 ]);

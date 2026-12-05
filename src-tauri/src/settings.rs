@@ -24,6 +24,9 @@ pub struct Settings {
     /// #157: host[:port] of the STUN server the UDP test uses instead of Google's.
     #[serde(default)]
     pub stun_server: Option<String>,
+    /// TLS to an HTTP proxy that takes it: "ask" (none = ask), "tls" or "plain".
+    #[serde(default)]
+    pub proxy_tls: Option<String>,
     /// #154: the saved proxy the launcher reaches the Web Store through; none, it does not.
     #[serde(default)]
     pub store_proxy: Option<String>,
@@ -31,13 +34,17 @@ pub struct Settings {
     /// none, the button alone.
     #[serde(default)]
     pub change_ip_hotkey: Option<String>,
+    /// The shortcut that types the clipboard like "Human Type" in a profile's browser.
+    /// None, the host's usual one (`default_human_type_hotkey`); empty, no shortcut.
+    #[serde(default)]
+    pub human_type_hotkey: Option<String>,
     /// "fingerprint" (use the screen from the bound fingerprint) or
     /// "real" (let ShardX use the host's real screen).
     #[serde(default)]
     pub screen_resolution_mode: Option<String>,
-    /// Offer to fill fields a generated identity fits. Never applies to a
-    /// synchronised launch — input is already mirrored there.
-    #[serde(default = "default_true")]
+    /// Offer to fill fields a generated identity fits; off until turned on. Never
+    /// applies to a synchronised launch — input is already mirrored there.
+    #[serde(default)]
     pub helper_enabled: bool,
     /// Profile's camera is ShardX's rather than the machine's. On by default:
     /// the host's real camera contradicts the fingerprint and links profiles.
@@ -46,6 +53,9 @@ pub struct Settings {
     /// The profile's name in the address bar and the window title (#126).
     #[serde(default = "default_true")]
     pub show_profile_name: bool,
+    /// Windows start without the engine's own idle extras (`--shardx-lean`). Off by default.
+    #[serde(default)]
+    pub lean_windows: bool,
     /// Offer password protection for profiles (#127). Off by default.
     #[serde(default)]
     pub profile_passwords: bool,
@@ -84,6 +94,11 @@ fn default_true() -> bool {
     true
 }
 
+/// Ctrl+Shift+V, as other browsers' "type the clipboard"; Cmd+Shift+V on a Mac.
+pub fn default_human_type_hotkey() -> &'static str {
+    if cfg!(target_os = "macos") { "Cmd+Shift+V" } else { "Ctrl+Shift+V" }
+}
+
 fn default_theme() -> String {
     "dark".into()
 }
@@ -113,12 +128,15 @@ fn defaults() -> Settings {
         geo_custom_url: None,
         probe_host: None,
         stun_server: None,
+        proxy_tls: None,
         store_proxy: None,
         change_ip_hotkey: None,
+        human_type_hotkey: None,
         screen_resolution_mode: Some("fingerprint".into()),
-        helper_enabled: default_true(),
+        helper_enabled: false,
         camera_enabled: default_true(),
         show_profile_name: default_true(),
+        lean_windows: false,
         profile_passwords: false,
         helper_triggers: Vec::new(),
         minimize_to_tray: default_minimize_to_tray(),

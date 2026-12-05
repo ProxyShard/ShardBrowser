@@ -12,6 +12,8 @@
     "en:psUsage.tierStandard",
     "en:psUsage.tierUnmetered",
     "en:settings.analyticsHelp",
+    "en:settings.humanTypeKeyHelp",
+    "en:settings.humanTypeKeyTitle",
     "en:settings.trayHelp",
     "en:sidebar.apiNameOther",
     "en:sidebar.apiOnLabel"

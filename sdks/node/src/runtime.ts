@@ -14,9 +14,9 @@ import { randomBytes } from "node:crypto";
 import AdmZip from "adm-zip";
 
 export const PUB_BASE = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
-export const CHROMIUM_VERSION = "158.0.8127.36";
+export const CHROMIUM_VERSION = "158.0.8127.88";
 /** This SDK's own version, compared against the manifest's `min_sdk_version`. */
-export const SDK_VERSION = "2.1.7";
+export const SDK_VERSION = "2.1.8";
 // Version manifest (GitHub raw) — one tiny GET yields every archive's current
 // etag, so we never poll R2/S3 (no per-archive HEAD). Changed archives are then
 // pulled from PUB_BASE.
@@ -133,6 +133,8 @@ export class Runtime {
   get binaryPath(): string    { return join(this.root, ...this.spec.binarySubpath); }
   /** The Widevine CDM fetched from Google, copied into each profile at launch. */
   get widevineCacheDir(): string { return join(this.root, "widevine-cdm"); }
+  /** proxy_tls_sticky.json: the floor of the irreversible switch of the proxy TLS check. */
+  get proxyTlsStickyPath(): string { return join(this.root, "proxy_tls_sticky.json"); }
   get fingerprintsDir(): string {
     const d = join(this.root, "fingerprints");
     mkdirSync(d, { recursive: true });
@@ -900,6 +902,91 @@ export function pidAlive(pid: unknown): boolean {
   if (typeof pid !== "number" || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+// ---- a profile's folder (#176) ----
+// Read and removed the same way by the three SDKs and the launcher.
+
+/** How long a profile is waited for after its browser is asked to close: its last processes
+ *  ending, an antivirus reading a file Windows will not delete meanwhile. */
+export const PROFILE_RELEASE_WAIT_MS = 10_000;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** A browser holds `udd`, read as Chromium reads its lock: Windows keeps `lockfile` open
+ *  for reading only; elsewhere `SingletonLock` links to "<host>-<pid>" of a live process here. */
+export function profileInUse(udd: string): boolean {
+  if (osPlatform() === "win32") return lockfileHeld(join(udd, "lockfile"));
+  let target: string;
+  try { target = readlinkSync(join(udd, "SingletonLock")); } catch { return false; }
+  const at = target.lastIndexOf("-");
+  const pid = target.slice(at + 1);
+  // A lock another computer wrote names a pid that is not ours to look at.
+  if (at <= 0 || !/^\d+$/.test(pid) || target.slice(0, at) !== hostname()) return false;
+  return pidAlive(Number(pid));
+}
+
+/** An open that shares nothing (libuv's UV_FS_O_EXLOCK) fails with EBUSY while Chromium has it. */
+function lockfileHeld(path: string): boolean {
+  let fd: number;
+  try { fd = openSync(path, nodeFs.constants.O_RDONLY | 0x10000000); } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EBUSY";
+  }
+  closeSync(fd);
+  return false;
+}
+
+/** True once no browser holds `udd`; false if one still does after `waitMs`. */
+export async function waitProfileReleased(udd: string, waitMs: number): Promise<boolean> {
+  const until = Date.now() + waitMs;
+  for (let pause = 50; profileInUse(udd); pause = Math.min(pause * 2, 500)) {
+    if (Date.now() >= until) return false;
+    await new Promise((r) => setTimeout(r, pause));
+  }
+  return true;
+}
+
+function waitProfileReleasedSync(udd: string, waitMs: number): boolean {
+  const until = Date.now() + waitMs;
+  for (let pause = 50; profileInUse(udd); pause = Math.min(pause * 2, 500)) {
+    if (Date.now() >= until) return false;
+    sleepSync(pause);
+  }
+  return true;
+}
+
+/** Held for now, or a folder still listing a file that goes once its last holder closes it. */
+function heldForNow(e: NodeJS.ErrnoException): boolean {
+  return e.code === "EBUSY" || e.code === "ENOTEMPTY"
+    || (osPlatform() === "win32" && (e.code === "EPERM" || e.code === "EACCES"));
+}
+
+/** Removes a profile's folder for good, or throws: a browser still closing on it and files
+ *  Windows holds a moment longer are waited out, never skipped. */
+export function removeProfileDir(
+  dir: string,
+  waitMs = PROFILE_RELEASE_WAIT_MS,
+  rm: (p: string) => void = (p) => rmSync(p, { recursive: true, force: true }),
+): void {
+  if (!waitProfileReleasedSync(dir, waitMs)) {
+    throw new Error(`the profile at ${dir} is open in a running browser; stop its session first`);
+  }
+  const until = Date.now() + waitMs;
+  for (let pause = 100; ; pause = Math.min(pause * 2, 1000)) {
+    let err: NodeJS.ErrnoException | undefined;
+    try { rm(dir); } catch (e) {
+      err = e as NodeJS.ErrnoException;
+      if (!heldForNow(err)) throw new Error(`could not delete the profile at ${dir}: ${err.message}`, { cause: err });
+    }
+    if (!lexists(dir)) return;
+    if (Date.now() >= until) {
+      throw new Error(`could not delete the profile at ${dir}: ${err?.message ?? "it is still there"}; ` +
+        "close what uses it and try again", { cause: err });
+    }
+    sleepSync(pause);
   }
 }
 

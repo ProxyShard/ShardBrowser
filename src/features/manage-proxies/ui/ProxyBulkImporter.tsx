@@ -7,7 +7,7 @@ import { WindowedRows } from "../../../shared/ui/WindowedRows";
 import { toast } from "../../../shared/model/toast";
 import { useT } from "../../../shared/i18n";
 import type { ProxyEntry, BulkRowState } from "../../../entities/proxy";
-import { proxyBulkParse, proxyBulkSave, proxyFullTest, proxyStatus, sameProxy, useProxy } from "../../../entities/proxy";
+import { proxyBulkParse, proxyBulkSave, proxyFullTest, proxyStatus, sameProxy, SecureBadge, udpIpv6Only, useProxy } from "../../../entities/proxy";
 
 /// `onClose` gets the id of the proxy saved when it was the only one, for the
 /// page to open in Peek (or not, when the setup checklist opened the importer).
@@ -62,6 +62,8 @@ export function ProxyBulkImporter({ open, onClose }: { open: boolean; onClose: (
         status: proxyStatus(snap) === "ok" ? "ok" : "fail",
         tcp_ms: snap.tcp_ms,
         udp_ms: snap.udp_ms,
+        udp_ipv6_only: udpIpv6Only(snap),
+        secure: snap.tls_ms != null,
         country: snap.country_code || rowsRef.current[idx]?.country,
         entry: { ...entry, country: snap.country_code || entry.country },
       });
@@ -267,9 +269,12 @@ const ImportRow = memo(function ImportRow({ r, i, onToggle, onTest }: {
         {r.status === "ok" && (
           <>
             <Tooltip content={t("proxyBulkImporter.tcpTime", { ms: String(r.tcp_ms) })}><Badge color="success" size="small">{t("proxyBulkImporter.active")}</Badge></Tooltip>
-            {r.entry.kind === "socks5" && r.udp_ms != null && (
-              <Tooltip content={t("proxyBulkImporter.udpRelayWorks", { ms: r.udp_ms })}><Badge color="primary" size="small">UDP</Badge></Tooltip>
+            {r.udp_ms != null && (
+              r.udp_ipv6_only
+                ? <Tooltip content={t("proxyPeek.udpIpv6Hint")}><Badge color="primary" size="small">{t("proxyBulkImporter.udpIpv6")}</Badge></Tooltip>
+                : <Tooltip content={t("proxyBulkImporter.udpRelayWorks", { ms: r.udp_ms })}><Badge color="primary" size="small">UDP</Badge></Tooltip>
             )}
+            {r.secure && <SecureBadge />}
             {r.country && (
               <>
                 <CountryFlag cc={r.country} />

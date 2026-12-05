@@ -227,7 +227,8 @@ export function teamDoor(state: MockState, cmd: string, args: Record<string, unk
     case "automation_launch":
       return onProfile(args.profileId, "start", "cookies") ?? lease(args.profileId);
     // The CDP pass kept with a running profile, judged at each use (space/mod.rs cdp_pass).
-    case "automation_attach": case "automation_screencast": case "automation_call": case "automation_pick": {
+    case "automation_attach": case "automation_screencast": case "automation_call": case "automation_pick":
+    case "automation_tabs": case "automation_tab_activate": case "automation_tab_open": case "automation_tab_close": {
       const p = state.profiles[String(args.profileId)];
       return p && !may(state, "cookies", ofProfile(p)) ? forbidden("cookies", "profile") : null;
     }

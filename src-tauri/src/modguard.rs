@@ -58,10 +58,11 @@ pub fn check(
     };
 
     match kind {
-        "goto" => {
+        // A new tab's address is a navigation like any other; an empty one is a blank tab.
+        "goto" | "tab.open" => {
             let url = get("url");
             let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
-            if url.trim().eq_ignore_ascii_case("about:blank") {
+            if url.trim().eq_ignore_ascii_case("about:blank") || (kind == "tab.open" && url.trim().is_empty()) {
                 return Ok(());
             }
             if !ALLOWED_SCHEMES.contains(&scheme.as_str()) {
@@ -238,6 +239,23 @@ mod tests {
                 "{bad} should be refused"
             );
         }
+    }
+
+    #[test]
+    fn a_new_tab_is_held_to_the_same_schemes() {
+        let d = dir();
+        for ok in ["", "https://example.com", "about:blank"] {
+            assert!(check("m", "tab.open", &json!({ "url": ok }), &no_vars(), &d).is_ok(), "{ok:?}");
+        }
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "chrome://settings"] {
+            assert!(check("m", "tab.open", &json!({ "url": bad }), &no_vars(), &d).is_err(), "{bad}");
+        }
+        // Moving between tabs and closing one reach nothing new.
+        for kind in ["tab.switch", "tab.close", "tab.wait"] {
+            assert!(check("m", kind, &json!({ "url": "file:///x" }), &no_vars(), &d).is_ok(), "{kind}");
+        }
+        // An empty goto is still not a navigation anywhere allowed.
+        assert!(check("m", "goto", &json!({ "url": "" }), &no_vars(), &d).is_err());
     }
 
     #[test]

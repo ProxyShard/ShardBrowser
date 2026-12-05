@@ -11,6 +11,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+/// Told to the windows when what `helper_profiles` answers may have changed (no polling for it).
+pub const HELPER_CHANGED: &str = "helper-changed";
+
+fn helper_moved() {
+    crate::notify_event(HELPER_CHANGED, serde_json::Value::Null);
+}
+
 /// One connected browser.
 struct Member {
     id: u64,
@@ -253,8 +260,15 @@ impl Bus {
             if line.contains("\"helper\"") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     if let Some(h) = v.get("helper") {
-                        let mut st = self.state.lock().unwrap();
-                        st.helper.insert(hello.profile.clone(), h.clone());
+                        let moved = {
+                            let mut st = self.state.lock().unwrap();
+                            let was = st.helper.insert(hello.profile.clone(), h.clone());
+                            was.map(|w| Self::helper_key(&w)) != Some(Self::helper_key(h))
+                        };
+                        // A page that reflows reports the same kinds again: only a new offer is told.
+                        if moved {
+                            helper_moved();
+                        }
                     }
                     continue;
                 }
@@ -267,7 +281,7 @@ impl Bus {
         }
 
         // EOF: the browser closed or died. No heartbeats, no stale entries.
-        {
+        let offer_gone = {
             let mut st = self.state.lock().unwrap();
             if let Some(members) = st.groups.get_mut(&group) {
                 members.retain(|m| m.id != id);
@@ -277,9 +291,11 @@ impl Bus {
             }
             // The window is gone, so its offer goes with it; unless the browser is still here on
             // a newer connection, as after it greeted again for a new group.
-            if !st.groups.values().flatten().any(|m| m.profile == hello.profile) {
-                st.helper.remove(&hello.profile);
-            }
+            !st.groups.values().flatten().any(|m| m.profile == hello.profile)
+                && st.helper.remove(&hello.profile).is_some()
+        };
+        if offer_gone {
+            helper_moved();
         }
         writer.abort();
     }
@@ -437,9 +453,12 @@ impl Bus {
 
     /// The operator closed the panel. Remember what it was offering.
     pub fn helper_dismiss(&self, profile: &str) {
-        let mut st = self.state.lock().unwrap();
-        let key = st.helper.get(profile).map(Self::helper_key).unwrap_or_default();
-        st.helper_dismissed.insert(profile.to_string(), key);
+        {
+            let mut st = self.state.lock().unwrap();
+            let key = st.helper.get(profile).map(Self::helper_key).unwrap_or_default();
+            st.helper_dismissed.insert(profile.to_string(), key);
+        }
+        helper_moved();
     }
 
     /// Every profile with something fillable on screen. `triggers` narrows it to

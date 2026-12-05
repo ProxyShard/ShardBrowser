@@ -102,6 +102,10 @@ work whether or not a profile is running:
   under `needs`
 - `run_automation_project(id)`, `stop_automation_project(id)`,
   `automation_status(id)`, `list_automation_runs`
+- `list_automation_schedules`, `set_automation_schedule(id, schedule)` —
+  run a project once, every N minutes, daily or on chosen weekdays, in this
+  computer's local time; a time missed while the launcher was closed, or while
+  the previous run still goes, is skipped
 - `list_automation_modules`, `install_automation_module(path)`,
   `remove_automation_module(id)` — WebAssembly modules, each contributing
   blocks under the kind `module:<module id>:<block>`

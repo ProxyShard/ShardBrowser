@@ -2,6 +2,7 @@ import { Input, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
 import { useT } from "../../../shared/i18n";
 import { riskyLaunchArgs, type LaunchArgRisk } from "../../../shared/lib/launchArgs";
 import { SelectField } from "../../../shared/ui/SelectField";
+import { HOST_OS } from "../../../shared/lib/utils";
 import { SettingRow, SettingsGroup, type SettingsProps } from "../SettingRow";
 
 export function ProfileDefaultsSection({ s, setS, p, setP }: SettingsProps) {
@@ -33,7 +34,28 @@ export function ProfileDefaultsSection({ s, setS, p, setP }: SettingsProps) {
       <ProbeField id="geo-custom" field="geo_custom_url" kind="url" title={t("settings.geoCustomTitle")} help={t("settings.geoCustomHelp")} placeholder="https://ipinfo.io/json" s={s} setS={setS} />
       <ProbeField id="probe-host" field="probe_host" kind="host" title={t("settings.probeHostTitle")} help={t("settings.probeHostHelp")} placeholder="example.com:443" s={s} setS={setS} />
       <ProbeField id="stun-server" field="stun_server" kind="host" title={t("settings.stunServerTitle")} help={t("settings.stunServerHelp")} placeholder="stun.l.google.com:19302" s={s} setS={setS} />
+      <SettingRow
+        id="proxy-tls"
+        title={t("settings.proxyTlsTitle")}
+        help={t("settings.proxyTlsHelp")}
+        control={({ labelId, helpId }) => (
+          <div className="w-[240px]">
+            <SelectField
+              aria-labelledby={labelId}
+              aria-describedby={helpId}
+              value={s.proxy_tls ?? "ask"}
+              onChange={(v) => setS({ ...s, proxy_tls: v === "ask" ? null : (v as "tls" | "plain") })}
+              options={[
+                { value: "ask", label: t("settings.proxyTlsAsk") },
+                { value: "tls", label: t("settings.proxyTlsOn") },
+                { value: "plain", label: t("settings.proxyTlsOff") },
+              ]}
+            />
+          </div>
+        )}
+      />
       <ChangeIpKeyField s={s} setS={setS} />
+      <HumanTypeKeyField s={s} setS={setS} />
       <SettingRow
         id="screen"
         title={t("settings.screenModeLabel")}
@@ -68,6 +90,14 @@ export function ProfileDefaultsSection({ s, setS, p, setP }: SettingsProps) {
         help={t("settings.profileNameHelp")}
         control={({ labelId, helpId }) => (
           <Switch aria-labelledby={labelId} aria-describedby={helpId} checked={s.show_profile_name ?? true} onChange={(on) => setS({ ...s, show_profile_name: on })} />
+        )}
+      />
+      <SettingRow
+        id="lean-windows"
+        title={t("settings.leanWindowsLabel")}
+        help={t("settings.leanWindowsHelp")}
+        control={({ labelId, helpId }) => (
+          <Switch aria-labelledby={labelId} aria-describedby={helpId} checked={s.lean_windows ?? false} onChange={(on) => setS({ ...s, lean_windows: on })} />
         )}
       />
       {/* Off, no password can be set; profiles that have one keep it. */}
@@ -189,6 +219,43 @@ function ChangeIpKeyField({ s, setS }: Pick<SettingsProps, "s" | "setS">) {
               }
               const key = shortcutOf(e.nativeEvent);
               if (key) setS({ ...s, change_ip_hotkey: key });
+            }}
+          />
+        </div>
+      )}
+    />
+  );
+}
+
+/// Human Type from the keyboard: pressed in a text field, types the clipboard. Backspace clears it.
+function HumanTypeKeyField({ s, setS }: Pick<SettingsProps, "s" | "setS">) {
+  const t = useT();
+  const usual = HOST_OS === "macOS" ? "Cmd+Shift+V" : "Ctrl+Shift+V";
+  return (
+    <SettingRow
+      id="human-type-key"
+      title={t("settings.humanTypeKeyTitle")}
+      help={t("settings.humanTypeKeyHelp")}
+      control={({ labelId, helpId }) => (
+        <div className="w-[240px]">
+          <Input
+            aria-label={t("settings.humanTypeKeyTitle")}
+            aria-labelledby={labelId}
+            aria-describedby={helpId}
+            inputSize="xsmall"
+            className="mono"
+            readOnly
+            value={s.human_type_hotkey ?? usual}
+            placeholder={t("settings.changeIpKeyPlaceholder")}
+            onKeyDown={(e) => {
+              if (e.key === "Tab") return;
+              e.preventDefault();
+              if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+                setS({ ...s, human_type_hotkey: "" });
+                return;
+              }
+              const key = shortcutOf(e.nativeEvent);
+              if (key) setS({ ...s, human_type_hotkey: key === usual ? null : key });
             }}
           />
         </div>

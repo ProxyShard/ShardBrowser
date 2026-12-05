@@ -25,6 +25,15 @@ export type ProxyTestSnapshot = {
   tcp_ms: number | null;
   udp_ms: number | null;
   udp_error: string | null;
+  /** #179: what the relay carried; empty on results from before, which tried IPv4 only. */
+  udp_families?: ("ipv4" | "ipv6")[];
+  /** The check over TLS to the proxy (http, https) passed: its round trip. */
+  tls_ms?: number | null;
+  /** Why the TLS check failed; null when it passed or was not tried. */
+  tls_error?: string | null;
+  /** UDP by bind inside TLS, as `udp_ms` / `udp_families` without it. */
+  tls_udp_ms?: number | null;
+  tls_udp_families?: ("ipv4" | "ipv6")[];
   /** Why this snapshot has no location. */
   geo_error: string | null;
   provider: string;
@@ -36,6 +45,9 @@ export type BulkRowState = {
   status: "idle" | "testing" | "ok" | "fail";
   tcp_ms?: number | null;
   udp_ms?: number | null;
+  udp_ipv6_only?: boolean;
+  /** The TLS check passed. */
+  secure?: boolean;
   country?: string;
   error?: string;
 };

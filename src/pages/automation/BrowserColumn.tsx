@@ -1,7 +1,7 @@
 import { useScrollingFlag } from "../../shared/lib/useScrollingFlag";
 import { useId, useState, type ReactNode } from "react";
 import { Button, Card, IconButton, Input, TabPanel, Tabs, Tooltip, cn } from "@proxyshard/shardx-ui-kit";
-import { scriptRun, type RunState } from "../../entities/automation";
+import { scriptRun, type LogView, type RunSummary } from "../../entities/automation";
 import type { ProfileMeta } from "../../entities/profile/model/types";
 import { openElsewhere, profileRefusal, startRefusal } from "../../entities/profile";
 import { CloseIcon, PlayIcon } from "../../shared/icons";
@@ -26,7 +26,7 @@ function driveRefusal(t: ReturnType<typeof useT>, p: ProfileMeta): string | null
 }
 
 export function BrowserColumn({
-  profiles, target, onTarget, browser, recording, onRecording, tab, onTab, page, pageNote, requests, run, onClose,
+  profiles, target, onTarget, browser, recording, onRecording, tab, onTab, page, pageNote, requests, run, log, onClose,
 }: {
   profiles: ProfileMeta[];
   target: string | null;
@@ -41,7 +41,9 @@ export function BrowserColumn({
   /** A quiet line under the page: how to add a step, or what is going on. */
   pageNote: ReactNode;
   requests: ReactNode;
-  run: RunState | null;
+  run: RunSummary | null;
+  /** The run log's last lines, fetched while its tab is shown. */
+  log: LogView | null;
   /** Hides the column. */
   onClose: () => void;
 }) {
@@ -156,13 +158,14 @@ export function BrowserColumn({
         </div>
         <div hidden={tab !== "log"} className="flex min-h-0 flex-1 flex-col">
           <TabPanel tabsId={tabsId} value="log" className="flex min-h-0 flex-1 flex-col gap-2 p-2.5">
-            {run && run.log.length > 0 ? (
+            {run && run.log_total > 0 ? (
               <>
                 <p className="m-0 shrink-0 text-secondary text-text-soft-400 tabular-nums">
                   {t("projectEditor.runningCount", { n: running })}, {t("projectEditor.failedCount", { n: failed })}
                 </p>
-                <div {...logScroll} className="scrollbar-on-scroll min-h-0 flex-1 overflow-y-auto font-mono text-micro font-normal text-text-sub-600">
-                  {run.log.slice(-200).map((l, i) => <div key={i} className="wrap-anywhere">{l}</div>)}
+                {/* Rows keyed by line number: a new line lays out only itself. No scroll anchoring, so the view moves with the lines as before. */}
+                <div {...logScroll} className="scrollbar-on-scroll min-h-0 flex-1 overflow-y-auto font-mono text-micro font-normal text-text-sub-600 [overflow-anchor:none]">
+                  {log?.lines.map((l, i) => <div key={log.first + i} className="wrap-anywhere">{l}</div>)}
                 </div>
               </>
             ) : (

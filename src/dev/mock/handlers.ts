@@ -12,6 +12,7 @@ import { teamCreateRefusal, teamStartRefusal } from "./teamRights";
 import { syncHandlers, syncLease, syncTouched } from "./syncServer";
 import { alreadyInLibrary, extProfileClosed, extUpdateHandlers, importSame } from "./extUpdates";
 import { teamNew, teamSave } from "./teamProjects";
+import { previewNext, scheduleViews, stampSchedule } from "./schedules";
 import { openSessions, resendUnsent, sessionEnded } from "./teamSessions";
 import { intoTeamTrash, teamTrashHandlers } from "./teamTrash";
 import { launchCheck, lockHandlers, refuseLocked, saveStub, stubOf } from "./locks";
@@ -20,9 +21,10 @@ import { AUTOMATION_REFUSALS } from "../../shared/api/automationRefusals";
 import { NOT_IN_TEAM, profileFromFingerprint, settle, spaceStateOf, teamInUse, teamUnreachable, told } from "./spaces";
 import { SYNC_REFUSALS } from "../../entities/sync/model/types";
 import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
+import { PROXY_TLS_ASK } from "../../shared/api/proxyTls";
 import type { ProxyEntry, ProxyTestSnapshot } from "../../entities/proxy/model/types";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
-import type { Project, RunState, ModuleInfo } from "../../entities/automation/model/types";
+import type { Project, RunState, RunSummary, ModuleInfo, Schedule } from "../../entities/automation/model/types";
 import type { ProfileTemplate } from "../../entities/template/model/types";
 import { osOfPlatform, templateSettingsOf } from "../../entities/template/lib/settings";
 
@@ -131,6 +133,9 @@ function cloneProfile(src: StoredProfile, name: string): StoredProfile {
   return copy;
 }
 
+/** `window.__shardxMockProxyTls = true`: HTTP proxies pass the TLS check, and a start with one under "ask" asks. */
+const mockProxyTls = () => !!(window as { __shardxMockProxyTls?: boolean }).__shardxMockProxyTls;
+
 function testSnapshot(entry: ProxyEntry, previous?: ProxyTestSnapshot): ProxyTestSnapshot {
   const dead = !entry.host || entry.name.toLowerCase().includes("expired");
   const isShard = entry.kind === "socks5" && /proxyshard|shardx\./.test(entry.host);
@@ -151,6 +156,8 @@ function testSnapshot(entry: ProxyEntry, previous?: ProxyTestSnapshot): ProxyTes
     tcp_ms: dead ? null : base,
     udp_ms: dead ? null : isShard ? base + 14 : null,
     udp_error: dead ? null : isShard ? null : "SOCKS5 UDP ASSOCIATE refused",
+    tls_ms: !dead && entry.kind !== "socks5" && mockProxyTls() ? base + 9 : null,
+    tls_error: dead || entry.kind === "socks5" || mockProxyTls() ? null : "the proxy does not take TLS on this port",
     geo_error: dead ? "connect timed out after 8000 ms" : null,
     provider: "ip-api.com",
   };
@@ -200,6 +207,44 @@ function addProxies(entries: ProxyEntry[], ctx: Ctx): number {
 /** What each module was allowed to call, kept for the session. */
 const moduleGrants: Record<string, { modules: string[]; flows: string[] }> = {};
 const runs: Record<string, RunState> = {};
+
+/** What runner.rs counts beside each run: its number, the lines its tail dropped, its last line's time. */
+const runInfo = new WeakMap<RunState, { seq: number; dropped: number; lastAt: number }>();
+let runSeq = 0;
+const infoOf = (r: RunState) => {
+  let i = runInfo.get(r);
+  if (!i) { i = { seq: ++runSeq, dropped: 0, lastAt: r.started_at }; runInfo.set(r, i); }
+  return i;
+};
+/** As runner.rs `Run::log`: the tail keeps 2,000 lines, dropping 500 at a time. */
+function pushRunLog(r: RunState, line: string): void {
+  const i = infoOf(r);
+  r.log.push(line);
+  if (r.log.length > 2000) { r.log.splice(0, 500); i.dropped += 500; }
+  i.lastAt = Math.floor(Date.now() / 1000);
+}
+const summaryOf = (r: RunState): RunSummary => {
+  const { log, ...rest } = r;
+  const i = infoOf(r);
+  return { ...rest, seq: i.seq, log_total: i.dropped + log.length, last_at: i.lastAt };
+};
+/** runner.rs moves its rev on every change; here it moves when the summaries read differently. */
+let fleetRev = 0;
+let fleetSeen = "";
+
+/** Each live profile's tabs, as cdp.rs keeps them: opening order, one current. */
+type MockTab = { id: string; index: number; url: string; title: string; opener: string; active: boolean; seq: number; seen: boolean };
+const liveTabs: Record<string, MockTab[]> = {};
+const tabsOf = (profileId: unknown): MockTab[] => {
+  const id = String(profileId);
+  liveTabs[id] ??= [{ id: "tab-1", index: 1, url: "https://example.com/", title: "Example Domain", opener: "", active: true, seq: 1, seen: true }];
+  return liveTabs[id];
+};
+const tellTabs = (ctx: Ctx, profileId: unknown, method: string, params: unknown) => {
+  const tabs = tabsOf(profileId).map((t, i) => ({ ...t, index: i + 1 }));
+  liveTabs[String(profileId)] = tabs;
+  ctx.emit("automation:tabs", { profile_id: String(profileId), method, params, tabs });
+};
 const runTimers: Record<string, ReturnType<typeof setInterval>> = {};
 
 /** Steps that write a profile on this machine: a team's run refuses them (runner.rs, space/mod.rs PERSONAL_ONLY). */
@@ -236,11 +281,11 @@ function startRun(state: MockState, project: Project, ctx: Ctx): RunState {
       if (teamInUse(state) && WRITES_PROFILE.has(project.blocks[w.step - 1]?.kind ?? "")) {
         w.status = "failed";
         w.note = TEAM_REFUSALS.personalOnly;
-        run.log.push(`${new Date().toLocaleTimeString()} ${w.profile_name}: ${w.note}`);
+        pushRunLog(run, `${new Date().toLocaleTimeString()} ${w.profile_name}: ${w.note}`);
         stopProcess(state, w.profile_id);
         continue;
       }
-      run.log.push(`${new Date().toLocaleTimeString()} ${w.profile_name}: step ${w.step}/${w.steps_total} ${w.note}`);
+      pushRunLog(run, `${new Date().toLocaleTimeString()} ${w.profile_name}: step ${w.step}/${w.steps_total} ${w.note}`);
       if (w.step >= w.steps_total) {
         if (project.run.loops === 0 || w.pass < project.run.loops) { w.pass += 1; w.step = 0; }
         else { w.status = "done"; w.note = "finished"; stopProcess(state, w.profile_id); }
@@ -261,7 +306,7 @@ function stopRun(state: MockState, id: string): void {
   if (!run) return;
   run.running = false;
   for (const w of run.workers) { if (w.status !== "done") { w.status = "stopped"; w.note = "stopped by operator"; } stopProcess(state, w.profile_id); }
-  run.log.push(`${new Date().toLocaleTimeString()} run stopped`);
+  pushRunLog(run, `${new Date().toLocaleTimeString()} run stopped`);
   if (runTimers[id]) { clearInterval(runTimers[id]); delete runTimers[id]; }
 }
 
@@ -674,7 +719,7 @@ export const handlers: Record<string, Handler> = {
   },
   // The quit dialog's list: team and synced profiles open here (lib.rs team_sessions).
   team_sessions: (_a, { state }) => openSessions(state),
-  launch: async ({ profileId, password }, ctx) => {
+  launch: async ({ profileId, password, proxyTls }, ctx) => {
     // A team's start takes its lease from the server first (open.rs open_team).
     const offline = teamUnreachable(ctx.state);
     if (offline) throw offline;
@@ -689,6 +734,10 @@ export const handlers: Record<string, Handler> = {
     // As the backend: another device holds a synced profile's lease.
     const lease = syncLease(ctx.state, String(profileId));
     if (lease) throw SYNC_REFUSALS.leased(lease);
+    // An HTTP proxy that takes TLS too, under "ask", with no answer yet (launch.rs PROXY_TLS_ASK).
+    const bound = ctx.state.proxies.find((x) => x.id === profile(ctx.state, String(profileId))._meta.proxy_id);
+    if (mockProxyTls() && bound?.kind === "http" && !proxyTls && (ctx.state.settings.proxy_tls ?? "ask") === "ask") throw PROXY_TLS_ASK;
+    (((window as { __shardxMockTlsAnswers?: (string | null)[] }).__shardxMockTlsAnswers ??= [])).push(proxyTls ?? null);
     // What the engine starts with is read now, as the backend does: recorded for tests.
     const w = window as { __shardxMockLaunches?: { id: string; proxy_id: string | null }[]; __shardxMockStartPayloads?: { id: string; extensions: string[]; bookmarks: string[] }[] };
     const meta = profile(ctx.state, String(profileId))._meta;
@@ -1219,13 +1268,41 @@ export const handlers: Record<string, Handler> = {
     const p: Project = { id: `proj-${newId().slice(0, 6)}`, name: String(name || "Untitled"), notes: "", blocks: [], run: { threads: 1, loops: 1, hours: 0, profiles: [], start: "" }, rules: [], created_at: Math.floor(Date.now() / 1000), updated_at: Math.floor(Date.now() / 1000) };
     ctx.state.automation.push(teamNew(ctx.state, p)); ctx.save(); return p;
   },
-  automation_save: ({ project }, ctx) => { const team = teamSave(ctx.state, project as Project); if (team) { ctx.save(); return team; } const p = { ...(project as Project), updated_at: Math.floor(Date.now() / 1000) }; const i = ctx.state.automation.findIndex((x) => x.id === p.id); if (i >= 0) ctx.state.automation[i] = p; else ctx.state.automation.push(p); ctx.save(); return p; },
+  automation_save: ({ project: sent }, ctx) => { const project = stampSchedule(ctx.state, sent as Project); const team = teamSave(ctx.state, project); if (team) { ctx.save(); return team; } const p = { ...(project as Project), updated_at: Math.floor(Date.now() / 1000) }; const i = ctx.state.automation.findIndex((x) => x.id === p.id); if (i >= 0) ctx.state.automation[i] = p; else ctx.state.automation.push(p); ctx.save(); return p; },
   automation_delete: ({ id }, ctx) => { stopRun(ctx.state, id); const gone = ctx.state.automation.find((p) => p.id === id); if (gone && teamInUse(ctx.state)) intoTeamTrash(ctx, "automation", gone.id, gone.name, gone); ctx.state.automation = ctx.state.automation.filter((p) => p.id !== id); ctx.save(); return null; },
   automation_duplicate: ({ id }, ctx) => { const src = ctx.state.automation.find((p) => p.id === id); if (!src) throw `project ${id} not found`; const copy: Project = JSON.parse(JSON.stringify(src)); copy.id = `proj-${newId().slice(0, 6)}`; copy.name = `${src.name} copy`; copy.created_at = copy.updated_at = Math.floor(Date.now() / 1000); ctx.state.automation.push(teamNew(ctx.state, copy)); ctx.save(); return copy; },
   automation_attach: () => null,
   automation_detach: () => null,
   automation_attached: () => false,
   automation_screencast: () => null,
+  automation_tabs: ({ profileId }) => tabsOf(profileId),
+  automation_tab_activate: ({ profileId, targetId }, ctx) => {
+    const tabs = tabsOf(profileId);
+    if (!tabs.some((t) => t.id === targetId)) throw "that tab is no longer open";
+    for (const t of tabs) { t.active = t.id === targetId; if (t.active) t.seen = true; }
+    tellTabs(ctx, profileId, "Shardx.tabActivated", { targetId });
+    return null;
+  },
+  // `opener` is the mock's own: a tab the page opened, left for the view to follow.
+  automation_tab_open: ({ profileId, url, opener }, ctx) => {
+    const tabs = tabsOf(profileId);
+    const seq = Math.max(...tabs.map((t) => t.seq)) + 1;
+    const id = `tab-${seq}`;
+    const byPage = typeof opener === "string" && opener !== "";
+    if (!byPage) for (const t of tabs) t.active = false;
+    tabs.push({ id, index: tabs.length + 1, url: String(url ?? "about:blank"), title: "", opener: byPage ? opener : "", active: !byPage, seq, seen: !byPage });
+    tellTabs(ctx, profileId, "Target.targetCreated", { targetInfo: { targetId: id, type: "page", url: String(url ?? "about:blank"), openerId: byPage ? opener : undefined } });
+    return id;
+  },
+  automation_tab_close: ({ profileId, targetId }, ctx) => {
+    const tabs = tabsOf(profileId);
+    if (tabs.length < 2) throw "this is the browser's only tab, and closing it would close the browser";
+    const was = tabs.find((t) => t.id === targetId);
+    liveTabs[String(profileId)] = tabs.filter((t) => t.id !== targetId);
+    if (was?.active) liveTabs[String(profileId)][0].active = true;
+    tellTabs(ctx, profileId, "Target.targetDestroyed", { targetId });
+    return null;
+  },
   automation_call: ({ method }) => { if (method === "Traffic.list") return { rulesJson: "[]" }; if (method === "Traffic.mount") return { ruleSetId: `rs-${newId().slice(0, 4)}` }; if (method === "Script.run") return { result: "null" }; return {}; },
   automation_launch: async ({ profileId, restart }, ctx) => {
     const offline = teamUnreachable(ctx.state);
@@ -1246,9 +1323,23 @@ export const handlers: Record<string, Handler> = {
   automation_pick: ({ x, y }) => ({ selector: "button.primary", tag: "button", label: "Continue", x, y, tried: ["#submit (not found)", "text=Continue (2 matches)"] }),
   automation_run: ({ projectId }, ctx) => { const p = ctx.state.automation.find((x) => x.id === projectId); if (!p) throw `project ${projectId} not found`; if (p.blocks.length === 0) throw "the project has no steps"; startRun(ctx.state, p, ctx); ctx.save(); return null; },
   automation_run_stop: ({ projectId }, ctx) => { stopRun(ctx.state, projectId); ctx.save(); return null; },
-  automation_run_status: ({ projectId }) => runs[projectId] ?? null,
-  automation_fleet: () => Object.values(runs),
+  automation_runs: ({ since }) => {
+    const list = Object.values(runs).map(summaryOf);
+    const seen = JSON.stringify(list);
+    if (seen !== fleetSeen) { fleetSeen = seen; fleetRev++; }
+    return { rev: fleetRev, runs: since === fleetRev ? null : list };
+  },
+  automation_run_log: ({ projectId, seq, from, max }) => {
+    const r = runs[projectId];
+    if (!r) return null;
+    const i = infoOf(r);
+    const total = i.dropped + r.log.length;
+    const lo = Math.min(total, Math.max(seq === i.seq ? from : 0, i.dropped, total - max));
+    return { seq: i.seq, start: lo, total, lines: r.log.slice(lo - i.dropped) };
+  },
   automation_fleet_window: () => null,
+  automation_schedules: (_a, { state }) => scheduleViews(state),
+  automation_schedule_next: ({ schedule }) => previewNext(schedule as Schedule),
   automation_tls_fingerprints: () => ["chrome_152", "chrome_131", "chrome_120", "firefox_128", "safari_17"],
   automation_modules: (_a, { state }) => state.modules,
   automation_module_permissions: ({ id }) => ({ asks: { modules: [], flows: (window as { __shardxMockAsks?: { flows: string[] } }).__shardxMockAsks?.flows ?? ["*"], vars: ["rows", "sheet"], reason: `${id} needs to read the run variables it appends` }, granted: { decided_for: id, call_modules: moduleGrants[id]?.modules ?? [], call_flows: moduleGrants[id]?.flows ?? [] } }),

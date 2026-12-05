@@ -6,3 +6,6 @@ export * from "./model/palette";
 export * from "./lib/layout";
 export * from "./lib/runOrder";
 export * from "./lib/useFleet";
+export * from "./lib/runLog";
+export * from "./lib/schedule";
+export * from "./lib/useSchedules";

@@ -24,13 +24,13 @@ The SDK mirrors every pre-launch step the desktop launcher does:
   • screen strategy (cap to host on macOS, replace with host on Win/Linux)
   • resolve `"auto"` sentinels for timezone / navigator.language /
     geolocation through a live geo lookup over the bound proxy
-  • SOCKS5 UDP_ASSOCIATE probe → QUIC + WebRTC policy
+  • UDP probe (SOCKS5 UDP_ASSOCIATE, HTTP bound UDP) → QUIC + WebRTC policy
+  • TLS check of an HTTP proxy (same port, ShardX roots) → `https://` to the engine
 """
 from __future__ import annotations
 
 import json
 import random
-import shutil
 import uuid
 from typing import Optional, Union
 
@@ -40,6 +40,7 @@ from patchright.async_api import Browser as PatchrightBrowser, async_playwright
 
 from .auto_resolve import has_auto_fields, resolve_auto_fields
 from .browser import Browser, BrowserSession
+from .engine_caps import checks_proxy_roots
 from .geo import GeoInfo, geo_check_via
 from .motion import Motion
 from .host import (
@@ -49,9 +50,15 @@ from .host import (
     host_screen_size,
 )
 from .profile import FingerprintLibrary, Profile
-from .proxy import ParsedProxy, parse_proxy, probe_udp
-from .randomize import randomize_hardware, randomize_platform_version, settle_platform_version
-from .runtime import RUNTIME_DIR, Runtime, apply_engine_version
+from .proxy import (ParsedProxy, TlsReach, UdpReach, parse_proxy, probe_proxy, probe_tls, probe_udp,
+                    probe_udp_reach)
+from .randomize import (
+    randomize_device_claims,
+    randomize_hardware,
+    randomize_platform_version,
+    settle_platform_version,
+)
+from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, remove_profile_dir
 from .screen import apply_screen_strategy, default_mode_for
 
 
@@ -128,6 +135,7 @@ class ShardX:
         # Seed hardware by the new id so the pick is stable across reopens.
         randomize_hardware(config, profile_id=pid)
         randomize_platform_version(config)
+        randomize_device_claims(config)
         if refresh_rate is not None:
             if not 24 <= refresh_rate <= 480:
                 raise ValueError(f"refresh_rate must be 24..480, got {refresh_rate}")
@@ -160,10 +168,11 @@ class ShardX:
         return sorted(p.name for p in root.iterdir() if (p / "profile.json").exists())
 
     def delete_profile(self, id: str) -> None:
-        """Delete a saved profile and all its state (cookies, cache, …)."""
-        d = self.runtime.profiles_root / id
-        if d.exists():
-            shutil.rmtree(d, ignore_errors=True)
+        """Delete a saved profile and all its state (cookies, cache, …). Waits a
+        few seconds for a browser still closing on it; raises if it stays."""
+        if not id or id in (".", "..") or "/" in id or "\\" in id:
+            raise ValueError(f"invalid profile id {id!r}")
+        remove_profile_dir(self.runtime.profiles_root / id)
 
     def _profile_json_path(self, id: str):
         return self.runtime.profiles_root / id / "profile.json"
@@ -187,9 +196,10 @@ class ShardX:
             randomize: when True, freshly randomise `hardware_concurrency`,
                 `device_memory` and `platform_version` before launch. Leave it
                 off for a saved profile or its frozen fingerprint will drift.
-            proxy, cdp, headless, webrtc, webrtc_public_ip, quic, screen_mode,
-            extra_args, env, probe_timeout, hide_profile_name: passed to
-            `Browser.launch` — see its docstring.
+            proxy, cdp, headless (True, False or "light"), lean, webrtc,
+            webrtc_public_ip, quic, proxy_tls, screen_mode, extra_args, env,
+            probe_timeout, hide_profile_name: passed to `Browser.launch` —
+            see its docstring.
         """
         if isinstance(profile, dict):
             profile = Profile(profile)
@@ -231,40 +241,66 @@ class ShardX:
             bsess.stop()
             raise RuntimeError("CDP endpoint unavailable — engine failed to expose remote-debugging port")
 
-        async with async_playwright() as pw:
-            browser: PatchrightBrowser = await pw.chromium.connect_over_cdp(bsess.cdp_url)
-            browser._shardx = bsess  # type: ignore[attr-defined]
-            try:
-                yield browser
-            finally:
+        try:
+            async with async_playwright() as pw:
+                browser: PatchrightBrowser = await pw.chromium.connect_over_cdp(bsess.cdp_url)
+                browser._shardx = bsess  # type: ignore[attr-defined]
                 try:
-                    await browser.close()
-                except Exception:
-                    pass
-                bsess.stop()
+                    yield browser
+                finally:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+        finally:
+            # Also when attaching failed: a browser left running keeps the profile.
+            bsess.stop()
 
-    def check_proxy(self, proxy_url: str) -> dict:
+    def check_proxy(self, proxy_url: str, proxy_tls: Optional[bool] = None) -> dict:
         """Validate a proxy URL before binding it to a profile.
 
         Returns a dict with the same fields the launcher uses to decide
-        QUIC / WebRTC policy:
+        QUIC / WebRTC policy and TLS to the proxy:
 
             {
               "udp_ms":              float | None,
+              "udp_families":        ["ipv4", "ipv6"],  # what the relay carried (#179)
+              "udp_error":           str | None,        # why no UDP came back
+              "udp_public_address":  str | None,        # HTTP bind: the tunnel's outside ip:port
+              "tls":                 bool,              # TLS on the proxy's port passed (HTTP proxies)
+              "tls_trust":           "shardx" | "public" | None,
+              "tls_error":           str | None,        # why TLS is not usable
               "geo":                 GeoInfo,
+              "would_use_tls":       bool,              # launch with the same `proxy_tls` sends https://
               "would_enable_quic":   bool,
               "would_set_webrtc":    "auto" | "tcp_only",
             }
+
+        SOCKS5 is asked by UDP_ASSOCIATE, an HTTP proxy by bound UDP, with and
+        without TLS side by side; the udp_* fields are of the way the launch
+        would go (inside TLS when would_use_tls). QUIC goes on when either family
+        works; WebRTC through the relay needs IPv4, so an IPv6-only relay leaves
+        it TCP-only.
         """
         parsed = parse_proxy(proxy_url)
-        udp_ms = probe_udp(parsed) if parsed.is_socks5 else None
-        geo = geo_check_via(parsed)
-        udp_ok = udp_ms is not None
+        sticky = self.runtime.proxy_tls_sticky_path
+        # TLS only for an engine that checks the ShardX proxy roots (an installed one; none counts as older).
+        reach, use_tls, tls = probe_proxy(parsed, proxy_tls, 6.0, sticky, both=True,
+                                          engine_tls=checks_proxy_roots(self.runtime.binary_path))
+        # The geo request goes the way the launch would: over TLS to the proxy when it would.
+        geo = geo_check_via(parsed.via_tls(sticky) if use_tls else parsed)
         return {
-            "udp_ms": udp_ms,
+            "udp_ms": reach.ms,
+            "udp_families": reach.families,
+            "udp_error": reach.error,
+            "udp_public_address": reach.public_address,
+            "tls": bool(tls and tls.ok),
+            "tls_trust": tls.trust if tls else None,
+            "tls_error": tls.error if tls else None,
             "geo": geo,
-            "would_enable_quic": udp_ok,
-            "would_set_webrtc": "auto" if udp_ok else "tcp_only",
+            "would_use_tls": use_tls,
+            "would_enable_quic": reach.quic,
+            "would_set_webrtc": "auto" if reach.webrtc else "tcp_only",
         }
 
 
@@ -273,12 +309,14 @@ __all__ = [
     "Runtime", "RUNTIME_DIR", "apply_engine_version",
     "Profile", "FingerprintLibrary",
     "Browser", "BrowserSession",
-    "randomize_hardware", "randomize_platform_version", "settle_platform_version",
-    "ParsedProxy", "parse_proxy", "probe_udp",
+    "randomize_device_claims", "randomize_hardware", "randomize_platform_version", "settle_platform_version",
+    "ParsedProxy", "UdpReach", "TlsReach", "parse_proxy", "probe_udp", "probe_udp_reach", "probe_tls",
+    "probe_proxy",
     "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size",
     "apply_screen_strategy", "default_mode_for",
     "GeoInfo", "geo_check_via",
     "has_auto_fields", "resolve_auto_fields",
     "Motion",
+    "checks_proxy_roots",
 ]
-__version__ = "2.1.7"
+__version__ = "2.1.8"

@@ -7,6 +7,7 @@
 // counts filtered to [host_cores-4, host_cores+2], device_memory floored
 // by core count and ceilinged by hostRamBucketGb().
 import { hostLogicalCores, hostRamBucketGb } from "./host.js";
+import { configClaimsMobile } from "./profile.js";
 
 // Chrome writes major.minor.patch, never two parts. Current releases as of
 // 2026-11 (support.apple.com/100100); Sonoma ends at 14.8.9.
@@ -217,4 +218,53 @@ export function randomizeHardware(cfg: Record<string, unknown>, profileId?: stri
   const nav = (cfg["navigator"] ??= {}) as Record<string, unknown>;
   nav["hardware_concurrency"] = cores;
   nav["device_memory"] = mem;
+}
+
+/** Weighted pick: `table` is [value, weight] with weights summing to 100. */
+function pickWeighted<T>(table: Array<[T, number]>): T {
+  const roll = Math.random() * 100;
+  let acc = 0;
+  for (const [v, w] of table) {
+    acc += w;
+    if (roll < acc) return v;
+  }
+  return table[table.length - 1][0];
+}
+
+/**
+ * Audio rate, uvpa and rtt for a NEW desktop profile, by the claimed OS.
+ * Mirrors `randomize_device_claims` in src-tauri/src/lib.rs (#217). A phone
+ * keeps its template's values.
+ */
+export function randomizeDeviceClaims(cfg: Record<string, unknown>): void {
+  if (configClaimsMobile(cfg)) return;
+  const plat = platformOf(cfg);
+  const webgl = (cfg["webgl"] ?? {}) as Record<string, unknown>;
+  const renderer = String(webgl["unmasked_renderer"] ?? webgl["renderer"] ?? "");
+  // Rate of the default output device; uvpa = Windows Hello / Touch ID or iCloud Keychain, none on Linux.
+  let rate: Array<[number, number]>;
+  let uvpa: Array<[boolean, number]>;
+  if (plat === "Windows") {
+    rate = [[48000, 76], [44100, 24]]; uvpa = [[true, 90], [false, 10]];
+  } else if (plat === "macOS" && renderer.includes("Apple")) {
+    rate = [[48000, 60], [44100, 40]]; uvpa = [[true, 98], [false, 2]];
+  } else if (plat === "macOS") {
+    rate = [[44100, 75], [48000, 25]]; uvpa = [[true, 98], [false, 2]];
+  } else if (plat === "Linux") {
+    rate = [[48000, 80], [44100, 20]]; uvpa = [[false, 100]];
+  } else {
+    return;
+  }
+  const obj = (k: string): Record<string, unknown> => {
+    const v = cfg[k];
+    if (!v || typeof v !== "object" || Array.isArray(v)) cfg[k] = {};
+    return cfg[k] as Record<string, unknown>;
+  };
+  obj("audio")["sample_rate"] = pickWeighted(rate);
+  obj("webauthn")["uvpa"] = pickWeighted(uvpa);
+  // Chrome rounds rtt to 50 ms; broadband reads 50-150.
+  const conn = cfg["connection"];
+  if (conn && typeof conn === "object" && !Array.isArray(conn)) {
+    (conn as Record<string, unknown>)["rtt_msec"] = pickWeighted([[50, 45], [100, 40], [150, 15]]);
+  }
 }

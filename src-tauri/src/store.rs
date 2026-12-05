@@ -154,6 +154,11 @@ pub fn settings_path() -> Result<PathBuf> {
     Ok(config_root()?.join("settings.json"))
 }
 
+/// The proxy TLS one-way switch: `{"primary_distrusted", "min_generation"}`, only ever raised.
+pub fn proxy_tls_sticky_path() -> Result<PathBuf> {
+    Ok(config_root()?.join("proxy_tls_sticky.json"))
+}
+
 /// Folder-scoped bookmarks, merged into each profile's Bookmarks on launch.
 pub fn bookmarks_path() -> Result<PathBuf> {
     Ok(config_root()?.join("bookmarks.json"))

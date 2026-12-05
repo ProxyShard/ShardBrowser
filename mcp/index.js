@@ -339,7 +339,7 @@ server.tool(
 
 server.tool(
   "edit_profile",
-  "Edit a profile. Only provided fields change; `fingerprint` replaces it verbatim; folder:'' unfiles; proxy_id:'' unbinds; color:'' goes back to the name-derived one; `extensions` replaces the whole list; `tags` (ids or names from list_tags) replaces the profile's tags.",
+  "Edit a profile. Only provided fields change; `fingerprint` replaces it verbatim, except that a window larger than its screen's avail area is shrunk to fit and a changed navigator.language moves an unchanged icu_locale along; folder:'' unfiles; proxy_id:'' unbinds; color:'' goes back to the name-derived one; `extensions` replaces the whole list; `tags` (ids or names from list_tags) replaces the profile's tags.",
   {
     id: z.string(),
     name: z.string().optional(),
@@ -366,10 +366,10 @@ server.tool(
 
 server.tool(
   "start_profile",
-  "Launch a profile with CDP. Returns { pid, cdp:{ web_socket_debugger_url, http_url } }. The call waits up to 30s for the endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window. A password-protected profile needs its password.",
-  { id: z.string(), headless: z.boolean().optional(), password: z.string().optional() },
-  async ({ id, headless, password }) =>
-    text(await api(`/profiles/${id}/start`, { method: "POST", body: { headless: !!headless, password } })),
+  "Launch a profile with CDP. Returns { pid, cdp:{ web_socket_debugger_url, http_url } }. The call waits up to 30s for the endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window, or \"light\" for headless in one process (about half the memory; a page crash closes the browser). lean starts a window without the browser's idle pages. A password-protected profile needs its password.",
+  { id: z.string(), headless: z.union([z.boolean(), z.literal("light")]).optional(), lean: z.boolean().optional(), password: z.string().optional() },
+  async ({ id, headless, lean, password }) =>
+    text(await api(`/profiles/${id}/start`, { method: "POST", body: { headless: headless === "light" ? "light" : !!headless, lean, password } })),
 );
 
 server.tool(
@@ -386,7 +386,7 @@ server.tool(
 
 server.tool(
   "list_running",
-  "List running profiles with pid and CDP endpoint.",
+  "List running profiles with pid and CDP endpoint. Browsers left open in another space come last, marked elsewhere: true, without CDP; stop_profile still stops them.",
   {},
   async () => text(await api("/running")),
 );
@@ -634,7 +634,7 @@ server.tool(
 
 server.tool(
   "save_automation_project",
-  "Replace a project whole — send it back the way get_automation_project returned it, with `blocks` and `run` edited. The id in the path wins.",
+  "Replace a project whole — send it back the way get_automation_project returned it, with `blocks` and `run` edited. The id in the path wins. Steps drive the current tab; `tab.open` {url}, `tab.switch` {index|url|title}, `tab.wait` {url, timeout} and `tab.close` {index|url|title} move between tabs, and `newTab: \"follow\"` on `click`, `doubleClick` or `touch.tap` goes on in the tab the click opens.",
   { id: z.string(), project: z.any() },
   async ({ id, project }) =>
     text(await api(`/automation/projects/${id}`, { method: "PUT", body: project })),
@@ -693,9 +693,36 @@ server.tool(
 
 server.tool(
   "list_automation_runs",
-  "Every automation run going right now.",
+  "Every automation run going right now. `trigger` says whether Run (or this API) or the project's schedule started it.",
   {},
   async () => text(await api("/automation/runs")),
+);
+
+server.tool(
+  "list_automation_schedules",
+  "Every project that has a schedule: whether it runs on this computer, its next run (unix seconds) and what happened to its last scheduled run (finished, failed, stopped, skipped because the previous run was still going, missed while the computer slept, refused). A schedule runs only while the launcher is open in that space on the computer it names; a missed time is skipped, never caught up.",
+  {},
+  async () => text(await api("/automation/schedules")),
+);
+
+server.tool(
+  "set_automation_schedule",
+  "Set or clear (schedule: null) a project's schedule, in this computer's local time. kind \"once\" takes `at` (\"YYYY-MM-DDTHH:MM\"), \"interval\" takes `every_minutes`, \"daily\" takes `times` ([\"09:00\", \"18:30\"]), \"weekly\" takes `times` and `days` (1 Monday to 7 Sunday). Saving moves the schedule to this computer.",
+  {
+    id: z.string(),
+    schedule: z
+      .object({
+        enabled: z.boolean(),
+        kind: z.enum(["once", "interval", "daily", "weekly"]),
+        at: z.string().optional(),
+        every_minutes: z.number().int().optional(),
+        times: z.array(z.string()).optional(),
+        days: z.array(z.number().int()).optional(),
+      })
+      .nullable(),
+  },
+  async ({ id, schedule }) =>
+    text(await api(`/automation/projects/${id}/schedule`, { method: "PUT", body: schedule })),
 );
 
 server.tool(

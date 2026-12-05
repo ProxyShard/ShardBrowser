@@ -232,6 +232,7 @@ impl Tracker {
                 pid: e.pid,
                 cdp: e.cdp.clone(),
                 uptime_ms: e.started_at.elapsed().as_millis() as u64,
+                elsewhere: false,
             })
             .collect()
     }
@@ -632,6 +633,9 @@ pub struct RunningProfile {
     /// Milliseconds since the engine was spawned; frontend formats as
     /// "1h 23m" / "12m 30s" / "45s".
     pub uptime_ms: u64,
+    /// Started by this launcher in a space other than the one in use (#178).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 #[cfg(test)]

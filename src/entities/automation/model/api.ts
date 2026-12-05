@@ -1,11 +1,15 @@
 import { invoke } from "../../../shared/api/invoke";
 import type {
+  BrowserTabInfo,
   Bundle,
   DisplayInfo,
+  Fleet,
+  LogSlice,
   ModuleInfo,
   Picked,
   Project,
-  RunState,
+  Schedule,
+  ScheduleView,
   TrafficAction,
   TrafficRule,
 } from "./types";
@@ -44,16 +48,35 @@ export const automationLaunch = (profileId: string, restart = false) =>
 export const automationPick = (profileId: string, x: number, y: number) =>
   invoke<Picked>("automation_pick", { profileId, x, y });
 
+// ---- Tabs of the live profile ----
+
+export const automationTabs = (profileId: string) =>
+  invoke<BrowserTabInfo[]>("automation_tabs", { profileId });
+/** The live view and the steps move to this tab; the one left keeps its page. */
+export const automationTabActivate = (profileId: string, targetId: string) =>
+  invoke("automation_tab_activate", { profileId, targetId });
+export const automationTabOpen = (profileId: string, url?: string) =>
+  invoke<string>("automation_tab_open", url ? { profileId, url } : { profileId });
+/** Closing the current tab goes back to the one current before it. */
+export const automationTabClose = (profileId: string, targetId: string) =>
+  invoke("automation_tab_close", { profileId, targetId });
+
 // ---- Runs ----
 
 export const automationRun = (projectId: string) =>
   invoke("automation_run", { projectId });
 export const automationRunStop = (projectId: string) =>
   invoke("automation_run_stop", { projectId });
-export const automationRunStatus = (projectId: string) =>
-  invoke<RunState | null>("automation_run_status", { projectId });
-export const automationFleet = () => invoke<RunState[]>("automation_fleet");
+/** Every run without its log; only the rev while `since` is still current. */
+export const automationRuns = (since?: number) => invoke<Fleet>("automation_runs", since === undefined ? {} : { since });
+/** A run's log from line `from` on, at most the last `max` lines; from its start when `seq` is another run's. */
+export const automationRunLog = (projectId: string, seq: number, from: number, max: number) =>
+  invoke<LogSlice | null>("automation_run_log", { projectId, seq, from, max });
 export const automationFleetWindow = () => invoke("automation_fleet_window");
+/** Each scheduled project of the space in use: where it fires, its next run, its last scheduled one. */
+export const automationSchedules = () => invoke<ScheduleView[]>("automation_schedules");
+/** When a schedule not saved yet would first run, as if saved now (unix seconds), or null. */
+export const automationScheduleNext = (schedule: Schedule) => invoke<number | null>("automation_schedule_next", { schedule });
 
 // ---- Modules, export, display ----
 

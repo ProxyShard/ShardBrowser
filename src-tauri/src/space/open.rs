@@ -180,6 +180,9 @@ struct State {
     browser: Option<crate::process::Spawned>,
     /// Its reaper, which holds the browser's job too (Windows).
     reaper: Option<super::reap::Reaper>,
+    /// Opened only to read or write its cookies: a close with nothing sent is
+    /// not a lost session, and is not told as one.
+    quiet: bool,
 }
 
 fn open_now() -> MutexGuard<'static, Vec<Arc<Session>>> {
@@ -377,6 +380,78 @@ pub async fn upload_own(team: &str, id: &str, name: &str, udd: PathBuf, base: u6
     session.take_lease().await?;
     session.state().base = Some(base);
     Ok(hand.finish().await)
+}
+
+/// A team profile's cookies, read without its browser (#173). Needs Start and
+/// Cookies on the server's row now. Open here: read from its copy. Otherwise
+/// read from the session the server holds, under its lease, and nothing is sent
+/// back; open on another device, the lease is refused with that device's name.
+pub async fn export_cookies(team: &str, id: &str) -> Result<Vec<super::local::cookies::Cookie>> {
+    passes(team, id, true).await?;
+    if let Some(open) = find(&Home::team(team), id) {
+        let udd = open.udd();
+        return tokio::task::spawn_blocking(move || super::local::cookies::export(&udd)).await?;
+    }
+    let hand = without_browser(team, id).await?;
+    let Some(s) = hand.session() else { bail!("the profile is not open") };
+    let udd = s.udd();
+    let got = tokio::task::spawn_blocking(move || super::local::cookies::export(&udd)).await?;
+    s.ask(End::Discard);
+    hand.finish().await;
+    got
+}
+
+/// Cookies merged into a team profile that is not running (#173): under its
+/// lease, into the session the server holds, sent back as a new revision.
+pub async fn import_cookies(team: &str, id: &str, jar: Vec<super::local::cookies::Cookie>) -> Result<usize> {
+    passes(team, id, true).await?;
+    if find(&Home::team(team), id).is_some() {
+        return Err(CmdError::Refused {
+            status: 409,
+            code: "running".into(),
+            message: "stop the profile before importing cookies".into(),
+        }
+        .into());
+    }
+    let hand = without_browser(team, id).await?;
+    let Some(s) = hand.session() else { bail!("the profile is not open") };
+    let udd = s.udd();
+    let imported = tokio::task::spawn_blocking(move || super::local::cookies::import(&udd, &jar)).await?;
+    let n = match imported {
+        Ok(n) => n,
+        Err(e) => {
+            s.ask(End::Discard);
+            hand.finish().await;
+            return Err(e);
+        }
+    };
+    match hand.finish().await {
+        Outcome::Saved(_) => Ok(n),
+        Outcome::Unsent(why) => Err(CmdError::Offline(format!(
+            "{why}; the imported cookies are kept on this computer and sent when the launcher starts next"
+        ))
+        .into()),
+        Outcome::Stale => Err(CmdError::Stale { what: "profile", now: None, had: None }.into()),
+        Outcome::NotSaved(why) => bail!("the cookies were not saved to the team: {why}"),
+        Outcome::Discarded | Outcome::Kept => bail!("the cookies were not saved to the team"),
+    }
+}
+
+/// The team profile's session here, leased and unpacked, with no browser.
+async fn without_browser(team: &str, id: &str) -> Result<Handoff> {
+    let stored = cache::profile_detail(team, id).await?;
+    let session = match Session::claim(Home::team(team), id, &remote::name_of(&stored), false, None) {
+        Ok(s) => s,
+        Err(e) if e.to_string() == BUSY => {
+            return Err(CmdError::Refused { status: 409, code: "busy".into(), message: BUSY.into() }.into())
+        }
+        Err(e) => return Err(e),
+    };
+    session.state().quiet = true;
+    let hand = Handoff(Some(session.clone()));
+    let front = session.begin().await?;
+    session.unpack(front.size).await?;
+    Ok(hand)
 }
 
 /// Synced personal profiles open here (all, or the one `only`) stop syncing:
@@ -1004,6 +1079,9 @@ impl Session {
         tests::record(&self.id, outcome.clone());
         // Sync says what became of a personal profile's session.
         if self.own.is_some() {
+            return;
+        }
+        if self.state().quiet && *outcome == Outcome::Discarded {
             return;
         }
         let (word, warning) = match outcome {

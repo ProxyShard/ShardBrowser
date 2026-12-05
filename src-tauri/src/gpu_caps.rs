@@ -91,17 +91,20 @@ fn cache_path() -> Result<std::path::PathBuf> {
         .join("host-gl-caps.json"))
 }
 
-/// The cache file. Format 2 is the first written by a probe that tells "no
-/// WebGPU" (kept) from "could not ask" (null); older records are asked again.
+/// The cache file. Format 3 is the first that cannot hold a failed adapter
+/// request as "no WebGPU" (#174); older records are asked again.
 #[derive(Serialize, Deserialize)]
 struct Disk {
     #[serde(default)]
     format: u32,
+    /// runtime::engine_build() of the engine that answered.
+    #[serde(default)]
+    engine_build: String,
     #[serde(flatten)]
     caps: HostGlCaps,
 }
 
-const DISK_FORMAT: u32 = 2;
+const DISK_FORMAT: u32 = 3;
 
 /// Whether an answer is kept for later runs. A machine without WebGPU is an
 /// answer; no WebGL, an unasked WebGPU or another engine build is not.
@@ -109,13 +112,14 @@ fn worth_keeping(caps: &HostGlCaps, engine: &str) -> bool {
     !caps.webgl1.is_empty() && caps.webgpu.is_some() && caps.engine_version == engine
 }
 
-fn read_disk(text: &str, engine: &str) -> Option<HostGlCaps> {
+fn read_disk(text: &str, engine: &str, build: &str) -> Option<HostGlCaps> {
     let disk: Disk = serde_json::from_str(text).ok()?;
-    (disk.format == DISK_FORMAT && worth_keeping(&disk.caps, engine)).then_some(disk.caps)
+    (disk.format == DISK_FORMAT && disk.engine_build == build && worth_keeping(&disk.caps, engine))
+        .then_some(disk.caps)
 }
 
-fn cached_for(engine: &str) -> Option<HostGlCaps> {
-    read_disk(&std::fs::read_to_string(cache_path().ok()?).ok()?, engine)
+fn cached_for(engine: &str, build: &str) -> Option<HostGlCaps> {
+    read_disk(&std::fs::read_to_string(cache_path().ok()?).ok()?, engine, build)
 }
 
 /// The JS the probe runs. Kept here rather than in a file so there is nothing
@@ -133,14 +137,16 @@ const PROBE_JS: &str = r#"(async () => {
     const d = g.getExtension('WEBGL_debug_renderer_info');
     return d ? String(g.getParameter(d.UNMASKED_VENDOR_WEBGL)) : '';
   };
-  // No API or no adapter is an empty list: a real answer. A request that
-  // throws or hangs is null: not asked, so not recorded as "no WebGPU".
-  let webgpu = [];
+  // No API or no adapter is an empty list, a real answer; a throw, a hang or a
+  // page off a secure context (no navigator.gpu on any machine) is null: not asked.
+  let webgpu = isSecureContext ? [] : null;
   try {
-    if (navigator.gpu) {
+    // A GPU channel that failed or restarted also gives no adapter: ask again.
+    for (let i = 0; navigator.gpu && webgpu && i < 3; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 1000));
       const late = new Promise((_, no) => setTimeout(() => no(new Error('late')), 5000));
       const a = await Promise.race([navigator.gpu.requestAdapter(), late]);
-      if (a) webgpu = [...a.features].sort();
+      if (a) { webgpu = [...a.features].sort(); break; }
     }
   } catch (e) { webgpu = null; }
   return JSON.stringify({
@@ -267,28 +273,30 @@ fn flight() -> &'static Flight {
 /// for the run (an Err at once, so the UI stops waiting); `force` re-asks.
 pub async fn probe(force: bool) -> Result<HostGlCaps> {
     let engine = runtime::engine_version().unwrap_or_default();
+    let build = runtime::engine_build().unwrap_or_default();
     let Some(binary) = runtime::binary_path().ok().filter(|b| b.exists()) else {
         // Not remembered: the engine may finish installing later in this run.
-        return cached_for(&engine)
+        return cached_for(&engine, &build)
             .filter(|_| !force)
             .ok_or_else(|| anyhow!("engine is not installed yet"));
     };
     // None starts while an install replaces the engine (not remembered either);
     // an install waits for one under way, held through the answer.
     let Some(_engine_use) = runtime::engine_use() else {
-        return cached_for(&engine).filter(|_| !force).ok_or_else(|| anyhow!("{}", runtime::UPDATING));
+        return cached_for(&engine, &build).filter(|_| !force).ok_or_else(|| anyhow!("{}", runtime::UPDATING));
     };
+    let key = format!("{engine}+{build}");
     flight()
-        .answer(force, &engine, || cached_for(&engine), || ask_engine(&binary, &engine))
+        .answer(force, &key, || cached_for(&engine, &build), || ask_engine(&binary, &engine, &build))
         .await
 }
 
-async fn ask_engine(binary: &Path, engine: &str) -> Result<HostGlCaps> {
+async fn ask_engine(binary: &Path, engine: &str, build: &str) -> Result<HostGlCaps> {
     let raw = run_probe(binary, PROBE_DEADLINE).await?;
     let caps = parse_answer(&raw, engine)?;
     // A cache that cannot be written costs a probe next run, not this answer.
     if let (true, Ok(path)) = (worth_keeping(&caps, engine), cache_path()) {
-        let disk = Disk { format: DISK_FORMAT, caps: caps.clone() };
+        let disk = Disk { format: DISK_FORMAT, engine_build: build.to_string(), caps: caps.clone() };
         if let Ok(text) = serde_json::to_string_pretty(&disk) {
             let _ = std::fs::write(path, text);
         }
@@ -304,13 +312,19 @@ fn parse_answer(raw: &str, engine: &str) -> Result<HostGlCaps> {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default()
     };
+    let renderer = parsed["renderer"].as_str().unwrap_or_default().to_string();
+    // null: the adapter request threw or hung, which says nothing of the machine.
+    // Neither does none on a Metal GPU: Chrome's WebGPU runs on every one (#174).
+    let webgpu = parsed["webgpu"]
+        .is_array()
+        .then(|| list(&parsed["webgpu"]))
+        .filter(|w| !w.is_empty() || !renderer.contains("Metal Renderer"));
     let caps = HostGlCaps {
-        renderer: parsed["renderer"].as_str().unwrap_or_default().to_string(),
+        renderer,
         vendor: parsed["vendor"].as_str().unwrap_or_default().to_string(),
         webgl1: list(&parsed["webgl1"]),
         webgl2: list(&parsed["webgl2"]),
-        // null: the adapter request threw or hung, which says nothing of the machine.
-        webgpu: parsed["webgpu"].is_array().then(|| list(&parsed["webgpu"])),
+        webgpu,
         engine_version: engine.to_string(),
     };
     if caps.webgl1.is_empty() {
@@ -456,10 +470,15 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
         .into_iter()
         .filter(|e| !host2.contains(e.as_str()))
         .collect();
+    let profile_renderer = payload["webgl"]["renderer"].as_str().unwrap_or_default().to_string();
+    // The host's own GPU: the engine narrows the list to what this device has
+    // here, which is the device's real answer, not a sign of another one (#174).
+    let same_gpu = !profile_renderer.is_empty() && profile_renderer == caps.renderer;
     // An unprobed host answers nothing here: it is not evidence about the
     // machine, and treating it as one flags every profile in the library.
     let missing_webgpu: Vec<String> = match caps.webgpu.as_ref() {
         None => Vec::new(),
+        Some(_) if same_gpu => Vec::new(),
         Some(host) => {
             let host_gpu: BTreeSet<&str> = host.iter().map(String::as_str).collect();
             payload["webgpu"]["features"]
@@ -481,10 +500,7 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
         missing_webgl1,
         missing_webgl2,
         missing_webgpu,
-        profile_renderer: payload["webgl"]["renderer"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
+        profile_renderer,
     }
 }
 
@@ -580,7 +596,7 @@ mod tests {
     }
 
     fn on_disk(c: &HostGlCaps, format: u32) -> String {
-        serde_json::to_string(&Disk { format, caps: c.clone() }).unwrap()
+        serde_json::to_string(&Disk { format, engine_build: String::new(), caps: c.clone() }).unwrap()
     }
 
     /// WebGL without WebGPU (Linux, old GPUs, VMs) is an answer: kept, not
@@ -589,21 +605,21 @@ mod tests {
     fn a_machine_without_webgpu_is_kept() {
         let mut c = caps();
         c.webgpu = Some(Vec::new());
-        assert_eq!(read_disk(&on_disk(&c, DISK_FORMAT), "").unwrap().webgpu, Some(vec![]));
+        assert_eq!(read_disk(&on_disk(&c, DISK_FORMAT), "", "").unwrap().webgpu, Some(vec![]));
     }
 
     #[test]
     fn what_is_not_an_answer_is_not_kept() {
         let mut no_gl = caps();
         no_gl.webgl1.clear();
-        assert!(read_disk(&on_disk(&no_gl, DISK_FORMAT), "").is_none());
+        assert!(read_disk(&on_disk(&no_gl, DISK_FORMAT), "", "").is_none());
         let mut unasked = caps();
         unasked.webgpu = None;
-        assert!(read_disk(&on_disk(&unasked, DISK_FORMAT), "").is_none());
-        assert!(read_disk(&on_disk(&caps(), DISK_FORMAT), "156.0.1.2").is_none(), "another build");
+        assert!(read_disk(&on_disk(&unasked, DISK_FORMAT), "", "").is_none());
+        assert!(read_disk(&on_disk(&caps(), DISK_FORMAT), "156.0.1.2", "").is_none(), "another Chromium");
         // A record from before the format: its empty WebGPU may be about:blank's.
-        assert!(read_disk(&serde_json::to_string(&caps()).unwrap(), "").is_none());
-        assert!(read_disk(&on_disk(&caps(), DISK_FORMAT), "").is_some());
+        assert!(read_disk(&serde_json::to_string(&caps()).unwrap(), "", "").is_none());
+        assert!(read_disk(&on_disk(&caps(), DISK_FORMAT), "", "").is_some());
     }
 
     #[test]
@@ -616,6 +632,135 @@ mod tests {
         assert_eq!(unasked.webgpu, None);
         assert!(!worth_keeping(&unasked, "e"));
         assert!(parse_answer(r#"{"webgl1":[],"webgl2":[],"webgpu":[]}"#, "e").is_err());
+    }
+
+    // Issue #174: an M3 Max as engine 158 reports it, and the library's templates.
+    const M3_MAX: &str = "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Max, Unspecified Version)";
+    const M1: &str = "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)";
+    const RADEON: &str = "ANGLE (AMD, AMD Radeon(TM) 840M Graphics (0x00001114) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+    const MESA: &str = "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.2.1)";
+    const M3_MAX_WEBGL1: &[&str] = &[
+        "ANGLE_instanced_arrays", "EXT_blend_minmax", "EXT_clip_control", "EXT_color_buffer_half_float",
+        "EXT_depth_clamp", "EXT_disjoint_timer_query", "EXT_float_blend", "EXT_frag_depth",
+        "EXT_polygon_offset_clamp", "EXT_shader_texture_lod", "EXT_texture_compression_bptc",
+        "EXT_texture_compression_rgtc", "EXT_texture_filter_anisotropic", "EXT_texture_mirror_clamp_to_edge",
+        "EXT_sRGB", "KHR_parallel_shader_compile", "OES_element_index_uint", "OES_fbo_render_mipmap",
+        "OES_standard_derivatives", "OES_texture_float", "OES_texture_float_linear", "OES_texture_half_float",
+        "OES_texture_half_float_linear", "OES_vertex_array_object", "WEBGL_blend_func_extended",
+        "WEBGL_color_buffer_float", "WEBGL_compressed_texture_astc", "WEBGL_compressed_texture_etc",
+        "WEBGL_compressed_texture_etc1", "WEBGL_compressed_texture_pvrtc", "WEBGL_compressed_texture_s3tc",
+        "WEBGL_compressed_texture_s3tc_srgb", "WEBGL_debug_renderer_info", "WEBGL_debug_shaders",
+        "WEBGL_depth_texture", "WEBGL_draw_buffers", "WEBGL_lose_context", "WEBGL_multi_draw",
+        "WEBGL_polygon_mode",
+    ];
+    const M3_MAX_WEBGL2: &[&str] = &[
+        "EXT_clip_control", "EXT_color_buffer_float", "EXT_color_buffer_half_float", "EXT_conservative_depth",
+        "EXT_depth_clamp", "EXT_disjoint_timer_query_webgl2", "EXT_float_blend", "EXT_polygon_offset_clamp",
+        "EXT_render_snorm", "EXT_texture_compression_bptc", "EXT_texture_compression_rgtc",
+        "EXT_texture_filter_anisotropic", "EXT_texture_mirror_clamp_to_edge", "EXT_texture_norm16",
+        "KHR_parallel_shader_compile", "NV_shader_noperspective_interpolation", "OES_draw_buffers_indexed",
+        "OES_sample_variables", "OES_shader_multisample_interpolation", "OES_texture_float_linear",
+        "WEBGL_blend_func_extended", "WEBGL_clip_cull_distance", "WEBGL_compressed_texture_astc",
+        "WEBGL_compressed_texture_etc", "WEBGL_compressed_texture_etc1", "WEBGL_compressed_texture_pvrtc",
+        "WEBGL_compressed_texture_s3tc", "WEBGL_compressed_texture_s3tc_srgb", "WEBGL_debug_renderer_info",
+        "WEBGL_debug_shaders", "WEBGL_lose_context", "WEBGL_multi_draw", "WEBGL_polygon_mode",
+        "WEBGL_provoking_vertex", "WEBGL_render_shared_exponent", "WEBGL_shader_pixel_local_storage",
+        "WEBGL_stencil_texturing",
+    ];
+    const M3_MAX_WEBGPU: &[&str] = &[
+        "atomic-vec2u-min-max", "bgra8unorm-storage", "clip-distances", "core-features-and-limits",
+        "depth-clip-control", "depth32float-stencil8", "dual-source-blending", "float32-blendable",
+        "float32-filterable", "indirect-first-instance", "primitive-index", "rg11b10ufloat-renderable",
+        "shader-f16", "subgroup-size-control", "subgroups", "texture-component-swizzle",
+        "texture-compression-astc", "texture-compression-astc-sliced-3d", "texture-compression-bc",
+        "texture-compression-bc-sliced-3d", "texture-compression-etc2", "texture-compression-unaligned",
+        "texture-formats-tier1", "texture-formats-tier2", "timestamp-query",
+    ];
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn m3_max_host(webgpu: Option<Vec<String>>) -> HostGlCaps {
+        HostGlCaps {
+            renderer: M3_MAX.into(),
+            vendor: "Google Inc. (Apple)".into(),
+            webgl1: strings(M3_MAX_WEBGL1),
+            webgl2: strings(M3_MAX_WEBGL2),
+            webgpu,
+            engine_version: "158.0.8127.36".into(),
+        }
+    }
+
+    fn template(renderer: &str, webgl2: &[&str], features: &[&str]) -> Value {
+        json!({
+            "webgl": { "renderer": renderer, "extensions": M3_MAX_WEBGL1, "extensions_v2": webgl2 },
+            "webgpu": { "vendor": "apple", "architecture": "metal-3", "features": features },
+        })
+    }
+
+    fn m1_features() -> Vec<&'static str> {
+        M3_MAX_WEBGPU.iter().copied().filter(|f| *f != "atomic-vec2u-min-max").collect()
+    }
+
+    /// What the probe answered on a healthy M3 Max: every Mac template fits, a
+    /// Windows one does not.
+    #[test]
+    fn issue_174_mac_templates_fit_an_m3_max_and_a_windows_one_does_not() {
+        let host = m3_max_host(Some(strings(M3_MAX_WEBGPU)));
+        assert!(compat(&template(M3_MAX, M3_MAX_WEBGL2, M3_MAX_WEBGPU), &host).compatible);
+        assert!(compat(&template(M1, M3_MAX_WEBGL2, &m1_features()), &host).compatible);
+        let radeon = template(RADEON, &["EXT_color_buffer_float", "OVR_multiview2"], &["shader-f16"]);
+        let c = compat(&radeon, &host);
+        assert!(!c.compatible);
+        assert_eq!(c.missing_webgl2, vec!["OVR_multiview2"]);
+    }
+
+    /// The reported state: a Metal Mac whose adapter request came back empty was
+    /// recorded as "no WebGPU", and every Mac template lacked all its features.
+    #[test]
+    fn issue_174_no_adapter_on_a_metal_gpu_is_a_failed_request_not_an_answer() {
+        let gl = json!({ "renderer": M3_MAX, "vendor": "Google Inc. (Apple)",
+            "webgl1": M3_MAX_WEBGL1, "webgl2": M3_MAX_WEBGL2, "webgpu": [] });
+        let host = parse_answer(&gl.to_string(), "158.0.8127.36").unwrap();
+        assert_eq!(host.webgpu, None);
+        assert!(!worth_keeping(&host, "158.0.8127.36"), "a failed request must not be cached");
+        assert!(compat(&template(M1, M3_MAX_WEBGL2, &m1_features()), &host).compatible);
+        assert!(!compat(&template(RADEON, &["OVR_multiview2"], &[]), &host).compatible);
+
+        // Off the Mac an empty adapter list stays an answer: Linux blocklists WebGPU.
+        let linux = json!({ "renderer": MESA, "webgl1": ["ANGLE_instanced_arrays"], "webgl2": [], "webgpu": [] });
+        assert_eq!(parse_answer(&linux.to_string(), "e").unwrap().webgpu, Some(vec![]));
+    }
+
+    /// A shortfall on the host's own GPU is that GPU's answer here; on another
+    /// chip it is still named. A missing WebGL extension stays a contradiction.
+    #[test]
+    fn issue_174_the_same_gpu_is_judged_by_webgl_alone() {
+        let short: Vec<&str> = M3_MAX_WEBGPU.iter().copied().filter(|f| *f != "texture-formats-tier2").collect();
+        let host = m3_max_host(Some(strings(&short)));
+        assert!(compat(&template(M3_MAX, M3_MAX_WEBGL2, M3_MAX_WEBGPU), &host).compatible);
+        assert!(compat(&template(M3_MAX, M3_MAX_WEBGL2, M3_MAX_WEBGPU), &m3_max_host(Some(vec![]))).compatible);
+        let m1 = compat(&template(M1, M3_MAX_WEBGL2, &m1_features()), &host);
+        assert_eq!(m1.missing_webgpu, vec!["texture-formats-tier2"]);
+        assert!(!m1.compatible);
+        let mut more = M3_MAX_WEBGL2.to_vec();
+        more.push("OVR_multiview2");
+        let own = compat(&template(M3_MAX, &more, M3_MAX_WEBGPU), &host);
+        assert!(!own.compatible, "a listed extension that does not work is a contradiction on any GPU");
+        assert!(own.missing_webgpu.is_empty());
+    }
+
+    /// The stuck record is asked again, and so is one from another engine build.
+    #[test]
+    fn issue_174_an_older_record_or_another_engine_build_is_asked_again() {
+        let stuck = m3_max_host(Some(vec![]));
+        let old = serde_json::to_string(&Disk { format: 2, engine_build: String::new(), caps: stuck }).unwrap();
+        assert!(read_disk(&old, "158.0.8127.36", "").is_none());
+        let good = m3_max_host(Some(strings(M3_MAX_WEBGPU)));
+        let disk = serde_json::to_string(&Disk { format: DISK_FORMAT, engine_build: "3".into(), caps: good }).unwrap();
+        assert!(read_disk(&disk, "158.0.8127.36", "4").is_none(), "a rebuild of the same Chromium");
+        assert!(read_disk(&disk, "158.0.8127.36", "3").is_some());
     }
 
     use std::sync::atomic::AtomicUsize;

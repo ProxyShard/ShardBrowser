@@ -132,12 +132,74 @@ pub struct Project {
     /// hands the array to Traffic.mount.
     #[serde(default)]
     pub rules: Vec<Value>,
+    /// When it runs on its own; travels with the project, fires on one computer (#220).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
     /// Unix seconds.
     pub created_at: u64,
     pub updated_at: u64,
     /// A team's revision of it, as read; a save from an older one is stale. None here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleKind {
+    /// Once, at `at`.
+    #[default]
+    Once,
+    /// Every `every_minutes`, counted from `since`.
+    Interval,
+    /// Every day at each of `times`.
+    Daily,
+    /// On each of `days` at each of `times`.
+    Weekly,
+}
+
+/// A project's schedule. Times are the operator's local wall clock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub kind: ScheduleKind,
+    /// Once: local date and time, "2026-12-24T09:30".
+    #[serde(default)]
+    pub at: String,
+    /// Interval: minutes between runs.
+    #[serde(default)]
+    pub every_minutes: u32,
+    /// Daily and weekly: local times, "HH:MM".
+    #[serde(default)]
+    pub times: Vec<String>,
+    /// Weekly: ISO weekdays, 1 Monday to 7 Sunday.
+    #[serde(default)]
+    pub days: Vec<u8>,
+    /// The computer it fires on (`team::device_id`); set by a save, empty means this one.
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    /// Unix seconds the rule last changed: an interval counts from here.
+    #[serde(default)]
+    pub since: u64,
+}
+
+impl Schedule {
+    /// The same rule, whichever computer holds it.
+    pub fn same_rule(&self, other: &Schedule) -> bool {
+        (self.enabled, self.kind, &self.at, self.every_minutes, &self.times, &self.days)
+            == (other.enabled, other.kind, &other.at, other.every_minutes, &other.times, &other.days)
+    }
+
+    /// Off and bound to no computer: a copy or an import never starts runs by itself.
+    pub fn parked(mut self) -> Schedule {
+        self.enabled = false;
+        self.device_id.clear();
+        self.device_name.clear();
+        self
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -209,6 +271,7 @@ pub(in crate::space) fn new_project(name: &str) -> Project {
         blocks: Vec::new(),
         run: RunSettings::default(),
         rules: Vec::new(),
+        schedule: None,
         created_at: t,
         updated_at: t,
         revision: None,
@@ -272,6 +335,7 @@ pub(in crate::space) fn copy_of(src: Project) -> Project {
         created_at: t,
         updated_at: t,
         revision: None,
+        schedule: src.schedule.clone().map(Schedule::parked),
         ..src
     }
 }
@@ -371,6 +435,11 @@ pub(in crate::space) fn bundle(mut project: Project) -> Bundle {
     // else, so it does not travel.
     project.run.profiles.clear();
     project.revision = None;
+    // The rule travels; the computer it fired on does not.
+    if let Some(s) = project.schedule.as_mut() {
+        s.device_id.clear();
+        s.device_name.clear();
+    }
 
     Bundle {
         format: BUNDLE_FORMAT,
@@ -491,6 +560,8 @@ pub(in crate::space) fn unbundle(bundle: Bundle) -> Result<Project> {
     project.updated_at = t;
     project.revision = None;
     project.run.profiles.clear();
+    // Arrives off: turning it on here is the operator's call.
+    project.schedule = project.schedule.take().map(Schedule::parked);
     unique_block_ids(&mut project);
     Ok(project)
 }
@@ -524,5 +595,50 @@ mod block_id_tests {
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), 4, "{ids:?}");
         assert!(ids.iter().all(|i| !i.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    fn scheduled() -> Project {
+        let mut p = new_project("Nightly");
+        p.schedule = Some(Schedule {
+            enabled: true,
+            kind: ScheduleKind::Daily,
+            times: vec!["03:00".into()],
+            device_id: "dev-a".into(),
+            device_name: "Office PC".into(),
+            since: 100,
+            ..Default::default()
+        });
+        p
+    }
+
+    #[test]
+    fn a_copy_and_an_import_keep_the_rule_but_never_start_runs_by_themselves() {
+        let _root = crate::store::test_root("automation-schedule");
+        let copy = copy_of(scheduled()).schedule.unwrap();
+        assert!(!copy.enabled && copy.device_id.is_empty());
+        assert_eq!(copy.times, vec!["03:00"]);
+
+        // Out: the rule travels, the computer does not.
+        let b = bundle(scheduled());
+        let out = b.project.schedule.as_ref().unwrap();
+        assert!(out.device_id.is_empty() && out.device_name.is_empty());
+        // In: off, wherever it was on.
+        let mut on = b.clone();
+        on.project.schedule.as_mut().unwrap().enabled = true;
+        let came = unbundle(on).unwrap().schedule.unwrap();
+        assert!(!came.enabled);
+        assert_eq!(came.kind, ScheduleKind::Daily);
+    }
+
+    #[test]
+    fn a_project_without_a_schedule_reads_and_writes_as_before() {
+        let p: Project = serde_json::from_value(serde_json::json!({ "id": "p", "name": "x", "created_at": 0, "updated_at": 0 })).unwrap();
+        assert!(p.schedule.is_none());
+        assert!(serde_json::to_value(&p).unwrap().get("schedule").is_none());
     }
 }

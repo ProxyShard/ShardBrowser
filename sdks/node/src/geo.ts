@@ -3,12 +3,31 @@
 // (ip-api.com / ipapi.co / ipwho.is). HTTP/HTTPS proxies use undici's
 // ProxyAgent; SOCKS5 uses socks-proxy-agent (the only well-supported
 // fetch-compatible SOCKS5 dispatcher in Node land).
-import { ProxyAgent, fetch as undiciFetch } from "undici";
+import { Pool, ProxyAgent, fetch as undiciFetch } from "undici";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 
 import type { ParsedProxy } from "./proxy.js";
+import { connectProxyTls } from "./proxyTls.js";
+
+/**
+ * undici through an https proxy: the connection to the proxy is ours (connectProxyTls: the
+ * same check as the TLS probe, no SNI for an IP), the sites behind it go through undici's own
+ * TLS with the public roots. undici's `proxyTls` would send the proxy's IP as SNI.
+ */
+export function tlsProxyAgent(p: ParsedProxy, timeoutMs = 8000): ProxyAgent {
+  return new ProxyAgent({
+    uri: proxyUrl(p, "https"),
+    clientFactory: (origin, opts) => new Pool(origin, {
+      ...(opts as Pool.Options),
+      connect: (_o, cb) => {
+        connectProxyTls(p.host, p.port, timeoutMs, { stickyPath: p.tlsStickyPath })
+          .then(({ socket }) => cb(null, socket), (e: Error) => cb(e, null));
+      },
+    }),
+  });
+}
 
 export type GeoProvider = "ip-api.com" | "ipapi.co" | "ipwho.is";
 
@@ -85,8 +104,8 @@ async function fetchJson(url: string, proxy: ParsedProxy | null, timeoutMs: numb
         req.end();
       });
     }
-    // HTTP / HTTPS proxy via undici dispatcher.
-    const dispatcher = new ProxyAgent(proxyUrl(proxy, proxy.scheme));
+    // HTTP / HTTPS proxy via undici dispatcher; https checked as its TLS probe is.
+    const dispatcher = proxy.scheme === "https" ? tlsProxyAgent(proxy, timeoutMs) : new ProxyAgent(proxyUrl(proxy, proxy.scheme));
     const r = await undiciFetch(url, { signal: ctl.signal, dispatcher });
     if (!r.ok) throw new Error(`geo HTTP ${r.status}`);
     return await r.json();

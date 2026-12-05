@@ -1,6 +1,6 @@
 [package]
 name = "shardx"
-version = "2.1.7"
+version = "2.1.8"
 edition = "2021"
 rust-version = "1.74"
 description = "Self-contained Rust SDK for the ShardBrowser anti-detect browser — downloads the engine + Widevine + fingerprint library on first use, launches isolated profiles."
@@ -32,6 +32,13 @@ url = "2"
 rand = "0.8"
 # The Widevine package's CRX3 signatures and hashes; already in the build through rustls.
 ring = "0.17"
+# TLS to an HTTP proxy and its certificate check (proxy_tls.rs); already in the build through
+# reqwest's rustls.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
 chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime"], optional = true }
 futures-util = { version = "0.3", optional = true }
 chromiumoxide_types = { version = "0.7", optional = true }

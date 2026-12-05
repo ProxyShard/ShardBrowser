@@ -1,10 +1,14 @@
-//! Proxy URL parsing + SOCKS5 UDP_ASSOCIATE probe. Mirrors the launcher's
-//! pre-launch UDP check that gates QUIC + WebRTC policy.
+//! Proxy URL parsing + UDP probe: SOCKS5 UDP_ASSOCIATE, HTTP bound UDP; TLS to an
+//! HTTP proxy on the same port (proxy_tls.rs). Mirrors the launcher's pre-launch
+//! checks that gate QUIC + WebRTC policy and whether the engine gets `https://`.
 
 use std::net::SocketAddr;
+use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 use url::Url;
+
+use crate::proxy_tls::{TlsSetup, TlsTrust};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyScheme {
@@ -30,6 +34,28 @@ pub struct ParsedProxy {
     pub port: u16,
     pub username: String,
     pub password: String,
+    /// https: proxy_tls_sticky.json for the check of the proxy's certificate (None: the SDK's
+    /// data folder). The SDK's own requests through an https proxy (geo, Widevine) use it.
+    pub tls_sticky_path: Option<std::path::PathBuf>,
+}
+
+impl ParsedProxy {
+    /// The same HTTP proxy with TLS on its port (`https://`), as a launch with TLS uses it.
+    pub fn via_tls(&self, sticky_path: &Path) -> ParsedProxy {
+        let scheme = if self.scheme == ProxyScheme::Http { ProxyScheme::Https } else { self.scheme };
+        ParsedProxy { scheme, tls_sticky_path: Some(sticky_path.to_path_buf()), ..self.clone() }
+    }
+
+    /// For reqwest through this proxy: an https proxy's certificate gets the same check as its
+    /// TLS probe (`proxy_tls::reqwest_tls`); the sites behind it keep the public roots.
+    pub(crate) fn tls_for_reqwest(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        if self.scheme != ProxyScheme::Https {
+            return Ok(builder);
+        }
+        let default = crate::proxy_tls::default_sticky_path();
+        let sticky = self.tls_sticky_path.as_deref().unwrap_or(&default);
+        Ok(builder.use_preconfigured_tls(crate::proxy_tls::reqwest_tls(&self.host, sticky)?))
+    }
 }
 
 pub fn parse_proxy(url: &str) -> Result<ParsedProxy> {
@@ -51,6 +77,7 @@ pub fn parse_proxy(url: &str) -> Result<ParsedProxy> {
         port,
         username: decode(u.username()),
         password: decode(u.password().unwrap_or("")),
+        tls_sticky_path: None,
     })
 }
 
@@ -106,47 +133,138 @@ fn encode(s: &str) -> String {
 /// `user:pass@` when present). Mirrors the launcher's
 /// `ProxyEntry::to_proxy_server_arg`.
 pub fn proxy_to_arg(p: &ParsedProxy) -> String {
+    proxy_to_arg_tls(p, false)
+}
+
+/// [`proxy_to_arg`], with `tls`: an HTTP proxy goes as `https://` — TLS to the
+/// proxy on the same port, TCP and UDP alike. `https://` is TLS whatever it says.
+pub fn proxy_to_arg_tls(p: &ParsedProxy, tls: bool) -> String {
+    let scheme = if tls && p.scheme == ProxyScheme::Http { "https" } else { p.scheme.as_str() };
     let host_port = format!("{}:{}", p.host, p.port);
     if p.username.is_empty() && p.password.is_empty() {
-        format!("{}://{host_port}", p.scheme.as_str())
+        format!("{scheme}://{host_port}")
     } else {
-        format!(
-            "{}://{}:{}@{host_port}",
-            p.scheme.as_str(),
-            encode(&p.username),
-            encode(&p.password)
-        )
+        format!("{scheme}://{}:{}@{host_port}", encode(&p.username), encode(&p.password))
     }
 }
 
-/// Resolve a public STUN server to IPv4 (probe target for the UDP relay).
-async fn resolve_stun_ipv4() -> Result<(std::net::Ipv4Addr, u16)> {
+/// The engine's switches for TLS to the proxy: the sticky floor in `sticky_path`, and the roots of
+/// `SHARDX_PROXY_TLS_ROOTS` (base64 of the file: the engine reads no paths) when set.
+pub fn proxy_tls_args(sticky_path: &Path) -> Result<Vec<String>> {
+    let mut args = vec![crate::proxy_tls::read_sticky(sticky_path).floor_arg()];
+    args.extend(crate::proxy_tls::roots_pem_arg()?);
+    Ok(args)
+}
+
+/// stun.l.google.com over IPv6, for a resolver that withholds AAAA on a machine without IPv6 (#179).
+const STUN_V6_FALLBACK: &str = "[2001:4860:4864:5:8000::1]:19302";
+
+/// A public STUN server of one family: what the relay is asked to reach.
+async fn resolve_stun(v6: bool) -> Result<SocketAddr> {
     const HOSTS: &[&str] = &[
         "stun.l.google.com:19302",
         "stun1.l.google.com:19302",
         "stun.cloudflare.com:3478",
     ];
+    // A v4-mapped answer is the resolver standing in for an AAAA it did not ask for.
+    let of_family = |a: &SocketAddr| match a.ip() {
+        std::net::IpAddr::V4(_) => !v6,
+        std::net::IpAddr::V6(ip) => v6 && ip.to_ipv4_mapped().is_none(),
+    };
     for h in HOSTS {
-        if let Ok(addrs) = tokio::net::lookup_host(*h).await {
-            for a in addrs {
-                if let std::net::IpAddr::V4(v4) = a.ip() {
-                    return Ok((v4, a.port()));
-                }
+        if let Ok(mut addrs) = tokio::net::lookup_host(*h).await {
+            if let Some(hit) = addrs.find(|a| of_family(a)) {
+                return Ok(hit);
             }
         }
+    }
+    if v6 {
+        return Ok(STUN_V6_FALLBACK.parse().expect("a literal address"));
     }
     Err(anyhow!("no STUN server resolved to IPv4"))
 }
 
-/// UDP RTT (ms) through the SOCKS5 relay. Err when unavailable (caller maps
-/// to `None`). Only valid for SOCKS5.
+/// What the proxy's relay carried, by destination family (#179): the round trip
+/// through it to a STUN server over IPv4 and over IPv6.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpReach {
+    pub v4_ms: Option<u128>,
+    pub v6_ms: Option<u128>,
+    /// HTTP bind: the tunnel's outside address, as the proxy put it in `Proxy-Public-Address`.
+    pub public_address: Option<SocketAddr>,
+}
+
+impl UdpReach {
+    /// The faster family's round trip; None when neither came back.
+    pub fn ms(&self) -> Option<u128> {
+        match (self.v4_ms, self.v6_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// QUIC sends names, so either family carries it; where it fails, Chrome uses TCP.
+    pub fn quic(&self) -> bool {
+        self.ms().is_some()
+    }
+
+    /// WebRTC through the relay needs IPv4: its peers and most STUN/TURN servers are IPv4.
+    pub fn webrtc(&self) -> bool {
+        self.v4_ms.is_some()
+    }
+
+    /// "ipv4", "ipv6": the families that came back.
+    pub fn families(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.v4_ms.is_some() {
+            out.push("ipv4");
+        }
+        if self.v6_ms.is_some() {
+            out.push("ipv6");
+        }
+        out
+    }
+}
+
+/// UDP RTT (ms) through the proxy's relay, whichever family answered first.
+/// Err when unavailable (caller maps to `None`). SOCKS5 and HTTP only.
 pub async fn probe_udp(entry: &ParsedProxy, timeout_ms: u64) -> Result<u128> {
+    probe_udp_reach(entry, timeout_ms, false)
+        .await?
+        .ms()
+        .ok_or_else(|| anyhow!("no UDP came back"))
+}
+
+/// Which families the proxy carries UDP to (#179): SOCKS5 by UDP_ASSOCIATE,
+/// HTTP by bound UDP, HTTPS by bound UDP inside TLS ([`probe_tls`]). `both =
+/// false` stops at IPv4, which alone decides the launch; through SOCKS5, IPv6
+/// still counts if it came first.
+pub async fn probe_udp_reach(entry: &ParsedProxy, timeout_ms: u64, both: bool) -> Result<UdpReach> {
+    let (v4, v6) = tokio::join!(resolve_stun(false), resolve_stun(true));
+    probe_udp_via(entry, timeout_ms, v4.ok(), v6.ok(), both).await
+}
+
+async fn probe_udp_via(
+    entry: &ParsedProxy,
+    timeout_ms: u64,
+    stun_v4: Option<SocketAddr>,
+    stun_v6: Option<SocketAddr>,
+    both: bool,
+) -> Result<UdpReach> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UdpSocket};
-    use tokio::time::{timeout, Duration, Instant};
+    use tokio::time::{timeout, timeout_at, Duration, Instant};
 
-    if entry.scheme != ProxyScheme::Socks5 {
-        return Err(anyhow!("UDP probe only supported for SOCKS5"));
+    if entry.scheme == ProxyScheme::Http {
+        return probe_bind(entry, timeout_ms, stun_v4, stun_v6, both).await;
+    }
+    if entry.scheme == ProxyScheme::Https {
+        let sticky = crate::proxy_tls::default_sticky_path();
+        let tls = probe_tls_via(entry, timeout_ms, stun_v4, stun_v6, both, &sticky, &TlsSetup::default()).await?;
+        return match tls.udp_error {
+            Some(e) if tls.udp.ms().is_none() => Err(anyhow!(e)),
+            _ => Ok(tls.udp),
+        };
     }
     let dur = Duration::from_millis(timeout_ms);
     let started = Instant::now();
@@ -184,59 +302,608 @@ pub async fn probe_udp(entry: &ParsedProxy, timeout_ms: u64) -> Result<u128> {
     if hdr[1] != 0x00 {
         return Err(anyhow!("UDP_ASSOCIATE refused (rep={:#x})", hdr[1]));
     }
-    let bind_addr: SocketAddr = match hdr[3] {
+    let ip: std::net::IpAddr = match hdr[3] {
         0x01 => {
             let mut ip = [0u8; 4];
             tcp.read_exact(&mut ip).await?;
-            let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
-            let port = u16::from_be_bytes(p);
-            let v4 = std::net::Ipv4Addr::from(ip);
-            if v4.is_unspecified() {
-                let peer = tcp.peer_addr()?;
-                SocketAddr::new(peer.ip(), port)
-            } else {
-                SocketAddr::new(std::net::IpAddr::V4(v4), port)
-            }
+            std::net::Ipv4Addr::from(ip).into()
         }
         0x04 => {
             let mut ip = [0u8; 16];
             tcp.read_exact(&mut ip).await?;
-            let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
-            SocketAddr::new(
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)),
-                u16::from_be_bytes(p),
-            )
+            std::net::Ipv6Addr::from(ip).into()
         }
         _ => return Err(anyhow!("unsupported ATYP in UDP reply")),
     };
+    let mut p = [0u8; 2];
+    tcp.read_exact(&mut p).await?;
+    // An unspecified BND.ADDR means "where you reached me".
+    let ip = if ip.is_unspecified() { tcp.peer_addr()?.ip() } else { ip };
+    let bind_addr = SocketAddr::new(ip, u16::from_be_bytes(p));
 
-    let (stun_ip, stun_port) = resolve_stun_ipv4()
-        .await
-        .context("could not resolve a STUN server")?;
-
-    let udp = UdpSocket::bind("0.0.0.0:0").await?;
-    udp.connect(bind_addr).await?;
-    let mut pkt: Vec<u8> = Vec::with_capacity(32);
-    // SOCKS5 UDP header: RSV(2)=0, FRAG=0, ATYP=IPv4, DST=<stun>, PORT.
-    pkt.extend_from_slice(&[0, 0, 0, 0x01]);
-    pkt.extend_from_slice(&stun_ip.octets());
-    pkt.extend_from_slice(&stun_port.to_be_bytes());
-    // STUN Binding Request (RFC 5389): type=0x0001, magic 0x2112A442, 12B txid.
-    let mut stun = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
-    let txid: [u8; 12] = rand::random();
-    stun.extend_from_slice(&txid);
-    pkt.extend_from_slice(&stun);
-    udp.send(&pkt).await?;
-
-    let mut buf = vec![0u8; 1500];
-    let n = timeout(dur, udp.recv(&mut buf))
-        .await
-        .context("UDP reply timeout — proxy doesn't relay UDP")??;
-    if n < 20 {
-        return Err(anyhow!("UDP reply too short"));
+    let udp = UdpSocket::bind(if bind_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
+    // A STUN Binding Request per family, IPv4 first, told apart by transaction id.
+    let asks: Vec<(bool, [u8; 12], Vec<u8>)> = [stun_v4, stun_v6]
+        .into_iter()
+        .flatten()
+        .map(|dst| {
+            let txid: [u8; 12] = rand::random();
+            (dst.is_ipv6(), txid, socks5_udp_stun(dst, &txid))
+        })
+        .collect();
+    if asks.is_empty() {
+        return Err(anyhow!("could not resolve a STUN server"));
     }
+    let mut got: Vec<Option<u128>> = vec![None; asks.len()];
+    async fn resend(udp: &UdpSocket, asks: &[(bool, [u8; 12], Vec<u8>)], got: &[Option<u128>], to: SocketAddr) -> Result<()> {
+        for ((_, _, pkt), g) in asks.iter().zip(got) {
+            if g.is_none() {
+                udp.send_to(pkt, to).await?;
+            }
+        }
+        Ok(())
+    }
+    resend(&udp, &asks, &got, bind_addr).await?;
+
+    // A lost datagram is sent again once; after the first answer the other
+    // family gets as long again (800 ms at least).
+    let sent = Instant::now();
+    let mut resend_at = Some(sent + (dur / 4).min(Duration::from_millis(1200)));
+    let mut end = sent + dur.min(Duration::from_millis(3000));
+    let mut stray = false;
+    let done = |got: &[Option<u128>]| if both { got.iter().all(Option::is_some) } else { got[0].is_some() };
+    let mut buf = vec![0u8; 1500];
+    while !done(&got) {
+        let wake = resend_at.map_or(end, |r| r.min(end));
+        let Ok(r) = timeout_at(wake, udp.recv_from(&mut buf)).await else {
+            if Instant::now() >= end {
+                break;
+            }
+            resend_at = None;
+            resend(&udp, &asks, &got, bind_addr).await?;
+            continue;
+        };
+        let (n, _) = r?;
+        let Some(i) = asks.iter().position(|(_, txid, _)| stun_success(&buf[..n], txid)) else {
+            stray = true;
+            continue;
+        };
+        if got[i].is_some() {
+            continue;
+        }
+        got[i] = Some(started.elapsed().as_millis());
+        let now = Instant::now();
+        end = end.min(now + (now - sent).max(Duration::from_millis(800)));
+        if resend_at.take().is_some() {
+            resend(&udp, &asks, &got, bind_addr).await?;
+        }
+    }
+    // RFC 1928: the relay lives as long as the control connection.
     drop(tcp);
-    Ok(started.elapsed().as_millis())
+    let mut reach = UdpReach::default();
+    for ((v6, _, _), ms) in asks.iter().zip(got) {
+        if *v6 {
+            reach.v6_ms = ms;
+        } else {
+            reach.v4_ms = ms;
+        }
+    }
+    if reach.ms().is_none() {
+        return Err(anyhow!(if stray {
+            "UDP came back from the relay, but not as an answer to the STUN request"
+        } else {
+            "UDP reply timeout — proxy doesn't relay UDP"
+        }));
+    }
+    Ok(reach)
+}
+
+/// The STUN server per family: IPv4 always, IPv6 with `both`, as in the launcher.
+fn bind_asks(stun_v4: Option<SocketAddr>, stun_v6: Option<SocketAddr>, both: bool) -> Result<Vec<(bool, SocketAddr)>> {
+    let asks: Vec<(bool, SocketAddr)> =
+        stun_v4.map(|a| (false, a)).into_iter().chain(stun_v6.filter(|_| both).map(|a| (true, a))).collect();
+    if asks.is_empty() {
+        return Err(anyhow!("could not resolve a STUN server to probe UDP with"));
+    }
+    Ok(asks)
+}
+
+/// An HTTP proxy relays UDP by bound UDP: one tunnel, a context per STUN server.
+async fn probe_bind(
+    entry: &ParsedProxy,
+    timeout_ms: u64,
+    stun_v4: Option<SocketAddr>,
+    stun_v6: Option<SocketAddr>,
+    both: bool,
+) -> Result<UdpReach> {
+    use tokio::time::{timeout, Duration, Instant};
+    let asks = bind_asks(stun_v4, stun_v6, both)?;
+    let step = Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let mut tcp = timeout(step, tokio::net::TcpStream::connect(crate::connect_udp::authority(entry)))
+        .await
+        .context("connect timeout")??;
+    let _ = tcp.set_nodelay(true);
+    crate::connect_udp::bind_probe_on(&mut tcp, entry, &asks, step, started).await.1
+}
+
+/// TLS to an HTTP proxy on its own port (CONTRACT §2): the handshake and the certificate passed
+/// (proxy_tls.rs), the proxy answered HTTP inside TLS and took the login.
+#[derive(Debug, Clone)]
+pub struct TlsReach {
+    /// Whose root the proxy's chain led to.
+    pub trust: TlsTrust,
+    /// TCP connect + TLS handshake, ms.
+    pub ms: u128,
+    /// UDP by bind inside TLS, as the engine would send it.
+    pub udp: UdpReach,
+    /// Why no UDP came back inside TLS; None when it did.
+    pub udp_error: Option<String>,
+}
+
+/// TLS to an HTTP(S) proxy on its port, the certificate checked by the ShardX rules, then the
+/// bind request inside TLS. Err when TLS is not usable (handshake, certificate, no HTTP answer,
+/// a wrong login). A ShardX chain raises the floor in `sticky_path` (default: the SDK's data
+/// folder, proxy_tls_sticky.json).
+pub async fn probe_tls(entry: &ParsedProxy, timeout_ms: u64, both: bool, sticky_path: Option<&Path>) -> Result<TlsReach> {
+    let (v4, v6) = tokio::join!(resolve_stun(false), resolve_stun(true));
+    let default = crate::proxy_tls::default_sticky_path();
+    let sticky = sticky_path.unwrap_or(&default);
+    probe_tls_via(entry, timeout_ms, v4.ok(), v6.ok(), both, sticky, &TlsSetup::default()).await
+}
+
+pub(crate) async fn probe_tls_via(
+    entry: &ParsedProxy,
+    timeout_ms: u64,
+    stun_v4: Option<SocketAddr>,
+    stun_v6: Option<SocketAddr>,
+    both: bool,
+    sticky_path: &Path,
+    setup: &TlsSetup,
+) -> Result<TlsReach> {
+    use tokio::time::{Duration, Instant};
+    if !matches!(entry.scheme, ProxyScheme::Http | ProxyScheme::Https) {
+        return Err(anyhow!("TLS to the proxy is for HTTP proxies"));
+    }
+    let asks = bind_asks(stun_v4, stun_v6, both)?;
+    let step = Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let (mut stream, trust) = crate::proxy_tls::connect(&entry.host, entry.port, step, sticky_path, setup).await?;
+    let ms = started.elapsed().as_millis();
+    let (status, udp) = crate::connect_udp::bind_probe_on(&mut stream, entry, &asks, step, started).await;
+    match status {
+        None => Err(anyhow!("no HTTP answer inside TLS: {:#}", udp.err().unwrap_or_else(|| anyhow!("none")))),
+        Some(407) => Err(anyhow!("the proxy did not accept the login (HTTP 407)")),
+        Some(_) => Ok(TlsReach {
+            trust,
+            ms,
+            udp: udp.as_ref().ok().copied().unwrap_or_default(),
+            udp_error: udp.err().map(|e| format!("{e:#}")),
+        }),
+    }
+}
+
+/// What a launch does with the proxy ([`probe_proxy`]).
+#[derive(Debug, Clone, Default)]
+pub struct ProxyProbe {
+    /// The UDP the launch can count on: inside TLS when `tls`.
+    pub udp: UdpReach,
+    /// Why no UDP came back; None when it did.
+    pub udp_error: Option<String>,
+    /// The engine gets `https://`: TLS to the proxy.
+    pub tls: bool,
+    /// The TLS check passed: whose root the chain led to.
+    pub tls_trust: Option<TlsTrust>,
+    /// The TLS check ran and failed: why.
+    pub tls_error: Option<String>,
+}
+
+/// An engine without the ShardX proxy roots checks an https:// proxy against the system roots and
+/// refuses ours: an http:// proxy goes to it without TLS.
+pub const ENGINE_WITHOUT_PROXY_ROOTS: &str = "this engine does not check the ShardX proxy roots (an older build \
+refuses https:// to the proxy): going without TLS; update the engine for TLS";
+
+/// What a launch does with the proxy: the UDP it can count on and whether the engine gets TLS.
+/// An `https://` proxy and `proxy_tls: Some(true)` are TLS whatever the check says (the engine
+/// checks the certificate itself and refuses a bad one); `Some(false)` is plain; `None` asks both
+/// side by side and takes TLS when it passed. `engine_tls`: the engine checks the ShardX proxy
+/// roots ([`crate::engine_caps::checks_proxy_roots`]); without them an http:// proxy stays plain
+/// whatever `proxy_tls` says, and `tls_error` says why. `both`: IPv6 too (the launch needs IPv4).
+pub async fn probe_proxy(
+    entry: &ParsedProxy,
+    proxy_tls: Option<bool>,
+    timeout_ms: u64,
+    both: bool,
+    sticky_path: Option<&Path>,
+    engine_tls: bool,
+) -> ProxyProbe {
+    let (v4, v6) = tokio::join!(resolve_stun(false), resolve_stun(true));
+    let default = crate::proxy_tls::default_sticky_path();
+    let sticky = sticky_path.unwrap_or(&default);
+    probe_proxy_via(entry, proxy_tls, timeout_ms, v4.ok(), v6.ok(), both, sticky, &TlsSetup::default(), engine_tls).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn probe_proxy_via(
+    entry: &ParsedProxy,
+    proxy_tls: Option<bool>,
+    timeout_ms: u64,
+    stun_v4: Option<SocketAddr>,
+    stun_v6: Option<SocketAddr>,
+    both: bool,
+    sticky_path: &Path,
+    setup: &TlsSetup,
+    engine_tls: bool,
+) -> ProxyProbe {
+    let plain = || async {
+        match probe_udp_via(entry, timeout_ms, stun_v4, stun_v6, both).await {
+            Ok(udp) => ProxyProbe { udp, ..ProxyProbe::default() },
+            Err(e) => ProxyProbe { udp_error: Some(format!("{e:#}")), ..ProxyProbe::default() },
+        }
+    };
+    let with_tls = |r: Result<TlsReach>| match r {
+        Ok(t) => ProxyProbe { udp: t.udp, udp_error: t.udp_error, tls: true, tls_trust: Some(t.trust), tls_error: None },
+        Err(e) => {
+            let why = format!("{e:#}");
+            ProxyProbe { udp_error: Some(why.clone()), tls: true, tls_error: Some(why), ..ProxyProbe::default() }
+        }
+    };
+    let tls = || probe_tls_via(entry, timeout_ms, stun_v4, stun_v6, both, sticky_path, setup);
+    match (entry.scheme, proxy_tls) {
+        (ProxyScheme::Socks5, _) | (ProxyScheme::Http, Some(false)) => plain().await,
+        // An engine that cannot take TLS to our proxy: plain, whatever was asked, and why.
+        (ProxyScheme::Http, _) if !engine_tls => {
+            ProxyProbe { tls_error: Some(ENGINE_WITHOUT_PROXY_ROOTS.into()), ..plain().await }
+        }
+        (ProxyScheme::Https, _) | (_, Some(true)) => with_tls(tls().await),
+        (_, None) => {
+            let (plain, tls) = tokio::join!(plain(), tls());
+            match tls {
+                Ok(_) => with_tls(tls),
+                Err(e) => ProxyProbe { tls_error: Some(format!("{e:#}")), ..plain },
+            }
+        }
+    }
+}
+
+/// A STUN Binding Request (RFC 5389) to `dst`, in a SOCKS5 UDP header of its family (ATYP 1 or 4).
+fn socks5_udp_stun(dst: SocketAddr, txid: &[u8; 12]) -> Vec<u8> {
+    let mut pkt = vec![0u8, 0, 0];
+    match dst.ip() {
+        std::net::IpAddr::V4(ip) => {
+            pkt.push(0x01);
+            pkt.extend_from_slice(&ip.octets());
+        }
+        std::net::IpAddr::V6(ip) => {
+            pkt.push(0x04);
+            pkt.extend_from_slice(&ip.octets());
+        }
+    }
+    pkt.extend_from_slice(&dst.port().to_be_bytes());
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42]);
+    pkt.extend_from_slice(txid);
+    pkt
+}
+
+/// A relayed datagram (RFC 1928 §7) holding a STUN Binding Success for `txid`.
+fn stun_success(d: &[u8], txid: &[u8; 12]) -> bool {
+    if d.len() < 4 || d[..3] != [0, 0, 0] {
+        return false;
+    }
+    let head = match d[3] {
+        0x01 => 10,
+        0x04 => 22,
+        0x03 => match d.get(4) {
+            Some(&len) => 7 + len as usize,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let Some(stun) = d.get(head..) else {
+        return false;
+    };
+    stun.len() >= 20 && stun[..2] == [0x01, 0x01] && stun[4..8] == [0x21, 0x12, 0xA4, 0x42] && stun[8..20] == txid[..]
+}
+
+#[cfg(test)]
+mod udp_tests {
+    //! #179: both families through a fake relay on loopback that answers STUN itself.
+    use super::*;
+
+    const STUN4: &str = "192.0.2.1:3478";
+    const STUN6: &str = "[2001:db8::1]:3478";
+
+    /// Its relay sits at an IPv4 address whatever it carries; with no family it answers junk.
+    async fn fake_udp_proxy(v4: bool, v6: bool) -> ParsedProxy {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut ctl, _) = tcp.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            ctl.read_exact(&mut greet).await.unwrap();
+            ctl.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut ask = [0u8; 10];
+            ctl.read_exact(&mut ask).await.unwrap();
+            let mut rep = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+            rep.extend_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+            ctl.write_all(&rep).await.unwrap();
+            let mut buf = [0u8; 1500];
+            loop {
+                let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+                let d = &buf[..n];
+                let (head, carried) = if d[3] == 0x04 { (22, v6) } else { (10, v4) };
+                if !carried && (v4 || v6) {
+                    continue;
+                }
+                let mut out = d[..head].to_vec();
+                out.extend_from_slice(&[0x01, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42]);
+                out.extend_from_slice(if carried { &d[head + 8..head + 20] } else { &[0u8; 12][..] });
+                relay.send_to(&out, from).await.unwrap();
+            }
+        });
+        parse_proxy(&format!("socks5://127.0.0.1:{port}")).unwrap()
+    }
+
+    async fn probe_fake(v4: bool, v6: bool) -> Result<UdpReach> {
+        let p = fake_udp_proxy(v4, v6).await;
+        probe_udp_via(&p, 6000, STUN4.parse().ok(), STUN6.parse().ok(), true).await
+    }
+
+    #[tokio::test]
+    async fn an_ipv4_only_relay_keeps_quic_and_webrtc() {
+        let r = probe_fake(true, false).await.unwrap();
+        assert_eq!(r.families(), ["ipv4"]);
+        assert!(r.quic() && r.webrtc());
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_only_relay_at_an_ipv4_address_is_quic_without_webrtc() {
+        let r = probe_fake(false, true).await.unwrap();
+        assert_eq!(r.families(), ["ipv6"]);
+        assert!(r.quic() && !r.webrtc());
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_carries_neither_family_is_no_udp() {
+        let err = probe_fake(false, false).await.unwrap_err();
+        assert!(err.to_string().contains("not as an answer"), "{err}");
+    }
+
+    use crate::connect_udp::tests::{fake_bind_proxy, server_config, Fake, PUBLIC};
+
+    fn http(port: u16, password: &str, scheme: &str) -> ParsedProxy {
+        parse_proxy(&format!("{scheme}://u:{password}@127.0.0.1:{port}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_http_proxy_carries_both_families_in_one_bind_tunnel() {
+        let (port, seen) = fake_bind_proxy(Fake::default()).await;
+        let r = probe_udp_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), STUN6.parse().ok(), true).await.unwrap();
+        assert_eq!(r.families(), ["ipv4", "ipv6"]);
+        assert!(r.quic() && r.webrtc());
+        assert_eq!(r.public_address, Some(PUBLIC.parse().unwrap()));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.heads.len(), 1);
+        assert!(seen.heads[0].starts_with("GET /.well-known/masque/udp/%2A/%2A/ HTTP/1.1\r\n"));
+        assert_eq!(seen.assigns, [(2, STUN4.parse().unwrap()), (4, STUN6.parse().unwrap())]);
+    }
+
+    #[tokio::test]
+    async fn the_launch_asks_an_http_proxy_for_ipv4_only() {
+        let (port, seen) = fake_bind_proxy(Fake::default()).await;
+        let r = probe_udp_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), STUN6.parse().ok(), false).await.unwrap();
+        assert_eq!(r.families(), ["ipv4"]);
+        assert_eq!(seen.lock().unwrap().assigns, [(2, STUN4.parse().unwrap())]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_ipv6_context_leaves_ipv4() {
+        let (port, _) = fake_bind_proxy(Fake { v6: false, ..Fake::default() }).await;
+        let r = probe_udp_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), STUN6.parse().ok(), true).await.unwrap();
+        assert_eq!(r.families(), ["ipv4"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_datagram_is_sent_once_more_and_the_context_assigned_once() {
+        let (port, seen) = fake_bind_proxy(Fake { drop: 1, ..Fake::default() }).await;
+        let r = probe_udp_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), None, false).await.unwrap();
+        assert_eq!(r.families(), ["ipv4"]);
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.datagrams, seen.assigns.len()), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_login_for_bind_is_no_udp_and_says_407() {
+        let (port, _) = fake_bind_proxy(Fake::default()).await;
+        let err = probe_udp_via(&http(port, "x", "http"), 3000, STUN4.parse().ok(), STUN6.parse().ok(), true).await.unwrap_err();
+        assert!(err.to_string().contains("HTTP 407"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_without_bind_is_no_udp() {
+        for (fake, want) in [
+            (Fake { bind: false, ..Fake::default() }, "HTTP 400"),
+            (Fake { bind_header: false, ..Fake::default() }, "without Connect-UDP-Bind"),
+        ] {
+            let (port, _) = fake_bind_proxy(fake).await;
+            let err = probe_udp_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), None, false).await.unwrap_err();
+            assert!(err.to_string().contains(want), "{err}");
+        }
+    }
+
+    /// The ShardX roots of testdata/proxy_tls, and a sticky file of the test's own.
+    fn tls_setup() -> (TlsSetup, std::path::PathBuf) {
+        let setup = TlsSetup { roots: Some(Some(crate::proxy_tls::tests::roots())), public: Some(Vec::new()) };
+        let sticky = std::env::temp_dir().join(format!("shardx-sticky-{}.json", rand::random::<u64>()));
+        (setup, sticky)
+    }
+
+    #[tokio::test]
+    async fn bind_inside_tls_with_a_shardx_chain() {
+        let (port, seen) = fake_bind_proxy(Fake { tls: Some(server_config("a_g1", false)), v6: false, ..Fake::default() }).await;
+        let (setup, sticky) = tls_setup();
+        let r = probe_tls_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), STUN6.parse().ok(), true, &sticky, &setup)
+            .await
+            .unwrap();
+        assert_eq!(r.trust, TlsTrust::ShardX);
+        assert_eq!(r.udp.families(), ["ipv4"]);
+        assert_eq!(r.udp.public_address, Some(PUBLIC.parse().unwrap()));
+        assert_eq!(seen.lock().unwrap().tls, 1);
+        assert_eq!(
+            crate::proxy_tls::read_sticky(&sticky),
+            crate::proxy_tls::Sticky { primary_distrusted: false, min_generation: 1 }
+        );
+        let _ = std::fs::remove_file(&sticky);
+    }
+
+    #[tokio::test]
+    async fn tls_refusals_say_why_and_send_nothing() {
+        let (setup, sticky) = tls_setup();
+        for (bundle, tls12, want) in [
+            ("a_g1_other_ip", false, "certificate of the proxy"),
+            ("a_g1_expired", false, "Expired"),
+            ("a_nogen", false, "without a generation"),
+            ("s_g9", false, "certificate of the proxy"),
+            ("a_g1", true, "TLS"),
+        ] {
+            let (port, seen) = fake_bind_proxy(Fake { tls: Some(server_config(bundle, tls12)), ..Fake::default() }).await;
+            let err = probe_tls_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), None, false, &sticky, &setup)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{bundle}: {err}");
+            assert!(seen.lock().unwrap().heads.is_empty(), "{bundle}: nothing sent through a refused TLS");
+        }
+        assert!(!sticky.exists());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_login_inside_tls_is_not_usable_and_no_bind_still_is() {
+        let (setup, sticky) = tls_setup();
+        let (port, _) = fake_bind_proxy(Fake { tls: Some(server_config("a_g1", false)), ..Fake::default() }).await;
+        let err = probe_tls_via(&http(port, "x", "http"), 3000, STUN4.parse().ok(), None, false, &sticky, &setup)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("407"), "{err}");
+        let (port, _) = fake_bind_proxy(Fake { tls: Some(server_config("a_g1", false)), bind: false, ..Fake::default() }).await;
+        let r = probe_tls_via(&http(port, "p", "http"), 3000, STUN4.parse().ok(), None, false, &sticky, &setup).await.unwrap();
+        assert!(r.udp.ms().is_none());
+        assert!(r.udp_error.unwrap().contains("HTTP 400"));
+        let _ = std::fs::remove_file(&sticky);
+    }
+
+    #[tokio::test]
+    async fn launch_choice_auto_off_on_and_https() {
+        let (setup, sticky) = tls_setup();
+        let choose = |port: u16, scheme: &'static str, tls: Option<bool>| {
+            let (setup, sticky) = (setup.clone(), sticky.clone());
+            async move {
+                probe_proxy_via(&http(port, "p", scheme), tls, 3000, STUN4.parse().ok(), None, false, &sticky, &setup, true).await
+            }
+        };
+        let both_ways = || Fake { tls: Some(server_config("a_g1", false)), plain_too: true, ..Fake::default() };
+        // Auto takes TLS when it passes…
+        let (port, seen) = fake_bind_proxy(both_ways()).await;
+        let r = choose(port, "http", None).await;
+        assert!(r.tls && r.tls_trust == Some(TlsTrust::ShardX), "{r:?}");
+        assert_eq!(r.udp.families(), ["ipv4"]);
+        assert_eq!(seen.lock().unwrap().tls, 1);
+        // …and stays plain when it does not.
+        let (port, _) = fake_bind_proxy(Fake { tls: Some(server_config("a_g1_other_ip", false)), plain_too: true, ..Fake::default() }).await;
+        let r = choose(port, "http", None).await;
+        assert!(!r.tls && r.tls_error.as_deref().unwrap_or_default().contains("certificate"), "{r:?}");
+        assert_eq!(r.udp.families(), ["ipv4"]);
+        // Off never tries TLS.
+        let (port, seen) = fake_bind_proxy(both_ways()).await;
+        let r = choose(port, "http", Some(false)).await;
+        assert!(!r.tls && r.tls_error.is_none());
+        assert_eq!(seen.lock().unwrap().tls, 0);
+        // On and https:// are TLS even when the check fails.
+        let (port, _) = fake_bind_proxy(Fake::default()).await;
+        let r = choose(port, "http", Some(true)).await;
+        assert!(r.tls && r.tls_error.is_some() && r.udp.ms().is_none());
+        let (port, _) = fake_bind_proxy(Fake { tls: Some(server_config("a_g1", false)), ..Fake::default() }).await;
+        let r = choose(port, "https", Some(false)).await;
+        assert!(r.tls && r.tls_trust.is_some(), "{r:?}");
+        assert_eq!(r.udp.families(), ["ipv4"]);
+        let _ = std::fs::remove_file(&sticky);
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_the_roots_keeps_an_http_proxy_plain_and_says_why() {
+        let (setup, sticky) = tls_setup();
+        let both_ways = || Fake { tls: Some(server_config("a_g1", false)), plain_too: true, ..Fake::default() };
+        for choice in [None, Some(true)] {
+            let (port, seen) = fake_bind_proxy(both_ways()).await;
+            let r = probe_proxy_via(&http(port, "p", "http"), choice, 3000, STUN4.parse().ok(), None, false, &sticky, &setup, false).await;
+            assert!(!r.tls, "{choice:?}");
+            assert_eq!(seen.lock().unwrap().tls, 0, "no TLS tried for an engine that cannot take it");
+            assert_eq!(r.udp.families(), ["ipv4"]);
+            assert!(r.tls_error.as_deref().unwrap_or_default().contains("does not check the ShardX proxy roots"));
+        }
+        let (port, _) = fake_bind_proxy(both_ways()).await;
+        let r = probe_proxy_via(&http(port, "p", "http"), Some(false), 3000, STUN4.parse().ok(), None, false, &sticky, &setup, false).await;
+        assert!(!r.tls && r.tls_error.is_none());
+        let (port, _) = fake_bind_proxy(Fake { tls: Some(server_config("a_g1", false)), ..Fake::default() }).await;
+        let r = probe_proxy_via(&http(port, "p", "https"), None, 3000, STUN4.parse().ok(), None, false, &sticky, &setup, false).await;
+        assert!(r.tls && r.tls_trust.is_some(), "an https:// proxy is left as it is: {r:?}");
+        let _ = std::fs::remove_file(&sticky);
+    }
+
+    #[test]
+    fn tls_turns_an_http_proxy_into_https_for_the_engine() {
+        let p = parse_proxy("http://u%40x:p%3A@10.0.0.1:8080").unwrap();
+        assert_eq!(proxy_to_arg(&p), "http://u%40x:p%3A@10.0.0.1:8080");
+        assert_eq!(proxy_to_arg_tls(&p, true), "https://u%40x:p%3A@10.0.0.1:8080");
+        assert_eq!(proxy_to_arg_tls(&parse_proxy("socks5://h:1").unwrap(), true), "socks5://h:1");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the variable must hold still through the probe
+    async fn an_https_proxy_is_asked_inside_tls() {
+        let turn = crate::proxy_tls::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = parse_proxy("https://127.0.0.1:1").unwrap();
+        let err = probe_udp_via(&p, 3000, STUN4.parse().ok(), None, false).await.unwrap_err();
+        drop(turn);
+        assert!(err.to_string().contains("connect"), "{err}");
+    }
+
+    /// Live: `SHARDX_TEST_TLS_PROXY=host:port:user:pass cargo test proxy_tls_live -- --nocapture`, on
+    /// the built-in roots, or on a stand's with `SHARDX_PROXY_TLS_ROOTS=roots.pem`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the variable must hold still through the probe
+    async fn proxy_tls_live_bind_inside_tls_with_a_shardx_chain() {
+        let Ok(spec) = std::env::var("SHARDX_TEST_TLS_PROXY") else {
+            eprintln!("skipped: needs SHARDX_TEST_TLS_PROXY=host:port:user:pass");
+            return;
+        };
+        let turn = crate::proxy_tls::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p: Vec<&str> = spec.trim().splitn(4, ':').collect();
+        let mut e = ParsedProxy {
+            scheme: ProxyScheme::Http,
+            host: p[0].into(),
+            port: p[1].parse().unwrap(),
+            username: p[2].into(),
+            password: p[3].into(),
+            tls_sticky_path: None,
+        };
+        let sticky = std::env::temp_dir().join(format!("shardx-sticky-{}.json", rand::random::<u64>()));
+        let r = probe_tls(&e, 6000, true, Some(&sticky)).await.unwrap();
+        eprintln!(
+            "live TLS: trust {:?} {} ms, UDP {:?} public {:?}, {:?}",
+            r.trust, r.ms, r.udp.families(), r.udp.public_address, r.udp_error
+        );
+        assert_eq!(r.trust, TlsTrust::ShardX);
+        assert!(r.udp.webrtc(), "{:?}", r.udp_error);
+        assert!(crate::proxy_tls::read_sticky(&sticky).min_generation >= 1);
+        let plain = probe_udp_reach(&e, 6000, false).await.unwrap();
+        assert!(plain.webrtc());
+        e.password.push('x');
+        let err = probe_tls(&e, 6000, false, Some(&sticky)).await.unwrap_err().to_string();
+        drop(turn);
+        assert!(err.contains("407"), "{err}");
+        let _ = std::fs::remove_file(&sticky);
+    }
 }

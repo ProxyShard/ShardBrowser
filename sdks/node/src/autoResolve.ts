@@ -7,31 +7,38 @@
 import { readlinkSync } from "node:fs";
 
 import { geoCheckVia, type GeoInfo } from "./geo.js";
+import { acceptLanguageHeader, chromeLanguages } from "./languages.js";
 import type { ParsedProxy } from "./proxy.js";
 
 
-/** ISO-3166 alpha-2 → BCP-47 locale.  Ported 1:1 from launcher's Rust
- *  `country_to_locale` (src-tauri/src/proxy.rs).  Authoritative table the
- *  desktop launcher uses — keep in sync if the Rust side ever changes. */
-function countryToLocale(cc: string): string {
+/** ISO-3166 alpha-2 → the language a Chrome there shows.  Ported 1:1 from
+ *  launcher's Rust `country_to_locale` (src-tauri/src/space/local/proxy.rs).
+ *  Hispanic America is es-419: Chrome has no es-MX/es-PE pack (#214). */
+export function countryToLocale(cc: string): string {
   return CC_TO_LOCALE[(cc ?? "").toUpperCase()] ?? "en-US";
 }
+
+const ES_419 = ["MX", "AR", "CO", "CL", "PE", "VE", "EC", "BO", "PY", "UY", "CR", "PA", "DO", "GT", "HN", "SV", "NI", "PR", "CU"];
+// Chrome has one Arabic pack, "ar", and no regional Arabic in its language list.
+const AR = ["SA", "AE", "EG", "IQ", "JO", "KW", "QA", "BH", "OM", "YE", "LY", "SY", "SD", "PS"];
 
 const CC_TO_LOCALE: Record<string, string> = {
   US: "en-US", GB: "en-GB", UK: "en-GB", CA: "en-CA",
   AU: "en-AU", NZ: "en-NZ", IE: "en-IE", ZA: "en-ZA", IN: "en-IN",
-  DE: "de-DE", AT: "de-AT", CH: "de-CH",
-  FR: "fr-FR", BE: "fr-BE",
-  ES: "es-ES", MX: "es-MX", AR: "es-AR", CO: "es-CO", CL: "es-CL",
-  IT: "it-IT", NL: "nl-NL", PL: "pl-PL",
-  BR: "pt-BR", PT: "pt-PT",
-  RO: "ro-RO", RU: "ru-RU", BY: "be-BY", UA: "uk-UA",
-  TR: "tr-TR", GR: "el-GR",
+  DE: "de-DE", LI: "de-DE", AT: "de-AT", CH: "de-CH",
+  FR: "fr-FR", MC: "fr-FR", BE: "fr-BE",
+  ES: "es-ES", ...Object.fromEntries(ES_419.map((cc) => [cc, "es-419"])),
+  IT: "it-IT", SM: "it-IT", NL: "nl-NL", PL: "pl-PL",
+  BR: "pt-BR", PT: "pt-PT", AO: "pt-PT", MZ: "pt-PT",
+  RO: "ro-RO", MD: "ro-RO", RU: "ru-RU", BY: "be-BY", UA: "uk-UA",
+  TR: "tr-TR", GR: "el-GR", CY: "el-GR",
   CZ: "cs-CZ", SK: "sk-SK", HU: "hu-HU",
   SE: "sv-SE", FI: "fi-FI", NO: "nb-NO", DK: "da-DK",
+  EE: "et-EE", LV: "lv-LV", LT: "lt",
   BG: "bg-BG", HR: "hr-HR", SI: "sl-SI", RS: "sr-RS",
   IL: "he-IL",
-  SA: "ar-SA", AE: "ar-SA", EG: "ar-SA",
+  ...Object.fromEntries(AR.map((cc) => [cc, "ar"])),
+  IR: "fa",
   ID: "id-ID", MY: "ms-MY", PH: "fil-PH", VN: "vi-VN", TH: "th-TH",
   CN: "zh-CN", HK: "zh-HK", TW: "zh-TW",
   JP: "ja-JP", KR: "ko-KR",
@@ -39,7 +46,7 @@ const CC_TO_LOCALE: Record<string, string> = {
 
 /** Country → IANA timezone fallback for providers that omit timezone.
  *  Ported 1:1 from launcher's Rust `country_to_timezone`. */
-function countryToTimezone(cc: string): string {
+export function countryToTimezone(cc: string): string {
   return CC_TO_TZ[(cc ?? "").toUpperCase()] ?? "UTC";
 }
 
@@ -62,6 +69,24 @@ const CC_TO_TZ: Record<string, string> = {
   CN: "Asia/Shanghai", HK: "Asia/Hong_Kong", TW: "Asia/Taipei",
   JP: "Asia/Tokyo", KR: "Asia/Seoul",
   IL: "Asia/Jerusalem", SA: "Asia/Riyadh", AE: "Asia/Dubai",
+  // Every country CC_TO_LOCALE names has a zone here, so none starts on UTC.
+  IE: "Europe/Dublin", ZA: "Africa/Johannesburg", LI: "Europe/Vaduz",
+  MC: "Europe/Monaco", BE: "Europe/Brussels", SM: "Europe/San_Marino",
+  SK: "Europe/Bratislava", MD: "Europe/Chisinau", BY: "Europe/Minsk",
+  CY: "Asia/Nicosia", EE: "Europe/Tallinn", LV: "Europe/Riga",
+  LT: "Europe/Vilnius", BG: "Europe/Sofia", HR: "Europe/Zagreb",
+  SI: "Europe/Ljubljana", RS: "Europe/Belgrade", CO: "America/Bogota",
+  CL: "America/Santiago", PE: "America/Lima", VE: "America/Caracas",
+  EC: "America/Guayaquil", BO: "America/La_Paz", PY: "America/Asuncion",
+  UY: "America/Montevideo", CR: "America/Costa_Rica", PA: "America/Panama",
+  DO: "America/Santo_Domingo", GT: "America/Guatemala", HN: "America/Tegucigalpa",
+  SV: "America/El_Salvador", NI: "America/Managua", PR: "America/Puerto_Rico",
+  CU: "America/Havana", AO: "Africa/Luanda", MZ: "Africa/Maputo",
+  EG: "Africa/Cairo", IQ: "Asia/Baghdad", JO: "Asia/Amman",
+  KW: "Asia/Kuwait", QA: "Asia/Qatar", BH: "Asia/Bahrain",
+  OM: "Asia/Muscat", YE: "Asia/Aden", LY: "Africa/Tripoli",
+  SY: "Asia/Damascus", SD: "Africa/Khartoum", PS: "Asia/Hebron",
+  IR: "Asia/Tehran", PH: "Asia/Manila",
 };
 
 export function hasAutoFields(cfg: Record<string, unknown>): boolean {
@@ -145,13 +170,9 @@ export async function resolveAutoFields(
   if (wantTz) cfg["timezone"] = resolvedTz;
 
   if (wantLang) {
-    const base = resolvedLocale.split("-", 1)[0];
-    const accept = resolvedLocale === "en-US"
-      ? "en-US,en;q=0.9"
-      : `${resolvedLocale},${base};q=0.9,en-US;q=0.8,en;q=0.7`;
-    const languages = resolvedLocale === "en-US"
-      ? ["en-US", "en"]
-      : [resolvedLocale, base, "en-US", "en"];
+    // Chrome's own list for that language, not a fixed English tail (#214).
+    const languages = chromeLanguages(resolvedLocale);
+    const accept = acceptLanguageHeader(languages);
     const navObj = (cfg["navigator"] ??= {}) as Record<string, unknown>;
     navObj["language"] = resolvedLocale;
     navObj["accept_language"] = accept;

@@ -505,8 +505,7 @@ fn store_client(url: &str, ua: &str) -> std::result::Result<reqwest::ClientBuild
         .map_err(|e| e.to_string())?
         .filter(|p| !p.host.is_empty())
         .ok_or_else(|| "the proxy chosen for the Web Store in Settings was deleted; choose another".to_string())?;
-    let proxy = super::proxy::reqwest_proxy(&entry).map_err(|e| e.to_string())?;
-    Ok(builder.proxy(proxy))
+    super::proxy::through(builder, &entry).map_err(|e| e.to_string())
 }
 
 /// `url` streamed into `to`: at most `cap` bytes, given up after `STALL` without

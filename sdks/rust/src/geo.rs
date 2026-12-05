@@ -57,6 +57,8 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
             )
         };
         builder = builder.proxy(reqwest::Proxy::all(&proxy_url).context("bad proxy URL")?);
+        // An https proxy: TLS to it checked as its probe checks it; the site keeps the public roots.
+        builder = p.tls_for_reqwest(builder)?;
     } else {
         builder = builder.no_proxy();
     }

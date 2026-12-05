@@ -25,12 +25,19 @@ pub struct Session {
 }
 
 impl Session {
-    pub(crate) async fn connect(engine: BrowserSession) -> Result<Self> {
+    pub(crate) async fn connect(mut engine: BrowserSession) -> Result<Self> {
         let ws = engine
             .cdp_url
             .clone()
             .ok_or_else(|| anyhow!("CDP endpoint unavailable — launch with cdp = true"))?;
-        let (browser, mut handler) = CdpBrowser::connect(ws).await?;
+        let (browser, mut handler) = match CdpBrowser::connect(ws).await {
+            Ok(c) => c,
+            Err(e) => {
+                // Closed as a session is, not killed on drop: a browser left running keeps the profile.
+                let _ = engine.stop().await;
+                return Err(e.into());
+            }
+        };
         // The handler future must be polled for CDP traffic to flow.
         let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
         Ok(Self {

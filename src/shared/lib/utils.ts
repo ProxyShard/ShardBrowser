@@ -1,4 +1,5 @@
 import { appLocale } from "../i18n";
+import { acceptLanguageHeader, chromeLanguages } from "./chromeLanguages";
 
 // Host OS of the launcher window (never spoofed) — drives default OS tab + titlebar.
 export function detectHostOs(): "macOS" | "Windows" | "Linux" {
@@ -146,19 +147,14 @@ export const SITE_HOST = "shardbrowser.com";
 export const siteUrl = (placement: string) =>
   `https://${SITE_HOST}/?utm_source=launcher&utm_medium=app&utm_campaign=shardbrowser&utm_content=${placement}`;
 
-/// Build accept-language chain (primary → base → English fallback).
+/// The Accept-Language header Chrome sends for a language (#214).
 export function deriveAcceptLanguage(loc: string): string {
-  if (!loc) return "en-US,en;q=0.9";
-  const base = loc.split("-")[0];
-  if (loc === "en-US") return "en-US,en;q=0.9";
-  return `${loc},${base};q=0.9,en-US;q=0.8,en;q=0.7`;
+  return acceptLanguageHeader(deriveLanguagesArray(loc));
 }
 
+/// navigator.languages as Chrome builds it for a language: es-PE gives es-PE, es-419, es.
 export function deriveLanguagesArray(loc: string): string[] {
-  if (!loc) return ["en-US", "en"];
-  const base = loc.split("-")[0];
-  if (loc === "en-US") return ["en-US", "en"];
-  return [loc, base, "en-US", "en"];
+  return chromeLanguages(loc || "en-US");
 }
 
 // 12-char lowercase alnum sticky-session id (matches ProxyShard's `sid` form).

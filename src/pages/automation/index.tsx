@@ -7,7 +7,7 @@ import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { useHeldLoading } from "../../shared/hooks/useHeldLoading";
 import { useNow } from "../../shared/lib/useNow";
 import { useDialogLife } from "../../shared/lib/useDialogLife";
-import { automationImport, automationRunStop, useAutomation, useRunningOn, type Bundle, type Project } from "../../entities/automation";
+import { automationImport, automationRunStop, useAutomation, useRunningOn, useSchedules, type Bundle, type Project } from "../../entities/automation";
 import { teamRefusal, useRightsChange } from "../../entities/space";
 import { toast } from "../../shared/model/toast";
 import { ProjectEditor } from "./ProjectEditor";
@@ -35,7 +35,10 @@ export function AutomationPage() {
   const remove = useAutomation((s) => s.remove);
   const duplicate = useAutomation((s) => s.duplicate);
   const reload = useAutomation((s) => s.reload);
-  const { running, last, refresh: refreshFleet } = useRunningOn();
+  // Not while the editor is open: it asks for its own run.
+  const { running, last, refresh: refreshFleet } = useRunningOn(!openId);
+  // Next runs and the timer's last word; asked again as runs start and end.
+  const { schedules } = useSchedules(!openId, running);
   const now = useNow();
   // A team's projects: making one needs Create in the team.
   useRightsChange();
@@ -183,6 +186,7 @@ export function AutomationPage() {
           onRetry={() => void init()}
           runningOn={running}
           lastRuns={last}
+          schedules={schedules}
           busy={busy}
           now={now}
           onOpen={(p) => open(p.id)}

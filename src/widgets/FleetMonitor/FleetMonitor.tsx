@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { automationFleet, type RunState, type WorkerState } from "../../entities/automation";
+import { watchRuns, type RunSummary, type WorkerState } from "../../entities/automation";
 import { useT } from "../../shared/i18n";
 
 const TONE: Record<WorkerState["status"], string> = {
@@ -14,26 +14,16 @@ const TONE: Record<WorkerState["status"], string> = {
 /** A second window: every browser in every run, one row each. */
 export function FleetMonitor() {
   const t = useT();
-  const [runs, setRuns] = useState<RunState[]>([]);
+  const [runs, setRuns] = useState<RunSummary[]>([]);
 
   useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let last = "";
-    const tick = () => {
-      automationFleet()
-        .then((r) => {
-          if (!alive) return;
-          // Unchanged: nothing to draw (PERF-23).
-          const json = JSON.stringify(r);
-          if (json !== last) { last = json; setRuns(r); }
-          // Every 0.7 s while a run is going, every 3 s while none is.
-          timer = setTimeout(tick, r.some((x) => x.running) ? 700 : 3000);
-        })
-        .catch(() => { if (alive) timer = setTimeout(tick, 3000); });
-    };
-    tick();
-    return () => { alive = false; clearTimeout(timer); };
+    // Every 0.7 s while a run is going, every 3 s while none is; drawn only when a row changed (PERF-23).
+    const w = watchRuns((r) => {
+      const json = JSON.stringify(r.map(({ project_id, project_name, running, workers, trigger }) => [project_id, project_name, running, workers, trigger]));
+      if (json !== last) { last = json; setRuns(r); }
+    }, 700);
+    return w.stop;
   }, []);
 
   const busy = runs.filter((r) => r.running);
@@ -53,7 +43,10 @@ export function FleetMonitor() {
           {runs.map((r) => (
             <div key={r.project_id} className="tile">
               <div className="flex items-center justify-between px-2.5 py-1.5">
-                <span className="truncate text-secondary font-medium text-text-strong-950">{r.project_name}</span>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-secondary font-medium text-text-strong-950">{r.project_name}</span>
+                  {r.trigger === "schedule" && <span data-scheduled className="shrink-0 text-secondary text-text-soft-400">{t("schedule.scheduledRun")}</span>}
+                </span>
                 <span className="text-secondary text-text-soft-400">
                   {r.running ? "running" : "finished"}
                 </span>

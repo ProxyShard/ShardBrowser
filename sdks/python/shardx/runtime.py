@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -26,9 +27,9 @@ from typing import Callable, Optional
 import httpx
 
 PUB_BASE = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev"
-CHROMIUM_VERSION = "158.0.8127.36"
+CHROMIUM_VERSION = "158.0.8127.88"
 # This SDK's own version, compared against the manifest's `min_sdk_version`.
-SDK_VERSION = "2.1.7"
+SDK_VERSION = "2.1.8"
 # Version manifest (GitHub raw) — one tiny GET tells us every archive's current
 # etag, so we never poll R2/S3 (no per-archive HEAD). Updated archives are then
 # pulled from PUB_BASE only when their etag changed.
@@ -512,6 +513,11 @@ class Runtime:
     @property
     def binary_path(self) -> Path:
         return self.root.joinpath(*self._spec.binary_subpath)
+
+    @property
+    def proxy_tls_sticky_path(self) -> Path:
+        """proxy_tls_sticky.json: the floor of the irreversible switch of the proxy TLS check."""
+        return self.root / "proxy_tls_sticky.json"
 
     @property
     def widevine_cache_dir(self) -> Path:
@@ -1292,6 +1298,112 @@ def _pid_alive(pid) -> bool:
         return True
     except OSError:
         return False
+
+
+# ---- a profile's folder (#176) ----
+# Read and removed the same way by the three SDKs and the launcher.
+
+# How long a profile is waited for after its browser is asked to close: its last
+# processes ending, an antivirus reading a file Windows will not delete meanwhile.
+PROFILE_RELEASE_WAIT = 10.0
+
+
+def profile_in_use(udd) -> bool:
+    """A browser holds `udd`, read as Chromium reads its lock: Windows keeps `lockfile` open
+    for reading only; elsewhere `SingletonLock` links to "<host>-<pid>" of a live process here."""
+    if sys.platform == "win32":
+        return _lockfile_held(os.path.join(udd, "lockfile"))
+    try:
+        target = os.readlink(os.path.join(udd, "SingletonLock"))
+    except OSError:
+        return False
+    host, _, pid = target.rpartition("-")
+    # A lock another computer wrote names a pid that is not ours to look at.
+    if not host or not pid.isdigit() or host != socket.gethostname():
+        return False
+    return _pid_alive(int(pid))
+
+
+def _lockfile_held(path: str) -> bool:
+    """An open that shares nothing fails with a sharing violation (32) while Chromium has it."""
+    if not os.path.lexists(path):
+        return False
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)  # GENERIC_READ, no sharing, OPEN_EXISTING
+    if h is None or h == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error() == 32
+    k.CloseHandle(h)
+    return False
+
+
+def wait_profile_released(udd, wait: float) -> bool:
+    """True once no browser holds `udd`; False if one still does after `wait` seconds."""
+    deadline = time.monotonic() + wait
+    pause = 0.05
+    while profile_in_use(udd):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(pause)
+        pause = min(pause * 2, 0.5)
+    return True
+
+
+def _not_empty(e: OSError) -> bool:
+    """A folder still listing a file that goes once its last holder closes it (Windows 145)."""
+    return e.errno == errno.ENOTEMPTY or getattr(e, "winerror", None) == 145
+
+
+def _rmtree_writable(path) -> None:
+    """shutil.rmtree that also takes what Windows marks read-only; any other failure raises."""
+    def again(func, p, exc):
+        e = exc if isinstance(exc, BaseException) else exc[1]
+        if isinstance(e, FileNotFoundError):
+            return
+        if sys.platform == "win32" and isinstance(e, PermissionError) and func in (os.unlink, os.rmdir) \
+                and os.path.lexists(p) and not os.access(p, os.W_OK):
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+            return
+        raise e
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=again)
+    else:
+        shutil.rmtree(path, onerror=again)
+
+
+def remove_profile_dir(d, wait: float = PROFILE_RELEASE_WAIT, rmtree=_rmtree_writable) -> None:
+    """Removes a profile's folder for good, or raises: a browser still closing on it
+    and files Windows holds a moment longer are waited out, never skipped."""
+    d = Path(d)
+    if not wait_profile_released(d, wait):
+        raise RuntimeError(f"the profile at {d} is open in a running browser; stop its session first")
+    deadline = time.monotonic() + wait
+    pause = 0.1
+    while True:
+        err: Optional[OSError] = None
+        try:
+            rmtree(d)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            if not (_transient(e) or _not_empty(e)):
+                raise RuntimeError(f"could not delete the profile at {d}: {e}") from e
+            err = e
+        if not os.path.lexists(d):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"could not delete the profile at {d}: {err or 'it is still there'}; "
+                "close what uses it and try again"
+            ) from err
+        time.sleep(pause)
+        pause = min(pause * 2, 1.0)
 
 
 class _InstallLock:

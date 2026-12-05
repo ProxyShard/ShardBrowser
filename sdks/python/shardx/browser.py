@@ -6,8 +6,12 @@ spoofing flags the desktop launcher uses, plus pre-launch:
   • apply_screen_strategy — cap to host monitor (macOS) or replace with
     the host monitor (Win/Linux), matching the launcher's
     `clamp_screen_to_real_display` / `--shardx-real-screen` switch.
-  • probe_udp            — decide QUIC + WebRTC policy from a live SOCKS5
-    UDP_ASSOCIATE probe.
+  • probe_udp_reach      — decide QUIC + WebRTC policy from a live probe
+    (SOCKS5 UDP_ASSOCIATE, HTTP bound UDP): QUIC on either family,
+    WebRTC relay on IPv4 (#179).
+  • probe_tls            — TLS to an HTTP proxy on the same port, its
+    certificate checked by the ShardX roots; with `proxy_tls` auto the
+    engine gets `https://` when it passed.
   • ensure_widevine      — the Widevine CDM from Google, put into the
     profile's user-data-dir before the engine starts.
 """
@@ -25,14 +29,16 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from .auto_resolve import has_auto_fields, resolve_auto_fields
 from .geo import GeoInfo, geo_check_via
 from .profile import Profile, user_data_dir as _user_data_dir
-from .proxy import ParsedProxy, parse_proxy, probe_udp
+from .engine_caps import checks_proxy_roots
+from .proxy import ParsedProxy, UdpReach, parse_proxy, probe_proxy, proxy_tls_args
 from .randomize import settle_platform_version
-from .runtime import Runtime, adopt_library_fields, apply_apple_webgpu_features, apply_chrome_brand, apply_engine_version
+from .runtime import (Runtime, adopt_library_fields, apply_apple_webgpu_features, apply_chrome_brand,
+                      apply_engine_version, wait_profile_released)
 from .screen import apply_screen_strategy, default_mode_for
 from .widevine import ensure_widevine, harvest_widevine, install_widevine
 
@@ -100,12 +106,23 @@ class BrowserSession:
     quic_enabled: bool = False
     webrtc_mode: str = "auto"
     geo: Optional[GeoInfo] = None
+    # TLS to the proxy: the engine got `https://`.
+    proxy_tls: bool = False
     _stopped: bool = field(default=False, repr=False)
 
     def stop(self, timeout: float = 5.0) -> None:
+        """Closes the browser and returns once it has let go of the profile."""
         if self._stopped:
             return
         self._stopped = True
+        try:
+            self._end(timeout)
+        finally:
+            # Chromium started elevated on Windows restarts itself without admin rights, so the
+            # browser holding the profile is not always our process (as the launcher's watch_lock).
+            wait_profile_released(self.user_data_dir, timeout)
+
+    def _end(self, timeout: float) -> None:
         try:
             # A session with CDP is closed the way the launcher closes it; the
             # signals below are what is left when that is not possible.
@@ -146,7 +163,8 @@ class Browser:
         *,
         proxy: Optional[str] = None,
         cdp: bool = False,
-        headless: bool = False,
+        headless: Union[bool, str] = False,   # True | False | "light"
+        lean: bool = False,                    # a window without the browser's idle pages
         extra_args: Optional[list[str]] = None,
         android_media: bool = False,
         hide_profile_name: bool = False,       # no name in the address bar / window title
@@ -154,6 +172,7 @@ class Browser:
         webrtc: str = "auto",                  # "auto" | "block" | "tcp_only"
         webrtc_public_ip: Optional[str] = None,
         quic: Optional[bool] = None,           # None = auto-decide from UDP probe
+        proxy_tls: Optional[bool] = None,      # HTTP proxy: None = TLS when the check passes and the engine can
         screen_mode: Optional[str] = None,     # "profile" | "cap_to_host" | "use_host"
         probe_timeout: float = 6.0,
         user_data_dir: Optional[str | Path] = None,
@@ -161,26 +180,41 @@ class Browser:
         # Auto-install on first use (high-level ShardX.launch already does
         # this; the call is here too so low-level Browser.launch users
         # don't have to remember).
+        if headless not in (True, False, "light"):
+            raise ValueError(f'headless must be True, False or "light", not {headless!r}')
         self.runtime.install()
 
         parsed: Optional[ParsedProxy] = parse_proxy(proxy) if proxy else None
 
-        # ---- pre-launch: auto-resolve, screen strategy, UDP probe ------
+        # ---- pre-launch: UDP probe + TLS choice, auto-resolve, screen strategy ------
+        # SOCKS5 relays UDP by UDP_ASSOCIATE, an HTTP proxy by bound UDP, in TLS or not.
+        reach = UdpReach()
+        use_tls = False
+        route: Optional[ParsedProxy] = parsed
+        if parsed is not None:
+            sticky = self.runtime.proxy_tls_sticky_path
+            # An engine without the ShardX proxy roots refuses https:// to our proxy: plain for it.
+            engine_tls = checks_proxy_roots(self.runtime.binary_path)
+            reach, use_tls, tls = probe_proxy(parsed, proxy_tls, probe_timeout, sticky, engine_tls=engine_tls)
+            if tls is not None and tls.error and (use_tls or proxy_tls):
+                print(f"[shardx] TLS to proxy {parsed.host}: {tls.error}", file=sys.stderr, flush=True)
+            if reach.error and not (tls is not None and reach.error == tls.error):
+                print(f"[shardx] UDP probe failed for proxy {parsed.host}: {reach.error}", file=sys.stderr, flush=True)
+            # With TLS the SDK's own requests (geo, Widevine) go to the proxy over TLS too.
+            if use_tls:
+                route = parsed.via_tls(sticky)
+
         geo: Optional[GeoInfo] = None
         if has_auto_fields(profile.config):
-            geo = resolve_auto_fields(profile.config, parsed)
+            geo = resolve_auto_fields(profile.config, route)
 
         # A phone keeps its own screen whatever the option says, as in the launcher (#131).
         mode = "profile" if profile.claims_mobile else (screen_mode or default_mode_for(profile.platform))
         apply_screen_strategy(profile.config, mode)
-
-        proxy_udp_ms: Optional[float] = None
-        if parsed and parsed.is_socks5:
-            proxy_udp_ms = probe_udp(parsed, timeout=probe_timeout)
-        udp_ok = proxy_udp_ms is not None
-        quic_enabled = quic if quic is not None else (parsed is not None and udp_ok)
+        proxy_udp_ms: Optional[float] = reach.ms
+        quic_enabled = quic if quic is not None else (parsed is not None and reach.quic)
         webrtc_mode = webrtc
-        if webrtc_mode == "auto" and parsed is not None and not udp_ok:
+        if webrtc_mode == "auto" and parsed is not None and not reach.webrtc:
             webrtc_mode = "tcp_only"
 
         # ---- profile + udd ---------------------------------------------
@@ -209,7 +243,7 @@ class Browser:
         # Widevine from Google before the first start, through this profile's proxy:
         # Chrome ships with its CDM and this engine does not.
         cdm = self.runtime.widevine_cache_dir
-        ensure_widevine(cdm, self.runtime.chromium_version, parsed)
+        ensure_widevine(cdm, self.runtime.chromium_version, route)
         # Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
         try:
             harvest_widevine(cdm, udd)
@@ -241,7 +275,10 @@ class Browser:
         if mode == "use_host":
             argv.append("--shardx-real-screen")
         if parsed is not None:
-            argv.append(f"--proxy-server={parsed.to_arg()}")
+            argv.append(f"--proxy-server={route.to_arg()}")
+            if use_tls:
+                # The floor of the irreversible switch, and the stand's roots when set.
+                argv += proxy_tls_args(self.runtime.proxy_tls_sticky_path)
             argv.append("--enable-quic" if quic_enabled else "--disable-quic")
         if webrtc_mode == "block":
             argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -254,9 +291,9 @@ class Browser:
             # on `geo` from auto-resolve only works when the profile has auto
             # sentinels, otherwise the engine falls back to the host IP.
             ip = webrtc_public_ip or (geo.ip if geo else None)
-            if ip is None and parsed is not None:
+            if ip is None and route is not None:
                 try:
-                    ip = geo_check_via(parsed).ip or None
+                    ip = geo_check_via(route).ip or None
                 except Exception:
                     ip = None
             if ip:
@@ -274,8 +311,15 @@ class Browser:
                 "--remote-allow-origins=*",
                 "--shardx-automation",
             ]
+        # "light": headless in one process (about
+        # half the memory; a page crash closes the browser). lean: a window
+        # without the spare tab process, Gemini and preloaded popups.
         if headless:
             argv.append("--headless=new")
+            if headless == "light":
+                argv.append("--shardx-light")
+        elif lean:
+            argv.append("--shardx-lean")
         if extra_args:
             argv += list(extra_args)
 
@@ -298,6 +342,7 @@ class Browser:
             cdp_url=cdp_url,
             process=proc,
             proxy_udp_ms=proxy_udp_ms,
+            proxy_tls=use_tls,
             quic_enabled=quic_enabled,
             webrtc_mode=webrtc_mode,
             geo=geo,

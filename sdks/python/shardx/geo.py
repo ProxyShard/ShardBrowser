@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .proxy import ParsedProxy
+from .proxy import ParsedProxy, proxy_ssl_context
 
 
 @dataclass
@@ -56,7 +56,8 @@ def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") ->
     # singular `proxy=...`. Both .Client and the new APIs accept it.
     kwargs: dict = {"timeout": 8.0}
     if proxy is not None:
-        kwargs["proxy"] = _proxy_url(proxy)
+        # An https proxy: TLS to it checked as its probe checks it; the site keeps the public roots.
+        kwargs["proxy"] = httpx.Proxy(_proxy_url(proxy), ssl_context=proxy_ssl_context(proxy))
     else:
         kwargs["trust_env"] = False   # bypass system proxy on direct check
 
