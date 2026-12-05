@@ -23,6 +23,7 @@ import {
   profileSetPin, profileSetFolder, profileBindProxy, profileImport,
   processList, processKill, launch, launchCancel, syncLaunch, profileUnlock,
   folderAdd, folderDelete, folderRename, cookiesExportToFile, cookiesImport, enrichPicksForPreset,
+  type ProxyTlsAnswer,
 } from "../model/api";
 import { fromStored, toStored } from "../model/form";
 import { proxyMissing } from "./listing";
@@ -45,6 +46,8 @@ import { cloneRefusal, isTeamRow, letThrough, lockedRefusal, moveRefusal, profil
 import { isLockedStub, isProtected, isWrongPassword } from "./lock";
 import { askPassword } from "../../../shared/model/passwordAsk";
 import { LOCK_REFUSALS } from "../../../shared/api/lockRefusals";
+import { asksProxyTls } from "../../../shared/api/proxyTls";
+import { useNav } from "../../../shared/model/navigation";
 import { loadProfilePasswords } from "../../settings";
 
 /** How long a start or stop may run ahead of the poll before the poll wins. */
@@ -270,8 +273,10 @@ export type ProfileStore = {
    *  first (O9a), unless `directChecked` says the question already ran for
    *  this start. `quiet` reports nothing: a bulk caller reports the batch
    *  once (IFACE-06). A protected profile's password is asked first, at
-   *  every start; one the person did not give goes into `skipped`. */
-  startStop: (p: ProfileMeta, opts?: { directChecked?: boolean; quiet?: boolean; skipped?: Set<string> }) => Promise<string | null>;
+   *  every start; one the person did not give goes into `skipped`. A proxy
+   *  that works with TLS and without is asked about once per `tls` (a batch
+   *  shares one); a start the person held back goes into `skipped` too. */
+  startStop: (p: ProfileMeta, opts?: { directChecked?: boolean; quiet?: boolean; skipped?: Set<string>; tls?: TlsAsk }) => Promise<string | null>;
   /** Cancels a start that is still launching. The backend's `launch_cancel`
    *  (B49) ends the launch; without it (the command is missing, or fails) the
    *  launch is left to return, and whatever it started is stopped then. Either
@@ -591,6 +596,37 @@ export async function confirmDirect(
   return choice === "start" || choice === "skip" || choice === "assign" ? choice : "cancel";
 }
 
+/** The TLS question's answer for a start, shared by a batch: asked once, then reused. */
+export type TlsAsk = { many?: boolean; answer?: TlsChoice; asking?: Promise<TlsChoice> };
+type TlsChoice = ProxyTlsAnswer | "settings" | "cancel";
+
+/** CONTRACT §4: the proxy works with TLS and without, under "ask". `name`: the one profile; none, a batch.
+ *  "Set in Settings" opens Settings on that row and starts nothing. */
+export async function answerProxyTls(shared: TlsAsk | undefined, name: string | null): Promise<TlsChoice> {
+  if (shared?.answer) return shared.answer;
+  if (shared?.asking) return shared.asking;
+  const asking = (async (): Promise<TlsChoice> => {
+    const choice = await confirmModal({
+      title: name ? t("useProfile.proxyTlsTitle", { name }) : t("useProfile.proxyTlsTitleMany"),
+      message: name ? t("useProfile.proxyTlsMessage") : t("useProfile.proxyTlsMessageMany"),
+      buttons: [
+        { label: t("useProfile.proxyTlsSettings"), value: "settings" },
+        { label: t("useProfile.proxyTlsPlain"), value: "plain" },
+        { label: t("useProfile.proxyTlsOn"), value: "tls", primary: true },
+      ],
+    });
+    return choice === "tls" || choice === "plain" || choice === "settings" ? choice : "cancel";
+  })();
+  if (shared) shared.asking = asking;
+  const answer = await asking;
+  if (shared) shared.answer = answer;
+  if (answer === "settings") void useNav.getState().openSettings("profiles", { row: "proxy-tls" });
+  return answer;
+}
+
+/** Thrown inside a start the person held back at the TLS question: not a failure. */
+const TLS_HELD = Symbol("tls-held");
+
 /// What the store asks of the list's UI state. `useProfileUi` imports this
 /// module, so it registers these rather than being imported (as
 /// `setOnFolderRenamed` and `setOnAssign` do).
@@ -766,9 +802,21 @@ export const useProfile = create<ProfileStore>((set, get) => ({
         if (justExited || stopConfirmed) get().reload();
       } catch {}
     };
+    // Hidden (the tray, minimized) it asks every 10 s: what reacts to an exit
+    // then (an update waiting on it) still does, a little later.
+    let handle: ReturnType<typeof setInterval> | undefined;
+    const arm = () => {
+      clearInterval(handle);
+      handle = setInterval(tick, document.hidden ? 10_000 : 2000);
+    };
+    const onVisibility = () => {
+      if (!document.hidden) void tick();
+      arm();
+    };
     tick();
-    const handle = setInterval(tick, 2000);
-    return () => { cancelled = true; clearInterval(handle); };
+    arm();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => { cancelled = true; clearInterval(handle); document.removeEventListener("visibilitychange", onVisibility); };
   },
 
   rememberFolder: (f) => {
@@ -917,6 +965,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       if (choice === "assign") { onAssign?.([p.id]); return null; }
       if (choice !== "start") return null;
     }
+    // One TLS answer for this start, its password retries included (a batch shares its own).
+    const tlsAsk: TlsAsk = opts?.tls ?? {};
     // The launch itself, with a protected profile's password. A wrong one is
     // thrown for the dialog to say, with nothing marked failed.
     const go = async (password?: string): Promise<string | null> => {
@@ -927,7 +977,14 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       let settled!: () => void;
       launching.set(p.id, new Promise<void>((done) => { settled = done; }));
       try {
-        await launch(p.id, password);
+        try {
+          await launch(p.id, password, tlsAsk.answer === "tls" || tlsAsk.answer === "plain" ? tlsAsk.answer : undefined);
+        } catch (e) {
+          if (!asksProxyTls(e)) throw e;
+          const answer = await answerProxyTls(tlsAsk, tlsAsk.many ? null : current.name);
+          if (answer !== "tls" && answer !== "plain") throw TLS_HELD;
+          await launch(p.id, password, answer);
+        }
         // A launch longer than the poll's patience (`PENDING_MS`) was dropped
         // from `running` meanwhile; it is running now, and a cancel stops it.
         if (get().running[p.id] === undefined) markStarted(set, get, p.id);
@@ -936,6 +993,11 @@ export const useProfile = create<ProfileStore>((set, get) => ({
         if (!opts?.quiet && !get().cancelling.has(p.id)) announce(t("useProfile.startedAnnounce", { name: current.name }));
         return null;
       } catch (e) {
+        if (e === TLS_HELD) {
+          set({ pending: without(get().pending, [p.id]), running: without(get().running, [p.id]) });
+          opts?.skipped?.add(p.id);
+          return null;
+        }
         if (get().cancelling.has(p.id)) {
           // The person cancelled it, and the launch ended (the backend's
           // "cancelled" error, or a failure on its way): a choice, not a
@@ -1056,7 +1118,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     const [id] = await realIds([given.id]);
     if (!id) return;
     const p = get().profiles.find((x) => x.id === id) ?? given;
-    const refused = isTeamRow(p) ? t("errors.teamNotYet") : lockedRefusal(p);
+    // A team's comes from its session on the server (#173): Cookies and Start, not open elsewhere.
+    const refused = lockedRefusal(p) ?? (isTeamRow(p) ? profileRefusal(p, "cookies") ?? startRefusal(p) : null);
     if (refused) { toast.fail({ title: t("useProfile.cookiesExportFailed", { name: p.name }), detail: refused, subject: p.name }); return; }
     try {
       const path = await saveDialog({
@@ -1077,7 +1140,7 @@ export const useProfile = create<ProfileStore>((set, get) => ({
   importCookies: async (given) => {
     const [id] = await realIds([given.id]);
     if (!id) return;
-    const refused = isTeamRow(given) ? t("errors.teamNotYet") : lockedRefusal(given);
+    const refused = lockedRefusal(given) ?? (isTeamRow(given) ? profileRefusal(given, "cookies") ?? startRefusal(given) : null);
     if (refused) { toast.fail({ title: t("useProfile.cookiesImportFailed", { name: given.name }), detail: refused, subject: given.name }); return; }
     if (get().running[id]) { toast.err(t("useProfile.stopBeforeCookieImport")); return; }
     try {
@@ -1353,7 +1416,16 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     // Per launch, not fixed: two fleets must not share session files.
     const group = `fleet-${Date.now().toString(36)}`;
     try {
-      const name = await syncLaunch(ok, group);
+      let name: string;
+      try {
+        name = await syncLaunch(ok, group);
+      } catch (e) {
+        // One TLS question for the group, asked before any of it starts.
+        if (!asksProxyTls(e)) throw e;
+        const answer = await answerProxyTls(undefined, null);
+        if (answer !== "tls" && answer !== "plain") return false;
+        name = await syncLaunch(ok, group, answer);
+      }
       set({ syncGroup: name });
       toast.ok(t("useProfile.synchronisingProfiles", { n: ok.length }));
       return true;
@@ -1408,13 +1480,14 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     const total = todo.length;
     const prog = total > 1 ? toast.progress({ title: t("useProfile.startingMany", { done: 0, total }), total }) : null;
     const errors: { p: ProfileMeta; message: string }[] = [];
-    // Protected ones whose password the person did not give: left as they are.
+    // Protected ones whose password the person did not give, and those held at the TLS question: left as they are.
     const unasked = new Set<string>();
+    const tls: TlsAsk = { many: todo.length > 1 };
     let done = 0;
     // One at a time, as before: each launch probes the network first, and each
     // protected one asks its password in turn.
     for (const p of todo) {
-      const message = await get().startStop(p, { directChecked: true, quiet: prog !== null, skipped: unasked });
+      const message = await get().startStop(p, { directChecked: true, quiet: prog !== null, skipped: unasked, tls });
       if (message) { errors.push({ p, message }); failed.push(p.id); }
       else if (unasked.has(p.id)) failed.push(p.id);
       done++;

@@ -18,6 +18,15 @@ pub fn loads_extensions_alone(bin: &Path) -> bool {
     has_marker(bin, LOAD_EXTENSION_MARKER)
 }
 
+/// The engine's --shardx-proxy-tls-floor: an engine with it checks a proxy's certificate
+/// against the ShardX proxy roots; an older one refuses it (ERR_PROXY_CERTIFICATE_INVALID).
+const PROXY_TLS_MARKER: &[u8] = b"shardx-proxy-tls-floor";
+
+/// Whether an http:// proxy may go to the engine at `bin` as https://.
+pub fn checks_proxy_roots(bin: &Path) -> bool {
+    has_marker(bin, PROXY_TLS_MARKER)
+}
+
 type Stamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
 
 /// One read per engine version: the answer is kept against the size and mtime
@@ -168,6 +177,16 @@ mod tests {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
         p.to_path_buf()
+    }
+
+    #[test]
+    fn tls_to_the_proxy_needs_an_engine_with_the_roots() {
+        let d = dir("tls");
+        let mut with = vec![0x5a_u8; 4096];
+        with.extend_from_slice(PROXY_TLS_MARKER);
+        assert!(checks_proxy_roots(&write(&d.join("new/chrome"), &with)));
+        assert!(!checks_proxy_roots(&write(&d.join("old/chrome"), &code(true))));
+        assert!(!checks_proxy_roots(&d.join("none/chrome")));
     }
 
     #[test]

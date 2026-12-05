@@ -54,6 +54,45 @@ export type RunSettings = {
   start: string;
 };
 
+export type ScheduleKind = "once" | "interval" | "daily" | "weekly";
+
+/** When a project runs on its own, in this computer's local time (#220). It
+ *  travels with the project and fires on one computer, the one a save names. */
+export type Schedule = {
+  enabled: boolean;
+  kind: ScheduleKind;
+  /** Once: local "YYYY-MM-DDTHH:MM". */
+  at: string;
+  /** Interval: minutes between runs. */
+  every_minutes: number;
+  /** Daily and weekly: local "HH:MM". */
+  times: string[];
+  /** Weekly: 1 Monday to 7 Sunday. */
+  days: number[];
+  /** The computer it fires on; empty asks the save to make it this one. */
+  device_id: string;
+  device_name: string;
+  /** Unix seconds the rule last changed: an interval counts from here. */
+  since: number;
+};
+
+/** What the timer did with a project's last scheduled run. */
+export type ScheduleResult = "running" | "finished" | "failed" | "stopped" | "skipped" | "missed" | "refused";
+
+export type ScheduleLast = { due: number; at: number; result: ScheduleResult; note: string };
+
+/** A project's schedule as the backend sees it now (`automation_schedules`). */
+export type ScheduleView = {
+  project_id: string;
+  enabled: boolean;
+  /** It fires on this computer. */
+  here: boolean;
+  device_name: string;
+  /** Unix seconds; null when off, on another computer, or nothing is ahead. */
+  next_at: number | null;
+  last: ScheduleLast | null;
+};
+
 export type Project = {
   id: string;
   name: string;
@@ -63,6 +102,7 @@ export type Project = {
   /** Request-interception rules mounted before the first navigation of every
    *  profile this project drives. */
   rules?: TrafficRule[];
+  schedule?: Schedule | null;
   created_at: number;
   updated_at: number;
   /** A team's revision of it, as read; a save from an older one is refused as stale. None in the personal space. */
@@ -140,6 +180,30 @@ export type Frame = {
   scroll_y: number;
 };
 
+/** One of the live profile's open tabs (cdp.rs `Tab`). */
+export type BrowserTabInfo = {
+  /** The browser's target id. */
+  id: string;
+  /** 1-based, in the order the tabs opened: what a "Switch tab" step counts. */
+  index: number;
+  url: string;
+  title: string;
+  /** The tab whose page opened this one, when the browser says. */
+  opener: string;
+  /** The tab the live view shows and steps drive. */
+  active: boolean;
+  seq: number;
+  seen: boolean;
+};
+
+/** `automation:tabs`: what changed, and the tabs as they are now. */
+export type TabsEvent = {
+  profile_id: string;
+  method: string;
+  params: { targetInfo?: { targetId?: string; openerId?: string; url?: string }; targetId?: string };
+  tabs: BrowserTabInfo[];
+};
+
 /** What a recorded right-click resolved to, resolved natively in the browser. */
 export type Picked = {
   /** Empty when nothing unique was found; the step falls back to the point. */
@@ -169,7 +233,18 @@ export type RunState = {
   running: boolean;
   workers: WorkerState[];
   log: string[];
+  /** What started it: Run or the local API, or the project's schedule. */
+  trigger?: "manual" | "schedule";
 };
+
+/** A run without its log. `seq` tells it from the project's earlier runs; `log_total` counts every line it logged. */
+export type RunSummary = Omit<RunState, "log"> & { seq: number; log_total: number; last_at: number };
+
+/** Every run as of `rev`; `runs` is null when nothing changed since the rev asked with. */
+export type Fleet = { rev: number; runs: RunSummary[] | null };
+
+/** Part of a run's log: `lines[0]` is line number `start` of the `total` logged. */
+export type LogSlice = { seq: number; start: number; total: number; lines: string[] };
 
 export type NeedsSecret = { block_id: string; label: string; params: string[] };
 

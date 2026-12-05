@@ -340,7 +340,10 @@ function ParamField({ block, prm, onParam, onSecret }: {
               aria-labelledby={`${id}-label`}
               value={String(block.params[prm.name] ?? prm.default ?? "")}
               onChange={(v) => onParam(block.id, prm.name, v)}
-              options={prm.options.map((o) => ({ value: o, label: o === "" ? t("stepDetails.anyOption") : optionText(o) }))}
+              options={prm.options.map((o) => ({
+                value: o,
+                label: o === "" ? t("stepDetails.anyOption") : prm.optionLabels?.[o] ? t(prm.optionLabels[o]) : optionText(o),
+              }))}
             />
           </div>,
         )}

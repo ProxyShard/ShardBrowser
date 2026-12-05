@@ -555,6 +555,7 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
             .cloned()
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`fingerprint` must be an object"))?;
         cfg.remove("_meta");
+        crate::icu_locale_follows_language(&stored.config, &mut cfg);
         stored.config = cfg;
     }
     if let Some(n) = body.name.as_ref() {
@@ -675,20 +676,36 @@ fn fail_locked(fallback: StatusCode) -> impl Fn(anyhow::Error) -> ApiError {
 
 #[derive(Deserialize, Default)]
 struct StartReq {
+    /// `true`, `false` or `"light"` (one process; a page crash closes the browser).
     #[serde(default)]
-    headless: bool,
+    headless: Value,
+    /// A window without the engine's idle extras; absent follows the setting.
+    #[serde(default)]
+    lean: Option<bool>,
     /// A protected profile's password (#127).
     #[serde(default)]
     password: Option<String>,
 }
 
-/// Launch with CDP; body `{ "headless": true, "password": "…" }`, both optional.
+/// `headless` as sent: absent/null/false, true, or "light".
+fn look_of(body: &StartReq) -> Result<crate::launch::Look, String> {
+    let (headless, light) = match &body.headless {
+        Value::Null | Value::Bool(false) => (false, false),
+        Value::Bool(true) => (true, false),
+        Value::String(m) if m == "light" => (true, true),
+        other => return Err(format!("headless must be true, false or \"light\", not {other}")),
+    };
+    Ok(crate::launch::Look { headless, light, lean: body.lean })
+}
+
+/// Launch with CDP; body `{ "headless": true | "light", "lean": true, "password": "…" }`, all optional.
 async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> ApiResult {
     let Json(body) = body.unwrap_or_default();
-    let outcome = crate::launch::launch_profile_unlocked(&id, true, body.headless, 0, "", body.password.as_deref())
+    let look = look_of(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let outcome = crate::launch::launch_profile_unlocked(&id, true, look, 0, "", body.password.as_deref(), crate::launch::ProxyTls::Unattended)
         .await
         .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let headless = body.headless;
+    let headless = if look.light { json!("light") } else { json!(look.headless) };
     Ok(Json(json!({
         "profile_id": id,
         "pid": outcome.pid,
@@ -699,8 +716,8 @@ async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> 
 }
 
 async fn stop_profile(Path(id): Path<String>) -> ApiResult {
-    // Only the space in use: another space's profile is not there for the API.
-    if !space::profile::in_active_space(&id) {
+    // The space in use, or a browser this launcher left open in another (#178).
+    if !space::profile::in_active_space(&id) && !crate::process::Tracker::shared().is_running(&id) {
         return Err(refusal(&CmdError::Missing(format!("no profile {id} here"))));
     }
     let stopped = crate::process::Tracker::shared()
@@ -711,8 +728,8 @@ async fn stop_profile(Path(id): Path<String>) -> ApiResult {
 }
 
 async fn export_cookies(Path(id): Path<String>) -> ApiResult {
-    let pass = crate::space::perm::cookies(&id).map_err(fail(StatusCode::FORBIDDEN))?;
-    let cookies = crate::space::cookies::export(&pass)
+    let cookies = crate::space::cookies::export_profile(&id)
+        .await
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(json!({ "cookies": cookies })))
 }
@@ -730,15 +747,15 @@ async fn import_cookies(Path(id): Path<String>, Json(body): Json<ImportCookiesRe
             "stop the profile before importing cookies",
         ));
     }
-    let pass = crate::space::perm::cookies(&id).map_err(fail(StatusCode::FORBIDDEN))?;
-    let n = crate::space::cookies::import(&pass, &body.cookies)
+    let n = crate::space::cookies::import_profile(&id, body.cookies)
+        .await
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(json!({ "imported": n })))
 }
 
-/// The profiles of the space in use that are running.
+/// The running profiles of the space in use, then those left open in another (`elsewhere`).
 async fn list_running() -> Json<Value> {
-    Json(json!(space::running()))
+    Json(json!(space::running_everywhere()))
 }
 
 async fn list_fingerprints() -> ApiResult {
@@ -1489,11 +1506,39 @@ async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
     }
     let project: crate::space::automation::Project = serde_json::from_value(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a project: {e}")))?;
+    if let Some(s) = &project.schedule {
+        crate::schedule::check(s).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
     let saved = crate::space::automation::save(Door("PUT /automation/projects/:id"), &t, project)
         .await
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
     crate::notify_store_changed("automation");
     Ok(Json(serde_json::to_value(saved).unwrap_or(Value::Null)))
+}
+
+/// Sets or clears (null) one project's schedule; the rest of the project is left alone.
+async fn set_schedule(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
+    let mut project = find_project(&id)?;
+    let schedule: Option<crate::space::automation::Schedule> = serde_json::from_value(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a schedule: {e}")))?;
+    if let Some(s) = &schedule {
+        crate::schedule::check(s).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    project.schedule = schedule;
+    let saved = crate::space::automation::save(Door("PUT /automation/projects/:id/schedule"), &t, project)
+        .await
+        .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
+    crate::notify_store_changed("automation");
+    Ok(Json(serde_json::to_value(saved).unwrap_or(Value::Null)))
+}
+
+/// Each scheduled project: where it fires, its next run and how the last scheduled one went.
+async fn list_schedules() -> ApiResult {
+    crate::space::ready().await;
+    let projects = crate::space::automation::list().map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let lasts = crate::schedule::last_runs();
+    let views = crate::schedule::views(&projects, &crate::team::device_id(), &lasts, chrono::Utc::now(), &chrono::Local);
+    Ok(Json(serde_json::to_value(views).unwrap_or(Value::Null)))
 }
 
 async fn delete_project(Extension(t): Extension<Ticket>, Path(id): Path<String>) -> ApiResult {
@@ -1698,12 +1743,14 @@ fn router() -> Router {
             get(get_project).put(save_project).delete(delete_project),
         )
         .route("/automation/projects/:id/duplicate", post(duplicate_project))
+        .route("/automation/projects/:id/schedule", put(set_schedule))
         .route("/automation/projects/:id/export", get(export_project))
         .route("/automation/projects/:id/run", post(run_project))
         .route("/automation/projects/:id/stop", post(stop_project))
         .route("/automation/projects/:id/status", get(project_status))
         .route("/automation/import", post(import_project))
         .route("/automation/runs", get(list_runs))
+        .route("/automation/schedules", get(list_schedules))
         .route("/automation/modules", get(list_modules).post(install_module))
         .route("/automation/modules/:id", delete(remove_module))
         .route_layer(middleware::from_fn(in_space))

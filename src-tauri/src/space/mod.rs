@@ -224,6 +224,8 @@ pub async fn settle() {
     if let Some(team) = &team {
         cache::reload(team, tell.clone()).await;
     }
+    // Another space's projects: the schedule timer arms what fires here now.
+    crate::schedule::wake();
     for topic in cache::all_topics() {
         tell("store-changed", serde_json::json!(topic));
     }
@@ -247,13 +249,22 @@ pub fn forget_teams() -> Result<()> {
 /// The running browsers of the space in use; a team profile's CDP address only
 /// with Cookies on it now, since CDP reads every cookie.
 pub fn running() -> Vec<crate::process::RunningProfile> {
+    let mut all = running_everywhere();
+    all.retain(|r| !r.elsewhere);
+    all
+}
+
+/// [`running`], plus this launcher's browsers left open in another space: marked, without CDP,
+/// so a profile started before a switch still shows and can be stopped (#178).
+pub fn running_everywhere() -> Vec<crate::process::RunningProfile> {
     let mut all = crate::process::Tracker::shared().running();
-    all.retain(|r| profile::in_active_space(&r.profile_id));
     for r in &mut all {
-        if r.cdp.is_some() && !may_debug(&r.profile_id) {
+        r.elsewhere = !profile::in_active_space(&r.profile_id);
+        if r.cdp.is_some() && (r.elsewhere || !may_debug(&r.profile_id)) {
             r.cdp = None;
         }
     }
+    all.sort_by_key(|r| r.elsewhere);
     all
 }
 
@@ -286,7 +297,7 @@ pub mod profile {
     use std::path::PathBuf;
 
     pub use super::write::{Made, SaveOpts};
-    pub use local::{claimed_screen, claims_mobile, names_a_window, OpenOn, Origin, ProfileMeta, StoredProfile};
+    pub use local::{claimed_screen, claims_mobile, fit_window_to_screen, names_a_window, OpenOn, Origin, ProfileMeta, StoredProfile};
 
     fn missing_here(id: &str) -> anyhow::Error {
         CmdError::Missing(format!("no profile {id} in your own space")).into()
@@ -420,7 +431,9 @@ pub mod profile {
     }
 
     /// Saves a profile built whole (the editor, the API); new when its id is empty.
-    pub async fn save(door: Door, t: &Ticket, stored: StoredProfile, opts: SaveOpts) -> Result<ProfileMeta> {
+    pub async fn save(door: Door, t: &Ticket, mut stored: StoredProfile, opts: SaveOpts) -> Result<ProfileMeta> {
+        // No window bigger than the screen it claims, whoever wrote it (#215).
+        fit_window_to_screen(&mut stored.config);
         match t.team() {
             Some(team) => Ok(write::save_profile(door, t, team, stored, opts).await?),
             None => {
@@ -655,6 +668,10 @@ pub mod profile {
         local::fill_missing_window(id, window)
     }
 
+    pub fn fit_stored_window(id: &str) -> Result<bool> {
+        local::fit_stored_window(id)
+    }
+
     pub fn touch_launched(id: &str, proxy_id: Option<String>) -> Result<()> {
         local::touch_launched(id, proxy_id)
     }
@@ -684,9 +701,11 @@ pub mod proxy {
 
     pub use local::{
         can_send_udp_directly, country_to_locale, country_to_timezone, geo_check, geo_check_via,
-        parse_bulk, parse_single, probe, probe_udp, rotation_get, rotation_ids, rotation_set, ChangeIp,
-        GeoInfo, ProxyEntry, ProxyKind, TestSnapshot,
+        parse_bulk, parse_single, probe, probe_udp, probe_udp_reach, rotation_get, rotation_ids, rotation_set,
+        ChangeIp, GeoInfo, ProxyEntry, ProxyKind, TestSnapshot, UdpReach,
     };
+    /// TLS to an HTTP proxy: its check, the setting and the engine's switches.
+    pub use super::local::proxy_tls as tls;
 
     /// Opens `id`'s change-IP link and reads the new exit (#162); the proxy's
     /// test is then run again so the list shows it. A team's proxy needs Edit:
@@ -1206,7 +1225,7 @@ pub mod automation {
 
     #[cfg(feature = "automation")]
     pub use local::{Block, Branch};
-    pub use local::{Bundle, Project};
+    pub use local::{Bundle, Project, Schedule, ScheduleKind};
     // Only the runner's tests build settings by hand.
     #[cfg(all(test, feature = "automation"))]
     pub use local::RunSettings;
@@ -1229,15 +1248,22 @@ pub mod automation {
         }
     }
 
-    /// In a team, a secret value is kept on this machine and sent blank.
-    pub async fn save(door: Door, t: &Ticket, project: Project) -> Result<Project> {
-        match t.team() {
+    /// In a team, a secret value is kept on this machine and sent blank. A
+    /// schedule is checked, and bound to this computer when its rule changed.
+    pub async fn save(door: Door, t: &Ticket, mut project: Project) -> Result<Project> {
+        if project.schedule.is_some() {
+            let old = list()?.into_iter().find(|p| p.id == project.id).and_then(|p| p.schedule);
+            crate::schedule::settle_for_save(old.as_ref(), &mut project.schedule)?;
+        }
+        let saved = match t.team() {
             Some(team) => items::save_project(door, t, team, project).await,
             None => {
                 t.still()?;
                 local::save(project)
             }
-        }
+        };
+        crate::schedule::wake();
+        saved
     }
 
     pub async fn duplicate(door: Door, t: &Ticket, id: &str) -> Result<Project> {
@@ -1251,13 +1277,15 @@ pub mod automation {
     }
 
     pub async fn delete(door: Door, t: &Ticket, id: &str) -> Result<()> {
-        match t.team() {
+        let done = match t.team() {
             Some(team) => items::delete_project(door, t, team, id).await,
             None => {
                 t.still()?;
                 local::delete(id)
             }
-        }
+        };
+        crate::schedule::wake();
+        done
     }
 
     /// Taking a team's project out needs the team's TakeOut.
@@ -1333,6 +1361,28 @@ pub mod cookies {
     pub fn import(pass: &Granted<Cookies>, cookies: &[Cookie]) -> Result<usize> {
         let udd = super::profile::user_data_dir(pass.profile_id())?;
         local::import(&udd, cookies)
+    }
+
+    /// The team in use, when `id` is one of its profiles.
+    fn team_of(id: &str) -> Option<String> {
+        crate::team::active_team().filter(|team| super::cache::has_profile(team, id))
+    }
+
+    /// A profile's cookies, from whichever space has it: this machine's browser
+    /// data, or a team's session on its server (open.rs, #173).
+    pub async fn export_profile(id: &str) -> Result<Vec<Cookie>> {
+        if let Some(team) = team_of(id) {
+            return super::open::export_cookies(&team, id).await;
+        }
+        export(&super::perm::cookies(id)?)
+    }
+
+    /// Cookies merged into a stopped profile, in whichever space has it.
+    pub async fn import_profile(id: &str, cookies: Vec<Cookie>) -> Result<usize> {
+        if let Some(team) = team_of(id) {
+            return super::open::import_cookies(&team, id, cookies).await;
+        }
+        import(&super::perm::cookies(id)?, &cookies)
     }
 }
 

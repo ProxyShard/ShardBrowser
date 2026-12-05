@@ -4,6 +4,7 @@ import { refusal } from "../../entities/sync/lib/refusals";
 import { EXTENSION_TOO_BIG_RE, FORBIDDEN_RE, TEAM_REFUSALS } from "../api/teamRefusals";
 import { LOCK_REFUSALS } from "../api/lockRefusals";
 import { AUTOMATION_REFUSALS } from "../api/automationRefusals";
+import { PROXY_TLS_ASK } from "../api/proxyTls";
 import { fmtBytes } from "./format";
 
 const LEASED = refusal(SYNC_REFUSALS.leased);
@@ -78,6 +79,8 @@ const KNOWN: ReadonlyArray<readonly [RegExp, string]> = [
   [phrase(LOCK_REFUSALS.closeFirst), "errors.closeProfileFirst"],
   [phrase(LOCK_REFUSALS.syncOn), "errors.passwordSyncOn"],
   [phrase(LOCK_REFUSALS.notAvailable), "errors.lockedNotAvailable"],
+  // A start stopped to ask about TLS to its proxy (launch.rs); the list asks, other doors say so.
+  [phrase(PROXY_TLS_ASK), "errors.proxyTlsAsk"],
   // The automation studio's start (lib.rs automation_launch, space::cdp_pass).
   [phrase(AUTOMATION_REFUSALS.openWithout), "errors.openWithoutAutomation"],
   [phrase(AUTOMATION_REFUSALS.didNotClose), "errors.didNotClose"],

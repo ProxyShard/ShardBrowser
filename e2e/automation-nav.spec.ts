@@ -66,7 +66,7 @@ test("Esc returns when nothing is focused, not while typing", async ({ page }) =
   await expect(name).toBeVisible();
 
   // And a popover.
-  await page.locator("main header").locator("button[aria-haspopup='dialog']").click();
+  await page.locator("main header").locator("button[aria-haspopup='dialog']:not([data-schedule-button])").click();
   const popover = page.getByRole("dialog", { name: "Run settings" });
   await expect(popover).toBeVisible();
   await page.keyboard.press("Escape");

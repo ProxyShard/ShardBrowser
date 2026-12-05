@@ -5,7 +5,7 @@ import { SettingRow, SettingsGroup, type SettingsProps } from "../SettingRow";
 
 export function HelperSection({ s, setS }: SettingsProps) {
   const t = useT();
-  const on = s.helper_enabled ?? true;
+  const on = s.helper_enabled ?? false;
   return (
     <SettingsGroup>
       <SettingRow

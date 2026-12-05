@@ -37,6 +37,55 @@ pub struct RunState {
     pub running: bool,
     pub workers: Vec<WorkerState>,
     pub log: Vec<String>,
+    /// "manual" (Run, the local API) or "schedule" (#220).
+    pub trigger: &'static str,
+    /// Tells this run from the project's earlier ones; not in the API's answer.
+    #[serde(skip)]
+    pub seq: u64,
+    /// Lines logged since the start; `log` is the tail that ends with the last of them.
+    #[serde(skip)]
+    pub log_total: u64,
+    /// When the last line was logged (seconds); `started_at` before the first.
+    #[serde(skip)]
+    pub last_at: u64,
+}
+
+/// A run without its log, for the launcher's own lists, which ask every second or so.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunSummary {
+    pub seq: u64,
+    pub project_id: String,
+    pub project_name: String,
+    pub started_at: u64,
+    pub running: bool,
+    pub workers: Vec<WorkerState>,
+    pub log_total: u64,
+    pub last_at: u64,
+    pub trigger: &'static str,
+}
+
+/// Every run's summary as of `rev`; `runs` is None when nothing changed since the caller's rev.
+#[derive(Debug, Serialize)]
+pub struct Fleet {
+    pub rev: u64,
+    pub runs: Option<Vec<RunSummary>>,
+}
+
+/// Part of one run's log: `lines[0]` is line number `start` of the `total` logged.
+#[derive(Debug, Clone, Serialize)]
+pub struct LogSlice {
+    pub seq: u64,
+    pub start: u64,
+    pub total: u64,
+    pub lines: Vec<String>,
+}
+
+/// Moves on with every change to any run, so an unchanged fleet costs one number to report.
+static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn changed() {
+    REV.fetch_add(1, Ordering::SeqCst);
 }
 
 struct Run {
@@ -80,6 +129,70 @@ pub fn all() -> Vec<RunState> {
         .collect()
 }
 
+/// What `all` says minus the logs; only the rev while `since` is still current.
+pub fn fleet(since: Option<u64>) -> Fleet {
+    // Read before the states: a change made meanwhile moves REV past it and is asked again.
+    let rev = REV.load(Ordering::SeqCst);
+    if since == Some(rev) {
+        return Fleet { rev, runs: None };
+    }
+    let Ok(g) = runs().lock() else { return Fleet { rev, runs: Some(Vec::new()) } };
+    let runs = g
+        .values()
+        .filter_map(|r| {
+            let s = r.state.lock().ok()?;
+            Some(RunSummary {
+                seq: s.seq,
+                project_id: s.project_id.clone(),
+                project_name: s.project_name.clone(),
+                started_at: s.started_at,
+                running: s.running,
+                workers: s.workers.clone(),
+                log_total: s.log_total,
+                last_at: s.last_at,
+                trigger: s.trigger,
+            })
+        })
+        .collect();
+    Fleet { rev, runs: Some(runs) }
+}
+
+/// The run's lines from number `from` on, at most the last `max`; from its first line
+/// when `seq` is not this run's (a new run, or the caller has none yet).
+pub fn log_since(project_id: &str, seq: u64, from: u64, max: u64) -> Option<LogSlice> {
+    let run = runs().lock().ok()?.get(project_id)?.clone();
+    let s = run.state.lock().ok()?;
+    let from = if s.seq == seq { from } else { 0 };
+    let (start, lines) = tail_from(&s.log, s.log_total, from, max);
+    Some(LogSlice { seq: s.seq, start, total: s.log_total, lines: lines.to_vec() })
+}
+
+/// `log` holds the last lines of `total`: the part from line `from` on, cut to the last `max`.
+fn tail_from(log: &[String], total: u64, from: u64, max: u64) -> (u64, &[String]) {
+    let first = total.saturating_sub(log.len() as u64);
+    let lo = from.max(first).max(total.saturating_sub(max)).min(total);
+    (lo, &log[(lo - first) as usize..])
+}
+
+/// A line in the log of the project's run going now, from outside it; nothing when none goes.
+pub fn note(project_id: &str, line: String) {
+    let run = runs().lock().ok().and_then(|g| g.get(project_id).cloned());
+    if let Some(r) = run.filter(|r| r.state.lock().map(|s| s.running).unwrap_or(false)) {
+        r.log(line);
+    }
+}
+
+/// How a run that is over ended: failed if a worker failed, else stopped if one was stopped.
+fn outcome(s: &RunState) -> &'static str {
+    if s.workers.iter().any(|w| w.status == "failed") {
+        "failed"
+    } else if s.workers.iter().any(|w| w.status == "stopped") {
+        "stopped"
+    } else {
+        "finished"
+    }
+}
+
 pub fn stop(project_id: &str) {
     if let Ok(g) = runs().lock() {
         if let Some(r) = g.get(project_id) {
@@ -118,7 +231,8 @@ fn prune_logs(keep: usize) {
 impl Run {
     fn log(&self, line: impl Into<String>) {
         let line = line.into();
-        let stamped = format!("[{}] {line}", now());
+        let at = now();
+        let stamped = format!("[{at}] {line}");
         let mut path = None;
         if let Ok(mut s) = self.state.lock() {
             s.log.push(stamped.clone());
@@ -128,7 +242,10 @@ impl Run {
             if s.log.len() > 2000 {
                 s.log.drain(0..500);
             }
+            s.log_total += 1;
+            s.last_at = at;
             path = log_path(&s.project_id, s.started_at);
+            changed();
         }
         if let Some(p) = path {
             use std::io::Write;
@@ -142,6 +259,7 @@ impl Run {
         if let Ok(mut s) = self.state.lock() {
             if let Some(w) = s.workers.get_mut(idx) {
                 f(w);
+                changed();
             }
         }
     }
@@ -445,9 +563,29 @@ impl CallCtx {
     /// The raw parameters are searched, not the expanded ones: by the time a
     /// value is substituted it is indistinguishable from one the operator typed,
     /// which is the whole point of the attack.
-    fn refuse_laundering(&self, block: &automation::Block) -> Result<()> {
+    fn refuse_laundering(&self, block: &automation::Block, vars: &HashMap<String, String>) -> Result<()> {
         const SINKS: [&str; 3] = ["script.run", "traffic.editResponse", "traffic.fulfill"];
-        if self.tainted.is_empty() || !SINKS.contains(&block.kind.as_str()) {
+        if self.tainted.is_empty() {
+            return Ok(());
+        }
+        // An address a module wrote may be opened, but only as a web page: `javascript:` would run its text.
+        if matches!(block.kind.as_str(), "goto" | "tab.open") {
+            let raw = param(&block.params, "url").unwrap_or("");
+            if self.tainted.iter().any(|name| raw.contains(&format!("{{{{{name}}}}}"))) {
+                let url = expand(raw, vars);
+                let url = url.trim();
+                let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+                let blank = url.is_empty() || url.eq_ignore_ascii_case("about:blank");
+                if !blank && scheme != "http" && scheme != "https" {
+                    return Err(anyhow!(
+                        "\"{}\" would open a \"{scheme}\" address a module wrote — only http and https are opened from a module's value",
+                        block.kind
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        if !SINKS.contains(&block.kind.as_str()) {
             return Ok(());
         }
         let raw = block.params.to_string();
@@ -772,18 +910,7 @@ async fn await_load(
     let poll = async move {
         loop {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let rs = cdp::page_call(
-                &pid,
-                "Runtime.evaluate",
-                json!({ "expression": "document.readyState", "returnByValue": true }),
-            )
-            .await
-            .ok()
-            .and_then(|v| {
-                v.get("result")
-                    .and_then(|r| r.get("value"))
-                    .and_then(|s| s.as_str().map(str::to_string))
-            });
+            let rs = ready_state(&pid).await;
             if rs.as_deref() == Some("complete") && current_url(&pid).await != was {
                 return;
             }
@@ -800,6 +927,113 @@ async fn await_load(
         None => {
             let _ = tokio::time::timeout(timeout, poll).await;
         }
+    }
+}
+
+async fn ready_state(profile: &str) -> Option<String> {
+    cdp::page_call(
+        profile,
+        "Runtime.evaluate",
+        json!({ "expression": "document.readyState", "returnByValue": true }),
+    )
+    .await
+    .ok()
+    .and_then(|v| {
+        v.get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|s| s.as_str().map(str::to_string))
+    })
+}
+
+/// Waits for a tab the run just moved to: loaded, and past the blank page a new tab starts on.
+/// A popup the page writes into itself stays blank, so blank and loaded for 3 s is settled too.
+async fn settle_tab(profile: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut blank_since: Option<Instant> = None;
+    while Instant::now() < deadline {
+        let ready = ready_state(profile).await.as_deref() == Some("complete");
+        let url = current_url(profile).await;
+        let blank = url.is_empty() || url == "about:blank";
+        if ready && !blank {
+            return;
+        }
+        if ready {
+            if blank_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+                return;
+            }
+        } else {
+            blank_since = None;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// How long a click that should open a tab is given to do it.
+const FOLLOW_WAIT_S: f64 = 10.0;
+
+/// A click or tap set to go on in the tab it opens.
+fn follows_new_tab(kind: &str, p: &Value) -> bool {
+    matches!(kind, "click" | "doubleClick" | "touch.tap") && param(p, "newTab") == Some("follow")
+}
+
+/// The tab a step names by number, address or title; empty when it names none.
+fn tab_query(p: &Value, vars: &HashMap<String, String>) -> Result<cdp::TabQuery> {
+    let index = match param_f64(p, "index", vars) {
+        Some(n) if n >= 1.0 && n.fract() == 0.0 => Some(n as usize),
+        Some(n) => return Err(anyhow!("a tab number counts from 1, and {} is not one", tidy(n))),
+        None => None,
+    };
+    let text = |k: &str| param(p, k).map(|s| expand(s, vars)).unwrap_or_default();
+    Ok(cdp::TabQuery { index, url: text("url"), title: text("title") })
+}
+
+/// What a tab query asks for, for a message.
+fn describe_tab(q: &cdp::TabQuery) -> String {
+    let mut parts = Vec::new();
+    if let Some(i) = q.index {
+        parts.push(format!("number {i}"));
+    }
+    if !q.url.trim().is_empty() {
+        parts.push(format!("an address with \"{}\"", q.url.trim()));
+    }
+    if !q.title.trim().is_empty() {
+        parts.push(format!("a title with \"{}\"", q.title.trim()));
+    }
+    parts.join(" and ")
+}
+
+/// A tab for the log: its number and address.
+fn tab_line(profile: &str, id: &str) -> String {
+    match cdp::tabs(profile).into_iter().find(|t| t.id == id) {
+        Some(t) if t.url.is_empty() => format!("tab {}", t.index),
+        Some(t) => format!("tab {} ({})", t.index, t.url),
+        None => "a tab".into(),
+    }
+}
+
+/// Moves to a tab the run has not been on and waits for it to load.
+async fn enter_tab(profile: &str, id: &str) -> Result<()> {
+    cdp::activate(profile, id).await?;
+    settle_tab(profile, Duration::from_secs(30)).await;
+    Ok(())
+}
+
+/// After a click that should open a tab: the tab that appeared after `before`, made current.
+async fn follow_new_tab(profile: &str, before: u64, run: &Run) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs_f64(FOLLOW_WAIT_S);
+    loop {
+        if let Some(t) = cdp::opened_after(&cdp::tabs(profile), before) {
+            enter_tab(profile, &t.id).await?;
+            run.log(format!("followed the new {}", tab_line(profile, &t.id)));
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "the click opened no new tab within {}s",
+                tidy(FOLLOW_WAIT_S)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -1167,7 +1401,7 @@ async fn run_block(
         let data_dir = wasm::data_dir(module)?;
         crate::modguard::check(module, &block.kind, p, vars, &data_dir)?;
     }
-    ctx.refuse_laundering(block)?;
+    ctx.refuse_laundering(block, vars)?;
 
     // A profile or proxy step reads and writes the space the run started in, or none.
     if block.kind.starts_with("profile.") || block.kind.starts_with("proxy.") {
@@ -1715,7 +1949,8 @@ async fn run_block(
             let args = if proxy.trim().is_empty() {
                 json!({})
             } else {
-                json!({ "proxy": proxy })
+                // An http:// proxy that takes TLS goes as https://, as a start would (no one to ask).
+                json!({ "proxy": crate::space::proxy::tls::swap_url(&proxy).await })
             };
             cdp::page_call(profile, "Traffic.setProxy", args).await?;
             run.log("swapped the proxy");
@@ -1798,6 +2033,72 @@ async fn run_block(
                 w.until("Page.loadEventFired", Duration::from_secs_f64(secs)).await;
             }
         }
+        // Tabs. The tab left behind is only let go of, never navigated, so its page stays as it was.
+        "tab.open" => {
+            let url = expand(param(p, "url").unwrap_or(""), vars).trim().to_string();
+            let id = cdp::open_tab(profile, if url.is_empty() { "about:blank" } else { &url }).await?;
+            if !url.is_empty() {
+                settle_tab(profile, Duration::from_secs(30)).await;
+            }
+            run.log(format!("opened {}", tab_line(profile, &id)));
+        }
+        "tab.switch" => {
+            let q = tab_query(p, vars)?;
+            if q.is_empty() {
+                return Err(anyhow!("say which tab: its number, part of its address or part of its title"));
+            }
+            let deadline = Instant::now() + Duration::from_secs_f64(wait_for(p, vars).min(600.0));
+            let tab = loop {
+                if let Some(t) = cdp::find_tab(&cdp::fresh_tabs(profile).await, &q) {
+                    break t;
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!("no open tab has {}", describe_tab(&q)));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            cdp::activate(profile, &tab.id).await?;
+            run.log(format!("switched to {}", tab_line(profile, &tab.id)));
+        }
+        "tab.close" => {
+            let q = tab_query(p, vars)?;
+            let tabs = cdp::fresh_tabs(profile).await;
+            let tab = if q.is_empty() {
+                tabs.iter().find(|t| t.active).cloned()
+            } else {
+                cdp::find_tab(&tabs, &q)
+            }
+            .ok_or_else(|| match q.is_empty() {
+                true => anyhow!("there is no current tab to close"),
+                false => anyhow!("no open tab has {}", describe_tab(&q)),
+            })?;
+            let closed = tab_line(profile, &tab.id);
+            let now_on = cdp::close_tab(profile, &tab.id).await?;
+            run.log(match now_on {
+                Some(id) if tab.active => format!("closed {closed}, back on {}", tab_line(profile, &id)),
+                _ => format!("closed {closed}"),
+            });
+        }
+        "tab.wait" => {
+            let want = expand(param(p, "url").unwrap_or(""), vars);
+            let secs = param_f64(p, "timeout", vars).unwrap_or(15.0).clamp(0.0, 600.0);
+            let deadline = Instant::now() + Duration::from_secs_f64(secs);
+            let tab = loop {
+                if let Some(t) = cdp::newest_unseen(&cdp::fresh_tabs(profile).await, &want) {
+                    break t;
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "no new tab{} opened within {}s",
+                        if want.trim().is_empty() { String::new() } else { format!(" with \"{}\" in its address", want.trim()) },
+                        tidy(secs)
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            };
+            enter_tab(profile, &tab.id).await?;
+            run.log(format!("moved to the new {}", tab_line(profile, &tab.id)));
+        }
         // Gestures with no desktop twin. Refused on a desktop profile rather
         // than approximated: the core will not deliver a touch to a window
         // that reports no touchscreen, and a silent no-op would look like the
@@ -1833,8 +2134,12 @@ async fn run_block(
             match block.kind.as_str() {
                 "touch.tap" => {
                     let taps = param_f64(p, "tapCount", vars).unwrap_or(1.0).clamp(1.0, 3.0) as i64;
+                    let tabs_before = cdp::tab_seq(profile);
                     cdp::page_call(profile, "Motion.touchTap",
                                    json!({ "x": x, "y": y, "tapCount": taps })).await?;
+                    if follows_new_tab(&block.kind, p) {
+                        follow_new_tab(profile, tabs_before, run).await?;
+                    }
                 }
                 "touch.longPress" => {
                     cdp::page_call(profile, "Motion.touchLongPress",
@@ -1899,6 +2204,7 @@ async fn run_block(
                     param_f64(p, "y", vars).context("no target")?,
                 ),
             };
+            let tabs_before = cdp::tab_seq(profile);
             // One palette, two bodies: the operator says WHAT, the runner picks
             // WHAT WITH from the bound profile. The core refuses a pointer on a
             // handset outright, so on such a profile every one of these has to
@@ -1936,6 +2242,9 @@ async fn run_block(
                     _ => "left",
                 };
                 click_at(profile, x, y, b).await?;
+            }
+            if follows_new_tab(&block.kind, p) {
+                follow_new_tab(profile, tabs_before, run).await?;
             }
         }
         "drag" | "swipe" => {
@@ -2497,6 +2806,51 @@ async fn drive_module_inner(
     Ok(Flow::Next)
 }
 
+/// A step that fails faster than this tried nothing (no profile, a missing value).
+const INSTANT_FAIL: Duration = Duration::from_millis(250);
+/// Instant failures in a row before each pause, and before the worker gives up.
+const FAIL_STREAK_PAUSE: u32 = 20;
+const FAIL_STREAK_STOP: u32 = 100;
+/// The first pause; a test waits milliseconds, not seconds.
+#[cfg(not(test))]
+const PAUSE_UNIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const PAUSE_UNIT: Duration = Duration::from_millis(1);
+
+#[derive(Debug, PartialEq)]
+enum Streak {
+    Fine,
+    Pause(Duration),
+    GiveUp,
+}
+
+/// Every 20 instant failures in a row a pause of 1, 2, 4 then 8 s; at 100 the worker stops.
+fn fail_streak(n: u32) -> Streak {
+    if n >= FAIL_STREAK_STOP {
+        Streak::GiveUp
+    } else if n > 0 && n % FAIL_STREAK_PAUSE == 0 {
+        Streak::Pause(PAUSE_UNIT * (1 << (n / FAIL_STREAK_PAUSE - 1).min(3)))
+    } else {
+        Streak::Fine
+    }
+}
+
+/// Passes in a row that ended at once (quick steps in a long loop) before a pause.
+const INSTANT_PASS_STREAK: u32 = 1000;
+
+/// Every 1000 instant passes in a row a second's pause: the steps work, so it never stops.
+fn instant_pass_pause(n: u32) -> Option<Duration> {
+    (n > 0 && n % INSTANT_PASS_STREAK == 0).then_some(PAUSE_UNIT)
+}
+
+/// Sleeps, but hears Stop within a fifth of a second.
+async fn sleep_unless_stopped(run: &Run, total: Duration) {
+    let end = Instant::now() + total;
+    while !run.stop.load(Ordering::Relaxed) && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(200).min(end - Instant::now())).await;
+    }
+}
+
 async fn run_worker(
     run: Arc<Run>,
     idx: usize,
@@ -2536,6 +2890,9 @@ async fn run_worker(
 
     let endless = project.run.loops == 0;
     let mut pass: u32 = 0;
+    // Steps in a row that failed at once, across passes; any step that works or tries resets it.
+    let mut instant_fails: u32 = 0;
+    let mut instant_passes: u32 = 0;
 
     // Where the graph begins. An explicit start block, or the first one.
     let entry = steps
@@ -2559,6 +2916,7 @@ async fn run_worker(
             }
         }
         pass += 1;
+        let pass_began = Instant::now();
         vars.insert("pass".into(), pass.to_string());
         run.worker(idx, |w| {
             w.pass = pass;
@@ -2591,7 +2949,9 @@ async fn run_worker(
                 w.note = block.label.clone();
             });
 
+            let began = Instant::now();
             let outcome = run_block(&mut bound, block, &mut vars, &run, &mut ctx).await;
+            instant_fails = if outcome.is_err() && began.elapsed() < INSTANT_FAIL { instant_fails + 1 } else { 0 };
             let branch = match &outcome {
                 Ok(Flow::Next) => block.on_done.clone(),
                 Ok(Flow::EndPass) => automation::Branch::EndPass,
@@ -2603,6 +2963,25 @@ async fn run_worker(
                     block.on_fail.clone()
                 }
             };
+            match fail_streak(instant_fails) {
+                Streak::Fine => {}
+                Streak::Pause(pause) => {
+                    run.log(format!("{instant_fails} steps in a row failed at once — waiting {} s before going on", pause.as_secs_f64()));
+                    sleep_unless_stopped(&run, pause).await;
+                }
+                Streak::GiveUp => {
+                    run.log(format!(
+                        "stopped: {instant_fails} steps in a row failed at once, the last at step {}. Check that a profile block comes first and where each step goes when it fails",
+                        at + 1
+                    ));
+                    run.worker(idx, |w| {
+                        w.status = "failed".into();
+                        w.note = "steps keep failing at once".into();
+                    });
+                    end_run = true;
+                    break;
+                }
+            }
 
             match branch {
                 automation::Branch::Next => {
@@ -2647,6 +3026,11 @@ async fn run_worker(
         if end_run {
             break;
         }
+        instant_passes = if pass_began.elapsed() < INSTANT_FAIL { instant_passes + 1 } else { 0 };
+        if let Some(pause) = instant_pass_pause(instant_passes) {
+            run.log(format!("{instant_passes} passes in a row ended at once — waiting {} s", pause.as_secs_f64()));
+            sleep_unless_stopped(&run, pause).await;
+        }
     }
 
     if !bound.id.is_empty() {
@@ -2667,6 +3051,15 @@ async fn run_worker(
 }
 
 pub async fn start(project_id: &str) -> Result<()> {
+    start_as(project_id, None).await
+}
+
+/// A run the schedule started, for its time `due` (local): marked so in the runs and the log.
+pub async fn start_scheduled(project_id: &str, due: &str) -> Result<()> {
+    start_as(project_id, Some(due)).await
+}
+
+async fn start_as(project_id: &str, scheduled: Option<&str>) -> Result<()> {
     if migrate::in_progress() {
         return Err(anyhow!("profiles are being moved — try again when that finishes"));
     }
@@ -2728,14 +3121,19 @@ pub async fn start(project_id: &str) -> Result<()> {
         })
         .collect();
 
+    let started_at = now();
     let run = Arc::new(Run {
         state: Mutex::new(RunState {
             project_id: project.id.clone(),
             project_name: project.name.clone(),
-            started_at: now(),
+            started_at,
             running: true,
             workers,
             log: Vec::new(),
+            trigger: if scheduled.is_some() { "schedule" } else { "manual" },
+            seq: SEQ.fetch_add(1, Ordering::SeqCst),
+            log_total: 0,
+            last_at: started_at,
         }),
         stop: Arc::new(AtomicBool::new(false)),
         rules: project.rules.clone(),
@@ -2746,12 +3144,17 @@ pub async fn start(project_id: &str) -> Result<()> {
         .lock()
         .map_err(|_| anyhow!("runs lock poisoned"))?
         .insert(project.id.clone(), run.clone());
+    changed();
 
     // Trimmed when a run starts rather than on a timer: it is the only moment
     // a new file is about to appear, and a launcher left closed for a month
     // should not spend its first second deleting things.
     prune_logs(50);
-    run.log(format!("started \"{}\"", project.name));
+    match scheduled {
+        Some(due) => run.log(format!("started \"{}\" on schedule (due {due})", project.name)),
+        None => run.log(format!("started \"{}\"", project.name)),
+    }
+    let scheduled = scheduled.is_some();
 
     let deadline = if project.run.loops == 0 && project.run.hours > 0.0 {
         Some(Instant::now() + Duration::from_secs_f64(project.run.hours * 3600.0))
@@ -2777,9 +3180,11 @@ pub async fn start(project_id: &str) -> Result<()> {
         for h in handles {
             let _ = h.await;
         }
-        if let Ok(mut s) = run.state.lock() {
+        let ended = run.state.lock().ok().map(|mut s| {
             s.running = false;
-        }
+            changed();
+            if run.stop.load(Ordering::Relaxed) && outcome(&s) != "failed" { "stopped" } else { outcome(&s) }
+        });
         // Request sessions outlive a step on purpose, but not the machine.
         // Cleared when the LAST run ends rather than this one, because a
         // session is named by the operator and two runs may share it — and a
@@ -2798,6 +3203,10 @@ pub async fn start(project_id: &str) -> Result<()> {
             crate::db::drop_all();
         }
         run.log("finished");
+        if scheduled {
+            let project_id = run.state.lock().map(|s| s.project_id.clone()).unwrap_or_default();
+            crate::schedule::ended(&project_id, ended.unwrap_or("finished"), "");
+        }
     });
 
     Ok(())
@@ -2830,6 +3239,7 @@ mod tests {
             blocks,
             run: automation::RunSettings::default(),
             rules: Vec::new(),
+            schedule: None,
             created_at: 0,
             updated_at: 0,
             revision: None,
@@ -2846,6 +3256,10 @@ mod tests {
                 running: true,
                 workers: Vec::new(),
                 log: Vec::new(),
+                trigger: "manual",
+                seq: 0,
+                log_total: 0,
+                last_at: 0,
             }),
             stop: Arc::new(AtomicBool::new(false)),
             rules: Vec::new(),
@@ -3176,6 +3590,83 @@ mod tests {
         assert!(typed.unwrap_err().to_string().contains("needs a profile"));
     }
 
+    /// An address a module wrote opens only as a web page, in an operator's goto or new tab.
+    #[tokio::test]
+    async fn a_modules_address_opens_only_as_a_web_page() {
+        let _root = crate::store::test_root("runner");
+        let run = a_run(Vec::new());
+        let mut ctx = CallCtx::new();
+        let mut bound = Bound::default();
+        let mut vars = HashMap::new();
+        let frame = ctx.enter(Frame::Module("links".into())).unwrap();
+        ctx.mark_from_module(vec!["target".to_string()]);
+        ctx.leave(frame);
+        for kind in ["goto", "tab.open"] {
+            let step = block(kind, json!({ "url": "{{target}}" }));
+            vars.insert("target".into(), "javascript:alert(1)".into());
+            let refused = run_block(&mut bound, &step, &mut vars, &run, &mut ctx).await.unwrap_err().to_string();
+            assert!(refused.contains("a module wrote"), "{kind}: {refused}");
+            vars.insert("target".into(), " DATA:text/html,x".into());
+            assert!(run_block(&mut bound, &step, &mut vars, &run, &mut ctx).await.unwrap_err().to_string().contains("a module wrote"));
+            vars.insert("target".into(), "https://example.com/next".into());
+            let fine = run_block(&mut bound, &step, &mut vars, &run, &mut ctx).await.unwrap_err().to_string();
+            assert!(!fine.contains("a module wrote"), "{kind}: {fine}");
+        }
+    }
+
+    #[test]
+    fn a_tab_step_reads_which_tab_it_means() {
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), "2".to_string());
+        vars.insert("host".to_string(), "mail.example".to_string());
+        let q = tab_query(&json!({ "index": "{{n}}", "url": "{{host}}", "title": "" }), &vars).unwrap();
+        assert_eq!(q.index, Some(2));
+        assert_eq!(q.url, "mail.example");
+        assert!(q.title.is_empty());
+        assert_eq!(describe_tab(&q), "number 2 and an address with \"mail.example\"");
+        assert!(tab_query(&json!({}), &vars).unwrap().is_empty());
+        // Counted from 1, whole numbers only.
+        for bad in [json!(0), json!(-1), json!(1.5)] {
+            let err = tab_query(&json!({ "index": bad }), &vars).unwrap_err().to_string();
+            assert!(err.contains("counts from 1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn only_a_click_or_tap_set_to_follow_goes_on_in_a_new_tab() {
+        let follow = json!({ "newTab": "follow" });
+        for kind in ["click", "doubleClick", "touch.tap"] {
+            assert!(follows_new_tab(kind, &follow), "{kind}");
+            assert!(!follows_new_tab(kind, &json!({})), "{kind} stays by default");
+            assert!(!follows_new_tab(kind, &json!({ "newTab": "stay" })), "{kind}");
+        }
+        assert!(!follows_new_tab("rightClick", &follow));
+        assert!(!follows_new_tab("hover", &follow));
+    }
+
+    #[tokio::test]
+    async fn tab_steps_need_a_browser_and_a_module_opens_only_the_web() {
+        let _root = crate::store::test_root("runner");
+        let run = a_run(Vec::new());
+        let mut ctx = CallCtx::new();
+        let mut bound = Bound::default();
+        let mut vars = HashMap::new();
+        for b in [
+            block("tab.open", json!({ "url": "https://example.com" })),
+            block("tab.switch", json!({ "index": 1 })),
+            block("tab.close", json!({})),
+            block("tab.wait", json!({ "timeout": 1 })),
+        ] {
+            let err = run_block(&mut bound, &b, &mut vars, &run, &mut ctx).await.unwrap_err().to_string();
+            assert!(err.contains("needs a profile"), "{}: {err}", b.kind);
+        }
+        let frame = ctx.enter(Frame::Module("scraper".into())).unwrap();
+        let open = block("tab.open", json!({ "url": "file:///etc/passwd" }));
+        let refused = run_block(&mut bound, &open, &mut vars, &run, &mut ctx).await.unwrap_err().to_string();
+        ctx.leave(frame);
+        assert!(refused.contains("http and https"), "{refused}");
+    }
+
     #[tokio::test]
     async fn without_in_or_out_a_flow_shares_the_run_s_variables() {
         let _root = crate::store::test_root("runner");
@@ -3193,5 +3684,150 @@ mod tests {
         let call = block("flow.call", json!({ "project": "flow-6" }));
         run_block(&mut bound, &call, &mut vars, &run, &mut ctx).await.unwrap();
         assert_eq!(vars.get("added").map(String::as_str), Some("hi!"));
+    }
+
+    fn lines(range: std::ops::Range<u64>) -> Vec<String> {
+        range.map(|i| format!("line {i}")).collect()
+    }
+
+    #[test]
+    fn a_log_tail_answers_from_a_line_number() {
+        // Lines 500..2000 of 2000 are still in memory.
+        let log = lines(500..2000);
+        let (start, got) = tail_from(&log, 2000, 1990, 200);
+        assert_eq!((start, got.to_vec()), (1990, lines(1990..2000)));
+        // Nothing new: an empty part at the end.
+        assert_eq!(tail_from(&log, 2000, 2000, 200), (2000, &[][..]));
+        // Asked from before the tail, or for more than `max`: the last `max` lines.
+        let (start, got) = tail_from(&log, 2000, 0, 200);
+        assert_eq!((start, got.to_vec()), (1800, lines(1800..2000)));
+        let (start, got) = tail_from(&log, 2000, 100, 5000);
+        assert_eq!((start, got.len()), (500, 1500));
+        // Past the end (a caller ahead of a restarted count): nothing, not a panic.
+        assert_eq!(tail_from(&log, 2000, 9000, 200), (2000, &[][..]));
+        assert_eq!(tail_from(&[], 0, 0, 200), (0, &[][..]));
+    }
+
+    #[test]
+    fn the_fleet_reports_runs_without_logs_and_logs_by_line_number() {
+        let _root = crate::store::test_root("runner");
+        let id = format!("fleet-{}", uuid::Uuid::new_v4().simple());
+        let run = Arc::new(a_run(Vec::new()));
+        if let Ok(mut s) = run.state.lock() {
+            s.project_id = id.clone();
+            s.seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        }
+        runs().lock().unwrap().insert(id.clone(), run.clone());
+        changed();
+        let before = fleet(None);
+        for i in 0..2100 {
+            run.log(format!("step {i}"));
+        }
+        // The rev moved, so the summary comes; it counts every line but carries none.
+        let after = fleet(Some(before.rev));
+        assert!(after.rev > before.rev);
+        let me = after.runs.as_ref().unwrap().iter().find(|r| r.project_id == id).unwrap().clone();
+        assert_eq!(me.log_total, 2100);
+        assert!(!serde_json::to_string(&after).unwrap().contains("step 2099"));
+        // Unchanged since the caller's rev: no summary at all (unless another test logged meanwhile).
+        let again = fleet(Some(after.rev));
+        assert!(again.rev != after.rev || again.runs.is_none());
+
+        // A caller with no lines yet gets the last `max`; then only what is new.
+        let first = log_since(&id, 0, 0, 200).unwrap();
+        assert_eq!((first.seq, first.start, first.total, first.lines.len()), (me.seq, 1900, 2100, 200));
+        assert!(first.lines[199].ends_with("step 2099"));
+        run.log("one more");
+        let next = log_since(&id, me.seq, 2100, 200).unwrap();
+        assert_eq!((next.start, next.total, next.lines.len()), (2100, 2101, 1));
+        // Another run's number: from the start again.
+        let other = log_since(&id, me.seq + 1_000_000, 2101, 200).unwrap();
+        assert_eq!(other.start, 1901);
+        // The API's run state keeps its shape.
+        let api = serde_json::to_value(status(&id).unwrap()).unwrap();
+        let mut keys: Vec<&str> = api.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["log", "project_id", "project_name", "running", "started_at", "trigger", "workers"]);
+        runs().lock().unwrap().remove(&id);
+    }
+
+    #[test]
+    fn instant_passes_pause_a_second_every_thousand_and_never_stop() {
+        assert_eq!(instant_pass_pause(0), None);
+        assert_eq!(instant_pass_pause(999), None);
+        assert_eq!(instant_pass_pause(1000), Some(PAUSE_UNIT));
+        assert_eq!(instant_pass_pause(1001), None);
+        assert_eq!(instant_pass_pause(50_000), Some(PAUSE_UNIT));
+    }
+
+    #[test]
+    fn instant_failures_pause_longer_each_time_and_then_give_up() {
+        assert_eq!(fail_streak(0), Streak::Fine);
+        assert_eq!(fail_streak(19), Streak::Fine);
+        assert_eq!(fail_streak(20), Streak::Pause(PAUSE_UNIT));
+        assert_eq!(fail_streak(21), Streak::Fine);
+        assert_eq!(fail_streak(40), Streak::Pause(PAUSE_UNIT * 2));
+        assert_eq!(fail_streak(60), Streak::Pause(PAUSE_UNIT * 4));
+        assert_eq!(fail_streak(80), Streak::Pause(PAUSE_UNIT * 8));
+        assert_eq!(fail_streak(99), Streak::Fine);
+        assert_eq!(fail_streak(100), Streak::GiveUp);
+    }
+
+    /// The loop found in testing: steps that need a profile, none made, "when it fails: next", run until stopped.
+    #[tokio::test]
+    async fn a_run_whose_steps_fail_at_once_stops_instead_of_spinning() {
+        let _root = crate::store::test_root("runner");
+        let mut steps = vec![block("log", json!({ "text": "hi" })), block("wait", json!({ "seconds": 1 }))];
+        for (i, b) in steps.iter_mut().enumerate() {
+            b.id = format!("s{i}");
+            b.y = i as f64 * 60.0;
+            b.on_fail = automation::Branch::Next;
+        }
+        let mut p = project("spin", "Spins", steps);
+        p.run.loops = 0;
+        p.run.hours = 0.0;
+        let run = Arc::new(a_run(Vec::new()));
+        run.state.lock().unwrap().workers.push(WorkerState {
+            profile_id: String::new(),
+            profile_name: "thread 1".into(),
+            pass: 0,
+            step: 0,
+            steps_total: 0,
+            status: "queued".into(),
+            note: String::new(),
+        });
+        let done = tokio::time::timeout(Duration::from_secs(20), run_worker(run.clone(), 0, None, p, None)).await;
+        assert!(done.is_ok(), "the worker must end on its own");
+        let s = run.state.lock().unwrap().clone();
+        assert_eq!(s.workers[0].status, "failed");
+        assert_eq!(s.workers[0].note, "steps keep failing at once");
+        // A hundred failures, four pauses and the reason: not hundreds of thousands of lines.
+        assert!(s.log_total <= 110, "{} lines", s.log_total);
+        assert_eq!(s.log.iter().filter(|l| l.contains("failed at once — waiting")).count(), 4);
+        assert!(s.log.last().unwrap().contains("stopped: 100 steps in a row failed at once"), "{:?}", s.log.last());
+        // Fifty passes of two steps each.
+        assert_eq!(s.workers[0].pass, 50);
+    }
+
+    #[test]
+    fn a_scheduled_run_is_told_from_a_manual_one() {
+        let _root = crate::store::test_root("runner");
+        let run = a_run(Vec::new());
+        assert_eq!(run.state.lock().unwrap().trigger, "manual");
+        let mut s = run.state.lock().unwrap().clone();
+        s.workers.push(WorkerState {
+            profile_id: String::new(),
+            profile_name: String::new(),
+            pass: 1,
+            step: 1,
+            steps_total: 1,
+            status: "done".into(),
+            note: String::new(),
+        });
+        assert_eq!(outcome(&s), "finished");
+        s.workers[0].status = "stopped".into();
+        assert_eq!(outcome(&s), "stopped");
+        s.workers.push(WorkerState { status: "failed".into(), ..s.workers[0].clone() });
+        assert_eq!(outcome(&s), "failed");
     }
 }

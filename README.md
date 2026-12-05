@@ -61,7 +61,7 @@ inside the browser engine.
 <table>
   <tr>
     <td width="33%" align="center"><strong>Native fingerprinting</strong><br><sub>Blink, V8 and the network stack</sub></td>
-    <td width="33%" align="center"><strong>Proxy-native networking</strong><br><sub>QUIC, HTTP/3 and WebRTC over SOCKS5 UDP</sub></td>
+    <td width="33%" align="center"><strong>Proxy-native networking</strong><br><sub>QUIC, HTTP/3 and WebRTC over SOCKS5 or HTTP proxy UDP</sub></td>
     <td width="33%" align="center"><strong>Four control surfaces</strong><br><sub>Desktop UI, HTTP API, MCP and SDKs</sub></td>
   </tr>
 </table>
@@ -120,7 +120,10 @@ does not expose the host IP.
 
 ShardBrowser is free to use. ShardX proxies support end-to-end QUIC and
 WebRTC over SOCKS5 UDP relay. Other proxy providers can also be used,
-but full QUIC and WebRTC operation requires SOCKS5 UDP relay support.
+but full QUIC and WebRTC operation needs a proxy that carries UDP: a
+SOCKS5 UDP relay, or an HTTP proxy with bound CONNECT-UDP
+(draft-ietf-masque-connect-udp-listen). Traffic to an HTTP proxy can also
+go inside TLS when the proxy supports it.
 
 Verification results and test pages:
 
@@ -163,7 +166,10 @@ iframes, web workers, developer tools and headless mode.
   with extension shuffling. JA4, Akamai and Peetprint
   fingerprints match the browser version.
 * **HTTP-3 over the proxy's UDP relay:** QUIC works end to end through
-  SOCKS5. Origin hostnames are resolved by the proxy.
+  SOCKS5, or through an HTTP proxy that carries UDP by bound CONNECT-UDP,
+  with or without TLS to the proxy. Origin hostnames are resolved by the
+  proxy. Behind a proxy the browser does not use secure DNS, so no lookup
+  leaves past it.
 * **WebRTC policy:** `block` / `tcp_only` / `auto`. In `auto`, traffic
   uses the proxy's UDP relay. In the other modes, WebRTC candidates report the
   proxy exit IP, never the host. STUN / TURN targets on private
@@ -213,9 +219,20 @@ iframes, web workers, developer tools and headless mode.
   editor randomizes CPU / RAM / platform-version when you change the
   GPU, and the OS selector includes Android.
 * **Proxy manager:** SOCKS5 / HTTP / HTTPS, bulk paste-import,
-  per-proxy live test (TCP + UDP_ASSOCIATE probe + geo lookup), bind a
+  per-proxy live test (TCP, UDP probe, geo lookup), bind a
   proxy to a profile by id or inline-on-launch. Auto-resolves timezone
-  / locale / geolocation from the proxy's exit country.
+  / locale / geolocation from the proxy's exit country. The UDP probe asks
+  SOCKS5 by `UDP_ASSOCIATE` and an HTTP proxy by bound CONNECT-UDP; an HTTP
+  proxy is also tested with TLS, and one that passes shows **Secure**. The
+  "TLS for HTTP proxies" setting picks ask / with TLS / without.
+* **Lighter headless:** a headless profile starts without what only a
+  window needs (spare tab process, Gemini extension, preloaded popups) and
+  runs four processes instead of nine: on a Mac a typical page takes about
+  280 MB instead of 450. `light` mode, from the API, MCP and SDKs, puts the
+  whole browser in one process, about 190 MB, at the cost that a page crash
+  closes the browser; on Linux it saves nothing over plain headless. Pages
+  see the same profile in every mode. Windows get the same diet with
+  *Settings > Lighter browser windows*.
 * **Auto-runtime:** first launch downloads the patched ShardBrowser Chromium
   build and the fingerprint library from CDN; an ETag is stored so later
   launches do not repeat them. The Widevine CDM is not shipped: the
@@ -236,8 +253,9 @@ iframes, web workers, developer tools and headless mode.
   purpose: every window fills the same form with its own generated person,
   so mirroring those keystrokes would put one window's answers in
   everyone else's fields.
-* **Automation:** build a project out of steps — navigation, pointer,
-  keyboard, waiting, reading, flow control, requests, databases — and run
+* **Automation:** build a project out of steps — navigation across tabs
+  and popups, pointer, keyboard, waiting, reading, flow control, requests,
+  databases — and run
   it against as many profiles as you like, several at a time, for a number
   of passes or for a number of hours. Every step says where the run goes
   next both when it works and when it does not, and failure stops by
@@ -278,6 +296,10 @@ iframes, web workers, developer tools and headless mode.
   as MCP tools, so a project no longer has to be started by hand.
 * **Cookie I/O:** import / export the profile's Chromium Cookies
   SQLite with v10 (mac / linux) and AES-GCM + DPAPI (win) decryption.
+  A team profile's cookies go through its session on the team server,
+  under its lease: they need the Start and Cookies rights, an import merges
+  into a stopped profile and saves a new session, and a profile open on
+  another device is refused with its name.
 * **Extension library:** paste a Web Store link or extension ID and the
   launcher downloads the `.crx`. Local `.crx` and `.zip` files and unpacked
   folders also work. Extensions can be selected per profile. The grid reads
@@ -287,10 +309,11 @@ iframes, web workers, developer tools and headless mode.
   bar of every profile in it, in the same place as in Chrome. Each launch
   updates only the bookmarks the launcher added; the user's own stay as they are.
 * **Per-profile window icon:** each profile gets a platform-specific badge
-  with its name. macOS uses a squircle and shadow, Windows uses a full-bleed
-  design and Linux uses an Adwaita-style icon with an outline. The badge uses
-  the profile color, which is also passed to the browser as
-  `--shardx-profile-color`.
+  filled with the profile color, which is also passed to the browser as
+  `--shardx-profile-color`. On macOS it is a squircle with a shadow, the mark
+  and the profile name. Windows and Linux show the icon at 16–48 px, so there
+  it is a rounded tile with one large label: the name if it fits, otherwise a
+  short tag such as `P12` for "Profile 12" or `AU` for "Amazon US seller".
 * **Trash:** deleting a profile archives its cookies, logins, web data,
   preferences, Local Storage and IndexedDB for 7 days. Caches are excluded,
   so a gigabyte-sized profile can shrink to a few megabytes.
@@ -482,8 +505,9 @@ available through the API, MCP server and SDKs.
 
 Use the desktop app for daily profile management. Open *Proxies > Add
 proxy* and enter `socks5://user:pass@host:port`, or paste a list for
-bulk import. Select *Test* to run a TCP check, UDP_ASSOCIATE probe and
-IP geolocation lookup. Open *Profiles*, select a profile, choose *Bind
+bulk import. Select *Test* to run a TCP check, a UDP probe (SOCKS5
+`UDP_ASSOCIATE` or HTTP bound CONNECT-UDP), a TLS check for HTTP proxies
+and an IP geolocation lookup. Open *Profiles*, select a profile, choose *Bind
 proxy* and then select *Start*. The launcher handles the following tasks:
 
 * downloading the engine + 220 starter profiles on first
@@ -523,9 +547,16 @@ BASE="http://127.0.0.1:40325"
 # Start the profile in CDP mode and return its websocket endpoint.
 # Reuse the endpoint with Puppeteer, patchright, a raw WebSocket client
 # or another CDP client.
-curl -s -X POST "$BASE/profiles/win-rtx4060/start?cdp=true&headless=false" \
+curl -s -X POST "$BASE/profiles/win-rtx4060/start" \
      -H "Authorization: Bearer $TOKEN" | jq .
-# Response: {"id":"win-rtx4060","cdp_url":"ws://127.0.0.1:53217/devtools/browser/...","pid":48211}
+# Response: {"profile_id":"win-rtx4060","pid":48211,"headless":false,
+#            "cdp":{"web_socket_debugger_url":"ws://127.0.0.1:53217/devtools/browser/...", ...}}
+
+# Headless: "headless": true, or "light" for the whole browser in one
+# process (about half the memory; a page crash closes the browser).
+curl -s -X POST "$BASE/profiles/win-rtx4060/start" \
+     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"headless":"light"}' | jq .
 
 # Stop it.
 curl -s -X POST "$BASE/profiles/win-rtx4060/stop" \
@@ -819,7 +850,9 @@ stealth Playwright client. Rust uses
 [chromiumoxide](https://docs.rs/chromiumoxide) over CDP. The SDKs use the
 same pre-launch pipeline as the desktop app, including a UDP probe,
 conditional QUIC, automatic resolution of timezone, locale and geolocation,
-the same screen strategy and host-aware hardware randomization.
+the same screen strategy and host-aware hardware randomization. The UDP
+probe covers HTTP proxies too, TLS to an HTTP proxy is used when it passes,
+and headless launches get the same lighter mode, with `light` as an option.
 
 Use an SDK when you want ShardBrowser as a library inside a scraper, CI job or
 server-side worker without installing the GUI.

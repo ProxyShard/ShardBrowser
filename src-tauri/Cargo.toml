@@ -1,6 +1,6 @@
 [package]
 name = "shardbrowser-launcher"
-version = "2.1.6"
+version = "2.1.7"
 description = "ShardBrowser Launcher: profiles, proxies, fingerprints and automation for the ShardBrowser engine."
 authors = ["ShardBrowser contributors"]
 edition = "2021"
@@ -28,6 +28,8 @@ shardbrowser-team-server = { path = "../team-server" }
 # Team keys made per test, as the team server makes them.
 ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
 rand = "0.8"
+# Test CAs for the proxy TLS check, made as the proxy platform makes them.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -61,6 +63,8 @@ dirs = "5"
 # The host's IANA zone name on every OS. Windows keeps its own names, so
 # reading /etc/localtime or $TZ there found nothing and every fallback said UTC.
 iana-time-zone = "0.1"
+# Scheduled runs: the operator's local time, with its DST gaps and repeats (#220).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json"] }
@@ -77,6 +81,8 @@ httparse = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1"
+# The proxy certificate check (space/local/proxy_tls.rs): chains to ShardX roots. Already in the tree with rustls.
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 base64 = "0.22"
 # Local automation HTTP API (axum) + JWT bearer auth.
 axum = "0.7"

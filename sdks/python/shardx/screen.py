@@ -8,7 +8,8 @@ in `clamp_screen_to_real_display` (`src-tauri/src/lib.rs`):
   display, subtract a small taskbar inset for avail_height, write
   matching window outer/inner sizes.
 
-All modes leave DPR / color_depth / orientation / etc. untouched.
+All modes leave DPR / color_depth / orientation / etc. untouched, and in
+every mode a window bigger than its screen is fitted (`fit_window_to_screen`).
 """
 from __future__ import annotations
 
@@ -21,18 +22,60 @@ from .runtime import config_claims_mobile
 def apply_screen_strategy(config: dict, mode: str) -> None:
     """Mutate `config` in place per `mode`. Unknown modes are no-ops. A phone keeps
     the handset's screen in every mode, as in the launcher (#131)."""
-    if mode == "profile" or config_claims_mobile(config):
+    if config_claims_mobile(config):
         return
-    host = host_screen_size()
-    if host is None:
-        # No host info — every mode degrades to no-op rather than risk a wrong write.
-        return
-    host_w, host_h = host
+    # No host info — every mode degrades to no-op rather than risk a wrong write.
+    host = None if mode == "profile" else host_screen_size()
+    if host is not None:
+        host_w, host_h = host
+        if mode == "cap_to_host":
+            _cap_to_host(config, host_w, host_h)
+        elif mode == "use_host":
+            _use_host(config, host_w, host_h)
+    fit_window_to_screen(config)
 
-    if mode == "cap_to_host":
-        _cap_to_host(config, host_w, host_h)
-    elif mode == "use_host":
-        _use_host(config, host_w, host_h)
+
+def _int(v: Any) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def fit_window_to_screen(config: dict) -> bool:
+    """A window bigger than its screen's work area shrinks to fit (#215), as the launcher's
+    `fit_window_to_screen`: outer within avail, inner within outer, the browser's chrome kept."""
+    if config_claims_mobile(config):
+        return False
+    scr, win = config.get("screen"), config.get("window")
+    if not isinstance(scr, dict) or not isinstance(win, dict):
+        return False
+    w, h = _int(scr.get("width")), _int(scr.get("height"))
+    ow, oh = _int(win.get("outer_width")), _int(win.get("outer_height"))
+    if w <= 0 or h <= 0 or ow <= 0 or oh <= 0:
+        return False
+    aw = min(a if (a := _int(scr.get("avail_width"))) > 0 else w, w)
+    ah = min(a if (a := _int(scr.get("avail_height"))) > 0 else h, h)
+    iw, ih = _int(win.get("inner_width")), _int(win.get("inner_height"))
+    # A side that does not fit takes the size the launcher derives for it.
+    fit_ow = min(ow, aw)
+    fit_oh = max(ah - 1, 1) if oh > ah else oh
+
+    def inner(i: int, outer: int, fitted: int) -> int:
+        if i <= 0:
+            return i
+        shrunk = fitted - max(outer - i, 0) if fitted < outer else i
+        return min(max(shrunk, 1), fitted)
+
+    fit_iw, fit_ih = inner(iw, ow, fit_ow), inner(ih, oh, fit_oh)
+    if (fit_ow, fit_oh, fit_iw, fit_ih) == (ow, oh, iw, ih):
+        return False
+    win["outer_width"], win["outer_height"] = fit_ow, fit_oh
+    if iw > 0:
+        win["inner_width"] = fit_iw
+    if ih > 0:
+        win["inner_height"] = fit_ih
+    return True
 
 
 def _scr(config: dict) -> dict:

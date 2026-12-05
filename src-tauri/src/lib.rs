@@ -2,6 +2,7 @@
 
 mod profile_icon;
 mod platform_version;
+mod chrome_languages;
 mod api;
 mod fingerprints;
 mod gpu_caps;
@@ -19,6 +20,7 @@ mod requests;
 mod db;
 mod modguard;
 mod runner;
+mod schedule;
 mod wasm;
 mod reset;
 mod team;
@@ -28,6 +30,9 @@ mod launcher_update;
 // A live end-to-end check against a real team server and engine, run by hand (macOS, Linux).
 #[cfg(all(test, unix))]
 mod live_e2e;
+// Tabs in automation against a real engine, run by hand.
+#[cfg(all(test, feature = "automation"))]
+mod live_tabs;
 
 use serde_json::Value;
 
@@ -283,18 +288,97 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// Weighted pick: `table` is (value, weight) with weights summing to 100.
+fn pick_weighted<T: Copy>(table: &[(T, u32)]) -> T {
+    let roll = u32::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap()) % 100;
+    let mut acc = 0;
+    for &(v, w) in table {
+        acc += w;
+        if roll < acc {
+            return v;
+        }
+    }
+    table[table.len() - 1].0
+}
+
+/// Audio rate, uvpa and rtt for a new desktop profile, by the claimed OS (#217); phones keep the template's.
+pub(crate) fn randomize_device_claims(payload: &mut serde_json::Map<String, Value>) {
+    if space::profile::claims_mobile(payload) {
+        return;
+    }
+    let platform = payload
+        .get("navigator")
+        .and_then(|n| n.get("platform"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let renderer = payload
+        .get("webgl")
+        .and_then(|w| w.get("unmasked_renderer").or_else(|| w.get("renderer")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    // Rate of the default output device; uvpa = Windows Hello / Touch ID or iCloud Keychain, none on Linux.
+    let (rate, uvpa): (&[(u32, u32)], &[(bool, u32)]) = match platform.as_str() {
+        "Windows" => (&[(48000, 76), (44100, 24)], &[(true, 90), (false, 10)]),
+        "macOS" if renderer.contains("Apple") => (&[(48000, 60), (44100, 40)], &[(true, 98), (false, 2)]),
+        "macOS" => (&[(44100, 75), (48000, 25)], &[(true, 98), (false, 2)]),
+        "Linux" => (&[(48000, 80), (44100, 20)], &[(false, 100)]),
+        _ => return,
+    };
+    let obj = |p: &mut serde_json::Map<String, Value>, k: &str| {
+        if !p.get(k).is_some_and(Value::is_object) {
+            p.insert(k.into(), Value::Object(Default::default()));
+        }
+    };
+    obj(payload, "audio");
+    payload["audio"]["sample_rate"] = Value::from(pick_weighted(rate));
+    obj(payload, "webauthn");
+    payload["webauthn"]["uvpa"] = Value::from(pick_weighted(uvpa));
+    // Chrome rounds rtt to 50 ms; broadband reads 50-150.
+    if let Some(conn) = payload.get_mut("connection").and_then(|v| v.as_object_mut()) {
+        conn.insert("rtt_msec".into(), Value::from(pick_weighted(&[(50u32, 45), (100, 40), (150, 15)])));
+    }
+}
+
+/// The primary display, else the window's own, read on the main thread: tauri 2.11 reads the
+/// GDK monitor on the caller's thread, and Xlib off it aborts the launcher on X11 (#177).
+pub fn display_of(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+    fn read(w: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+        w.primary_monitor().ok().flatten().or_else(|| w.current_monitor().ok().flatten())
+    }
+    if std::thread::current().name() == Some("main") {
+        return read(window);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w = window.clone();
+    window.run_on_main_thread(move || drop(tx.send(read(&w)))).ok()?;
+    rx.recv().ok().flatten()
+}
+
+/// Xlib made thread-safe before GTK opens the display, for any X11 use off the main thread (#177).
+#[cfg(target_os = "linux")]
+pub fn init_x11_threads() {
+    // dlopen, not a link: no X11 at all (pure Wayland) just skips it.
+    unsafe {
+        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        if lib.is_null() {
+            return;
+        }
+        let f = libc::dlsym(lib, c"XInitThreads".as_ptr());
+        if !f.is_null() {
+            let init: extern "C" fn() -> std::os::raw::c_int = std::mem::transmute(f);
+            init();
+        }
+    }
+}
+
 /// Clamp profile.screen to the real display when it's smaller than the FP claim.
 /// A profile keeps the screen it declares while the real display can hold it.
 pub fn clamp_screen_to_real_display(
     window: &tauri::WebviewWindow,
     payload: &mut serde_json::Map<String, Value>,
 ) {
-    let Some(monitor) = window
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.current_monitor().ok().flatten())
-    else {
+    let Some(monitor) = display_of(window) else {
         eprintln!("[launcher] display: no monitor info — screen clamp skipped");
         return;
     };
@@ -431,13 +515,14 @@ async fn profile_unlock(id: String, password: String) -> Result<Value, String> {
     serde_json::to_value(stored).map_err(|e| e.to_string())
 }
 
-/// Enrich a new profile in place: platform_version, hardware, screen clamp.
+/// Enrich a new profile in place: platform_version, hardware, audio/uvpa/rtt, screen clamp.
 pub fn enrich_new_config(
     window: Option<&tauri::WebviewWindow>,
     obj: &mut serde_json::Map<String, Value>,
 ) {
     randomize_platform_version(obj);
     randomize_hardware(obj);
+    randomize_device_claims(obj);
     if let Some(w) = window {
         clamp_screen_to_real_display(w, obj);
     }
@@ -659,6 +744,18 @@ async fn automation_attach(app: tauri::AppHandle, profile_id: String) -> Result<
                 let topic = match method.as_str() {
                     "Traffic.requestPaused" => "automation:traffic-paused",
                     "Traffic.requestObserved" => "automation:traffic-observed",
+                    // A tab opened, closed, changed or became current: the list as it is now.
+                    "Target.targetCreated" | "Target.targetInfoChanged" | "Target.targetDestroyed"
+                    | "Shardx.tabActivated" => {
+                        let _ = ev_handle.emit(
+                            "automation:tabs",
+                            serde_json::json!({
+                                "profile_id": ev_profile, "method": method, "params": params,
+                                "tabs": cdp::tabs(&ev_profile),
+                            }),
+                        );
+                        return;
+                    }
                     _ => return,
                 };
                 let _ = ev_handle.emit(
@@ -693,6 +790,67 @@ fn automation_attached(profile_id: String) -> bool {
     {
         let _ = profile_id;
         false
+    }
+}
+
+/// The live profile's open tabs, in the order they opened.
+#[tauri::command]
+async fn automation_tabs(profile_id: String) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "automation")]
+    {
+        space::cdp_pass(&profile_id)?;
+        return Ok(serde_json::to_value(cdp::fresh_tabs(&profile_id).await).unwrap_or_default());
+    }
+    #[cfg(not(feature = "automation"))]
+    {
+        let _ = profile_id;
+        Err("automation is not compiled into this build".into())
+    }
+}
+
+/// Makes a tab the one the live view shows and steps drive; the tab left keeps its page.
+#[tauri::command]
+async fn automation_tab_activate(profile_id: String, target_id: String) -> Result<(), String> {
+    #[cfg(feature = "automation")]
+    {
+        space::cdp_pass(&profile_id)?;
+        return cdp::activate(&profile_id, &target_id).await.map_err(|e| e.to_string());
+    }
+    #[cfg(not(feature = "automation"))]
+    {
+        let _ = (profile_id, target_id);
+        Err("automation is not compiled into this build".into())
+    }
+}
+
+/// Opens a tab, blank or at `url`, and makes it current.
+#[tauri::command]
+async fn automation_tab_open(profile_id: String, url: Option<String>) -> Result<String, String> {
+    #[cfg(feature = "automation")]
+    {
+        space::cdp_pass(&profile_id)?;
+        let url = url.filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "about:blank".into());
+        return cdp::open_tab(&profile_id, &url).await.map_err(|e| e.to_string());
+    }
+    #[cfg(not(feature = "automation"))]
+    {
+        let _ = (profile_id, url);
+        Err("automation is not compiled into this build".into())
+    }
+}
+
+/// Closes a tab; closing the current one goes back to the tab current before it.
+#[tauri::command]
+async fn automation_tab_close(profile_id: String, target_id: String) -> Result<(), String> {
+    #[cfg(feature = "automation")]
+    {
+        space::cdp_pass(&profile_id)?;
+        return cdp::close_tab(&profile_id, &target_id).await.map(|_| ()).map_err(|e| e.to_string());
+    }
+    #[cfg(not(feature = "automation"))]
+    {
+        let _ = (profile_id, target_id);
+        Err("automation is not compiled into this build".into())
     }
 }
 
@@ -876,7 +1034,7 @@ async fn automation_import(bundle: serde_json::Value, epoch: Option<u64>) -> Res
 }
 
 /// Starts the project. Answers as soon as the run is under way; progress is
-/// read back with `automation_run_status`.
+/// read back with `automation_runs` and `automation_run_log`.
 #[tauri::command]
 async fn automation_run(project_id: String) -> Result<(), String> {
     #[cfg(feature = "automation")]
@@ -898,27 +1056,43 @@ fn automation_run_stop(project_id: String) {
     let _ = project_id;
 }
 
+/// Every run without its log (the lists and the fleet window); only `rev` while `since` is current.
 #[tauri::command]
-fn automation_run_status(project_id: String) -> Option<serde_json::Value> {
+fn automation_runs(since: Option<u64>) -> serde_json::Value {
     #[cfg(feature = "automation")]
-    return runner::status(&project_id).and_then(|s| serde_json::to_value(s).ok());
+    return serde_json::to_value(runner::fleet(since)).unwrap_or(serde_json::Value::Null);
     #[cfg(not(feature = "automation"))]
     {
-        let _ = project_id;
-        None
+        let _ = since;
+        serde_json::json!({ "rev": 0, "runs": [] })
     }
 }
 
-/// Every run going right now — what the fleet window shows.
+/// Each scheduled project of the space in use: on this computer or not, its next run, how its last one went.
 #[tauri::command]
-fn automation_fleet() -> Vec<serde_json::Value> {
+async fn automation_schedules() -> Result<Vec<schedule::View>, String> {
+    space::ready().await;
+    let projects = space::automation::list().map_err(|e| e.to_string())?;
+    let lasts = schedule::last_runs();
+    Ok(schedule::views(&projects, &team::device_id(), &lasts, chrono::Utc::now(), &chrono::Local))
+}
+
+/// When a schedule not saved yet would run first, as if saved now; null when it would not.
+#[tauri::command]
+fn automation_schedule_next(schedule: space::automation::Schedule) -> Option<u64> {
+    crate::schedule::preview(schedule)
+}
+
+/// A run's log from line `from` on, at most the last `max` lines; null when the project has no run.
+#[tauri::command]
+fn automation_run_log(project_id: String, seq: u64, from: u64, max: u64) -> Option<serde_json::Value> {
     #[cfg(feature = "automation")]
-    return runner::all()
-        .into_iter()
-        .filter_map(|s| serde_json::to_value(s).ok())
-        .collect();
+    return runner::log_since(&project_id, seq, from, max).and_then(|l| serde_json::to_value(l).ok());
     #[cfg(not(feature = "automation"))]
-    Vec::new()
+    {
+        let _ = (project_id, seq, from, max);
+        None
+    }
 }
 
 /// Opens (or re-focuses) the fleet window: one row per browser in a run.
@@ -976,6 +1150,13 @@ async fn automation_call(
     #[cfg(feature = "automation")]
     {
         space::cdp_pass(&profile_id)?;
+        let mut params = params;
+        // The TLS setting holds for a proxy swapped in as for one started with.
+        if method == "Traffic.setProxy" {
+            if let Some(url) = params.get("proxy").and_then(|v| v.as_str()).filter(|u| !u.trim().is_empty()) {
+                params["proxy"] = space::proxy::tls::swap_url(url).await.into();
+            }
+        }
         return cdp::page_call(&profile_id, &method, params)
             .await
             .map_err(|e| e.to_string());
@@ -1449,6 +1630,21 @@ pub fn merge_library_fingerprint(
     Ok(merged)
 }
 
+/// An edit that changes navigator.language takes icu_locale along unless it set that too: the
+/// engine reads icu_locale first, so a stale one kept Intl in the old language (#214).
+pub fn icu_locale_follows_language(old: &serde_json::Map<String, Value>, new: &mut serde_json::Map<String, Value>) {
+    let lang = |c: &serde_json::Map<String, Value>| {
+        c.get("navigator").and_then(|n| n.get("language")).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    let Some(now) = lang(new) else { return };
+    let unset = new.get("icu_locale").is_none_or(|v| v.is_null());
+    if lang(old).as_deref() == Some(now.as_str()) || new.get("icu_locale") != old.get("icu_locale") || unset {
+        return;
+    }
+    let follow = if now == "auto" { Value::Null } else { Value::String(now) };
+    new.insert("icu_locale".into(), follow);
+}
+
 /// Produce uniquified fingerprint config WITHOUT persisting (API get-new-fingerprint).
 pub fn build_fingerprint_config(
     window: Option<&tauri::WebviewWindow>,
@@ -1479,6 +1675,7 @@ pub fn library_profile(
 ) -> Result<serde_json::Map<String, Value>, String> {
     let mut merged = merge_library_fingerprint(template_id)?;
     launch::claim_host_screen(&mut merged, host);
+    space::profile::fit_window_to_screen(&mut merged);
     Ok(merged)
 }
 
@@ -1767,15 +1964,17 @@ fn launch_cancel(profile_id: String) {
     launch::cancel(&profile_id);
 }
 
+/// `proxy_tls`: the answer to the TLS question ("tls" | "plain"); none, a proxy that takes both is asked about.
 #[tauri::command]
-async fn launch(profile_id: String, password: Option<String>) -> Result<u32, String> {
+async fn launch(profile_id: String, password: Option<String>, proxy_tls: Option<String>) -> Result<u32, String> {
     // UI launches: no CDP, headed. The bus goes along even with no group so the
     // page helper has somewhere to report.
     if migrate::in_progress() {
         return Err("profiles are being moved — try again when that finishes".into());
     }
     let b = bus().await?;
-    launch::launch_profile_unlocked(&profile_id, false, false, b.port, &b.token, password.as_deref())
+    let tls = launch::ProxyTls::from_answer(proxy_tls.as_deref());
+    launch::launch_profile_unlocked(&profile_id, false, launch::Look::default(), b.port, &b.token, password.as_deref(), tls)
         .await
         .map(|o| o.pid)
         .map_err(|e| e.to_string())
@@ -1835,6 +2034,7 @@ async fn sync_launch(
     app: tauri::AppHandle,
     profile_ids: Vec<String>,
     group: Option<String>,
+    proxy_tls: Option<String>,
 ) -> Result<String, String> {
     if profile_ids.len() < 2 {
         return Err("a group needs at least two profiles".into());
@@ -1899,12 +2099,18 @@ async fn sync_launch(
         }
     }
     let group = group.unwrap_or_else(|| "fleet".to_string());
+    // The TLS question is asked once for the group, before any of it starts.
+    let tls = match proxy_tls.as_deref() {
+        None if launch::asks_proxy_tls(&profile_ids).await => return Err(launch::PROXY_TLS_ASK.into()),
+        None => launch::ProxyTls::Unattended,
+        answer => launch::ProxyTls::from_answer(answer),
+    };
     let b = bus().await?;
 
     let mut failed: Vec<String> = Vec::new();
     for id in &profile_ids {
-        if let Err(e) = launch::launch_profile_synced(
-            id, false, false, Some(&group), b.port, &b.token).await {
+        if let Err(e) = launch::launch_profile_synced_as(
+            id, false, false, Some(&group), b.port, &b.token, tls).await {
             failed.push(format!("{id}: {e}"));
         }
     }
@@ -1935,13 +2141,11 @@ async fn sync_set_paused(group: String, paused: bool) -> Result<(), String> {
 /// menu bar or behind the dock means moving them by hand anyway.
 #[tauri::command]
 async fn sync_arrange(
-    app: tauri::AppHandle,
     group: String,
     layout: sync_bus::Layout,
 ) -> Result<(), String> {
-    let monitor = app
-        .primary_monitor()
-        .map_err(|e| e.to_string())?
+    let monitor = main_window()
+        .and_then(|w| display_of(&w))
         .ok_or_else(|| "no display".to_string())?;
     let scale = monitor.scale_factor();
     let pos = monitor.position().to_logical::<i32>(scale);
@@ -2103,29 +2307,26 @@ pub fn is_profile_running(profile_id: &str) -> bool {
 }
 
 #[tauri::command]
-fn cookies_export(profile_id: String) -> Result<Vec<space::cookies::Cookie>, String> {
-    let pass = space::perm::cookies(&profile_id).map_err(|e| e.to_string())?;
-    space::cookies::export(&pass).map_err(|e| e.to_string())
+async fn cookies_export(profile_id: String) -> Result<Vec<space::cookies::Cookie>, String> {
+    space::cookies::export_profile(&profile_id).await.map_err(|e| e.to_string())
 }
 
 /// Export cookies to a user-picked path; returns count written.
 #[tauri::command]
-fn cookies_export_to_file(profile_id: String, path: String) -> Result<usize, String> {
-    let pass = space::perm::cookies(&profile_id).map_err(|e| e.to_string())?;
-    let cookies = space::cookies::export(&pass).map_err(|e| e.to_string())?;
+async fn cookies_export_to_file(profile_id: String, path: String) -> Result<usize, String> {
+    let cookies = space::cookies::export_profile(&profile_id).await.map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(&cookies).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
     Ok(cookies.len())
 }
 
 #[tauri::command]
-fn cookies_import(profile_id: String, cookies: Vec<space::cookies::Cookie>) -> Result<usize, String> {
+async fn cookies_import(profile_id: String, cookies: Vec<space::cookies::Cookie>) -> Result<usize, String> {
     // Running browser would clobber the import on exit.
     if is_profile_running(&profile_id) {
         return Err("stop the profile before importing cookies".into());
     }
-    let pass = space::perm::cookies(&profile_id).map_err(|e| e.to_string())?;
-    space::cookies::import(&pass, &cookies).map_err(|e| e.to_string())
+    space::cookies::import_profile(&profile_id, cookies).await.map_err(|e| e.to_string())
 }
 
 // ---- Settings ----
@@ -2177,11 +2378,7 @@ fn host_screen(window: tauri::WebviewWindow) -> Option<launch::HostScreen> {
 
 /// The primary monitor in CSS px and its scale, as `host_screen` answers the form.
 pub fn host_screen_of(window: &tauri::WebviewWindow) -> Option<launch::HostScreen> {
-    let monitor = window
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.current_monitor().ok().flatten())?;
+    let monitor = display_of(window)?;
     let scale = monitor.scale_factor();
     if scale <= 0.0 {
         return None;
@@ -2221,7 +2418,10 @@ fn settings_save(mut value: settings::Settings) -> Result<(), String> {
             value.api_secret = cur.api_secret;
         }
     }
-    settings::save(&value).map_err(|e| e.to_string())
+    settings::save(&value).map_err(|e| e.to_string())?;
+    // The helper's switch and kinds are read per answer: the window asks again.
+    notify_event(sync_bus::HELPER_CHANGED, Value::Null);
+    Ok(())
 }
 
 // ---- Automation API ----
@@ -2811,12 +3011,18 @@ pub fn run() {
             automation_detach,
             automation_attached,
             automation_screencast,
+            automation_tabs,
+            automation_tab_activate,
+            automation_tab_open,
+            automation_tab_close,
             automation_call,
             automation_pick,
             automation_run,
             automation_run_stop,
-            automation_run_status,
-            automation_fleet,
+            automation_runs,
+            automation_run_log,
+            automation_schedules,
+            automation_schedule_next,
             automation_fleet_window,
             automation_display,
             automation_tls_fingerprints,
@@ -3071,6 +3277,9 @@ pub fn run() {
             space::sync::start();
             // The Web Store asked about linked extensions every 5 h.
             ext_updates::start();
+            // Projects due on a schedule, started on this computer.
+            #[cfg(feature = "automation")]
+            schedule::start();
 
             // Trash older than its week.
             match space::trash::purge_expired() {
@@ -3254,6 +3463,44 @@ fn app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wr
 }
 
 #[cfg(test)]
+mod language_edit_tests {
+    use super::icu_locale_follows_language;
+    use serde_json::{json, Map, Value};
+
+    fn m(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    /// #214: es-MX changed to es-ES through the API kept icu_locale es-MX, so Intl said es-419.
+    #[test]
+    fn a_language_edit_takes_a_stale_icu_locale_along() {
+        let old = m(json!({ "icu_locale": "es-MX", "navigator": { "language": "es-MX" } }));
+        let mut new = m(json!({ "icu_locale": "es-MX", "navigator": { "language": "es-ES" } }));
+        icu_locale_follows_language(&old, &mut new);
+        assert_eq!(new["icu_locale"], "es-ES");
+        let mut auto = m(json!({ "icu_locale": "es-MX", "navigator": { "language": "auto" } }));
+        icu_locale_follows_language(&old, &mut auto);
+        assert!(auto["icu_locale"].is_null());
+    }
+
+    #[test]
+    fn an_edit_that_sets_icu_locale_or_keeps_the_language_is_left_alone() {
+        let old = m(json!({ "icu_locale": "es-MX", "navigator": { "language": "es-MX" } }));
+        for v in [
+            json!({ "icu_locale": "es-AR", "navigator": { "language": "es-ES" } }),
+            json!({ "icu_locale": "es-MX", "navigator": { "language": "es-MX" } }),
+            json!({ "icu_locale": null, "navigator": { "language": "es-ES" } }),
+            json!({ "navigator": { "language": "es-ES" } }),
+        ] {
+            let mut new = m(v);
+            let before = new.clone();
+            icu_locale_follows_language(&old, &mut new);
+            assert_eq!(new, before);
+        }
+    }
+}
+
+#[cfg(test)]
 mod phone_tests {
     use super::{clamp_screen_to, picks_for_template};
     use serde_json::{json, Value};
@@ -3321,5 +3568,76 @@ mod phone_tests {
         let pv = picks.platform_version.unwrap();
         assert!(crate::platform_version::WINDOWS_PLATFORM_VERSIONS.contains(&pv.as_str()), "{pv}");
         assert!([8.0, 16.0, 32.0].contains(&picks.device_memory), "{}", picks.device_memory);
+    }
+}
+
+#[cfg(test)]
+mod device_claims_tests {
+    use super::randomize_device_claims;
+    use serde_json::{json, Map, Value};
+
+    fn desktop(platform: &str, renderer: &str) -> Map<String, Value> {
+        json!({
+            "navigator": { "platform": platform, "user_agent": "Mozilla/5.0" },
+            "webgl": { "unmasked_renderer": renderer },
+            "audio": { "sample_rate": 44100 },
+            "webauthn": { "uvpa": true },
+            "connection": { "effective_type": "4g", "rtt_msec": 75, "downlink_mbps": 10.0 }
+        })
+        .as_object()
+        .cloned()
+        .unwrap()
+    }
+
+    /// #217: every desktop profile said 44100 and uvpa true; now both vary by the claimed OS.
+    #[test]
+    fn a_new_desktop_profile_gets_its_own_audio_rate_uvpa_and_rtt() {
+        let mut rates = std::collections::HashSet::new();
+        let mut uvpas = std::collections::HashSet::new();
+        for _ in 0..400 {
+            let mut p = desktop("Windows", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060)");
+            randomize_device_claims(&mut p);
+            let rate = p["audio"]["sample_rate"].as_u64().unwrap();
+            assert!(rate == 44100 || rate == 48000);
+            rates.insert(rate);
+            uvpas.insert(p["webauthn"]["uvpa"].as_bool().unwrap());
+            assert!([50, 100, 150].contains(&p["connection"]["rtt_msec"].as_u64().unwrap()));
+            assert_eq!(p["connection"]["downlink_mbps"], 10.0);
+        }
+        assert_eq!((rates.len(), uvpas.len()), (2, 2));
+        // Chrome on Linux has no platform authenticator.
+        for _ in 0..50 {
+            let mut p = desktop("Linux", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630)");
+            randomize_device_claims(&mut p);
+            assert_eq!(p["webauthn"]["uvpa"], false);
+        }
+    }
+
+    #[test]
+    fn a_phone_keeps_what_its_template_says() {
+        let mut p = json!({
+            "navigator": { "platform": "Android", "user_agent": "Mozilla/5.0 (Linux; Android 14; K) Mobile" },
+            "client_hints": { "mobile": true },
+            "audio": { "sample_rate": 48000 },
+            "connection": { "type": "cellular4g", "rtt_msec": 250 }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let before = p.clone();
+        randomize_device_claims(&mut p);
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn missing_blocks_are_created() {
+        let mut p = json!({ "navigator": { "platform": "macOS" }, "webgl": { "unmasked_renderer": "Apple M3" } })
+            .as_object()
+            .cloned()
+            .unwrap();
+        randomize_device_claims(&mut p);
+        assert!(p["audio"]["sample_rate"].is_u64());
+        assert!(p["webauthn"]["uvpa"].is_boolean());
+        assert!(p.get("connection").is_none());
     }
 }

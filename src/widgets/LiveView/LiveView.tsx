@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { cn, layoutRect, Menu, pointerToLayout } from "@proxyshard/shardx-ui-kit";
+import { Chip, cn, IconButton, layoutRect, Menu, pointerToLayout, Tooltip } from "@proxyshard/shardx-ui-kit";
 import { toast } from "../../shared/model/toast";
 import { confirmModal } from "../../shared/model/confirm";
 import { isOpenWithoutAutomation } from "../../shared/api/automationRefusals";
@@ -10,16 +10,31 @@ import {
   automationLaunch,
   automationPick,
   automationScreencast,
+  automationTabActivate,
+  automationTabClose,
+  automationTabOpen,
+  automationTabs,
+  type BrowserTabInfo,
   type Frame,
   type Picked,
+  type TabsEvent,
 } from "../../entities/automation";
 import { confirmDirect, lockedRefusal, processKill, profileList, profileRefusal, proxyMissing, startRefusal, useProfile, useProfileUi, type ProfileMeta } from "../../entities/profile";
 import { proxyList } from "../../entities/proxy";
 import { describeTarget, liveActions, type MenuAction } from "./liveActions";
 import { useT } from "../../shared/i18n";
+import { AddIcon, CloseIcon } from "../../shared/icons";
 
 const MAX_W = 1280;
 const MAX_H = 800;
+
+/** A frame's JPEG bytes. Decoded from these, not a data: URL: WebKit kept every such image (~190 MB in 2 min at 10 fps). */
+function frameBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(base64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 type Props = {
   profileId: string | null;
@@ -27,8 +42,9 @@ type Props = {
   live: boolean;
   /** Adds a step. `target` is null when nothing resolvable was under the click. */
   onAction?: (action: MenuAction, target: Picked | null) => void;
-  /** Records an action the operator just performed on the page. */
-  onRecorded?: (kind: string, target: Picked | null, extra?: Record<string, unknown>) => void;
+  /** Records an action the operator just performed on the page; tab changes too
+   *  ("tab.follow" when a click opened the tab the view moved to). */
+  onRecorded?: (kind: string, target: Picked | null, extra?: Record<string, unknown>) => void | Promise<void>;
   recording: boolean;
   /** The next click picks an element instead of clicking it (a step's Pick). */
   picking?: boolean;
@@ -146,17 +162,71 @@ export function LiveView({
   // The frame's own pixel ratio, so the view can size a box to it and grow the
   // browser to fill the column instead of sitting tiny inside letterbox bars.
   const [dim, setDim] = useState({ w: 16, h: 10 });
+  const [tabs, setTabsState] = useState<BrowserTabInfo[]>([]);
+  const tabsNow = useRef<BrowserTabInfo[]>([]);
+  const setTabs = (list: BrowserTabInfo[]) => { tabsNow.current = list; setTabsState(list); };
+  // Bumped by every tab event: a list asked for before the last one is out of date.
+  const tabsGen = useRef(0);
+  const refetchTabs = (profile: string) => {
+    const gen = tabsGen.current;
+    automationTabs(profile).then((list) => { if (gen === tabsGen.current) setTabs(list); }).catch(() => {});
+  };
+  // When the last click or key went to the page, and the click still being recorded:
+  // a tab opened right after it is that click's.
+  const lastInput = useRef(0);
+  const clicking = useRef<Promise<unknown> | null>(null);
+  // The view moved to a tab the page opened: that tab loading is not the operator's doing.
+  const quiet = useRef(false);
+  // A tab the "+" button is opening is not one the page opened.
+  const opening = useRef(false);
+  const rec = useRef({ recording, onRecorded });
+  useEffect(() => { rec.current = { recording, onRecorded }; });
+  useEffect(() => { quiet.current = false; }, [recording]);
+
+  useEffect(() => {
+    tabsGen.current += 1;
+    if (!profileId || !live) { setTabs([]); return; }
+    refetchTabs(profileId);
+  }, [profileId, live]);
+
+  // The window brings forward a tab a page opens, so the view moves to it as well.
+  useEffect(() => {
+    let stop: (() => void) | null = null;
+    let alive = true;
+    listen<TabsEvent>("automation:tabs", async (e) => {
+      if (!alive || !profileId || e.payload.profile_id !== profileId) return;
+      tabsGen.current += 1;
+      setTabs(e.payload.tabs);
+      // Asked again for the titles, which do not always come with the event.
+      refetchTabs(profileId);
+      const info = e.payload.params.targetInfo;
+      if (e.payload.method !== "Target.targetCreated" || !info?.targetId || opening.current) return;
+      // A tab a page opened comes to the front of the window; one opened another way, only after input here.
+      const byPage = !!info.openerId || Date.now() - lastInput.current < 3000;
+      if (!byPage) return;
+      try { await automationTabActivate(profileId, info.targetId); }
+      catch (err) { toast.fail({ title: t("liveView.tabSwitchFailed"), detail: err }); return; }
+      quiet.current = true;
+      if (rec.current.recording) {
+        await clicking.current;
+        await rec.current.onRecorded?.("tab.follow", null, {});
+      }
+    }).then((un) => { stop = un; });
+    return () => { alive = false; stop?.(); };
+  }, [profileId, t]);
 
   useEffect(() => {
     let stop: (() => void) | null = null;
     let alive = true;
+    // A decode that ends after a newer frame's never paints over it.
+    let sent = 0;
+    let drawn = 0;
     listen<Frame>("automation:frame", (e) => {
       if (!alive || !profileId || e.payload.profile_id !== profileId) return;
       meta.current = e.payload;
       const el = canvas.current;
       if (!el) return;
-      const img = new Image();
-      img.onload = () => {
+      const paint = (img: ImageBitmap | HTMLImageElement) => {
         if (el.width !== img.width || el.height !== img.height) {
           el.width = img.width;
           el.height = img.height;
@@ -164,7 +234,19 @@ export function LiveView({
         }
         el.getContext("2d")?.drawImage(img, 0, 0);
       };
-      img.src = `data:image/jpeg;base64,${e.payload.data}`;
+      if (typeof createImageBitmap !== "function") {
+        const img = new Image();
+        img.onload = () => paint(img);
+        img.src = `data:image/jpeg;base64,${e.payload.data}`;
+        return;
+      }
+      let bytes: Uint8Array<ArrayBuffer>;
+      try { bytes = frameBytes(e.payload.data); } catch { return; }
+      const n = ++sent;
+      void createImageBitmap(new Blob([bytes], { type: "image/jpeg" })).then((img) => {
+        if (alive && n > drawn) { drawn = n; paint(img); }
+        img.close();
+      }, () => {});
     }).then((un) => { stop = un; });
     return () => { alive = false; stop?.(); };
   }, [profileId]);
@@ -176,7 +258,7 @@ export function LiveView({
     let alive = true;
     listen<{ profile_id: string; url: string }>("automation:navigated", (e) => {
       if (!alive || !recording || !profileId) return;
-      if (e.payload.profile_id !== profileId) return;
+      if (e.payload.profile_id !== profileId || quiet.current) return;
       const url = e.payload.url;
       if (!url || url === "about:blank" || url.startsWith("chrome")) return;
       onRecorded?.("goto", null, { url });
@@ -246,12 +328,17 @@ export function LiveView({
         return null;
       });
     }
-    try {
+    quiet.current = false;
+    const done = (async () => {
       await automationCall(profileId, "Motion.createPointer", { x: p.x, y: p.y });
       await automationCall(profileId, "Motion.glideTo", { x: p.x, y: p.y });
+      lastInput.current = Date.now();
       await automationCall(profileId, "Motion.tap", {});
-      if (recording) onRecorded?.("click", target ?? { selector: "", tag: "", label: "", x: p.x, y: p.y, tried: [] });
-    } catch (err) { toast.fail({ title: t("liveView.inputFailed"), detail: err }); }
+      if (recording) await onRecorded?.("click", target ?? { selector: "", tag: "", label: "", x: p.x, y: p.y, tried: [] });
+    })();
+    clicking.current = done.catch(() => {});
+    try { await done; }
+    catch (err) { toast.fail({ title: t("liveView.inputFailed"), detail: err }); }
   };
 
   // The canvas is focusable, so it receives keys while the operator is looking
@@ -277,6 +364,8 @@ export function LiveView({
     const send = mods.filter((m) => !(m === "Shift" && key!.length === 1));
 
     e.preventDefault();
+    quiet.current = false;
+    lastInput.current = Date.now();
     try {
       await automationCall(profileId, "Motion.pressKey", {
         key,
@@ -321,11 +410,69 @@ export function LiveView({
     setMenu((m) => (m ? { ...m, target: target ?? { selector: "", tag: "", label: "", x: p.x, y: p.y, tried: [] } } : m));
   };
 
+  // The tab strip: each change is a step while recording, taken one at a time and in order.
+  const strip = useRef<Promise<unknown>>(Promise.resolve());
+  const inTurn = (act: () => Promise<void>) => { strip.current = strip.current.then(act, act); };
+  const switchTo = async (tab: BrowserTabInfo) => {
+    if (!profileId || tab.active) return;
+    try {
+      await automationTabActivate(profileId, tab.id);
+      quiet.current = false;
+      if (recording) await onRecorded?.("tab.switch", null, { index: tab.index });
+    } catch (err) { toast.fail({ title: t("liveView.tabSwitchFailed"), detail: err }); }
+  };
+  const openTab = async () => {
+    if (!profileId) return;
+    opening.current = true;
+    try {
+      await automationTabOpen(profileId);
+      quiet.current = false;
+      if (recording) await onRecorded?.("tab.open", null, {});
+    } catch (err) { toast.fail({ title: t("liveView.tabOpenFailed"), detail: err }); }
+    finally { opening.current = false; }
+  };
+  const closeTab = async () => {
+    const current = tabsNow.current.find((x) => x.active);
+    if (!profileId || !current || tabsNow.current.length < 2) return;
+    try {
+      await automationTabClose(profileId, current.id);
+      quiet.current = false;
+      if (recording) await onRecorded?.("tab.close", null, {});
+    } catch (err) { toast.fail({ title: t("liveView.tabCloseFailed"), detail: err }); }
+  };
+  const tabName = (tab: BrowserTabInfo) => {
+    let host = "";
+    try { host = new URL(tab.url).host; } catch { /* not an address */ }
+    return tab.title.trim() || host || t("liveView.blankTab");
+  };
+
   // Nothing to show yet: a centered line says what brings the page here.
   const empty = !profileId ? t("liveView.pickProfile") : !live ? t("liveView.startHint") : null;
 
   return (
-    <div className="relative flex h-full min-h-0 items-center justify-center overflow-hidden rounded-control bg-bg-weak-50 ring-1 ring-inset ring-stroke-soft-200">
+    <div className="flex h-full min-h-0 flex-col gap-1.5">
+    {!empty && tabs.length > 0 && (
+      <div role="toolbar" aria-label={t("liveView.tabs")} className="flex shrink-0 items-center gap-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {tabs.map((tab) => (
+            <Tooltip key={tab.id} content={tab.url || t("liveView.blankTab")}>
+              <Chip size="xsmall" tone="neutral" selected={tab.active} className="max-w-[160px]" onClick={() => inTurn(() => switchTo(tab))}>
+                <span className="truncate">{tab.index}. {tabName(tab)}</span>
+              </Chip>
+            </Tooltip>
+          ))}
+        </div>
+        <IconButton size="2xsmall" label={t("liveView.newTab")} icon={<AddIcon className="size-3.5" />} onClick={() => inTurn(openTab)} />
+        <IconButton
+          size="2xsmall"
+          label={t("liveView.closeTab")}
+          icon={<CloseIcon className="size-3.5" />}
+          disabled={tabs.length < 2}
+          onClick={() => inTurn(closeTab)}
+        />
+      </div>
+    )}
+    <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-control bg-bg-weak-50 ring-1 ring-inset ring-stroke-soft-200">
       {empty && (
         <p className="m-0 max-w-[32ch] px-6 text-center text-balance text-body text-text-soft-400">{empty}</p>
       )}
@@ -356,6 +503,7 @@ export function LiveView({
           items={liveActions(t).map((a) => ({ label: a.label, onSelect: () => onAction?.(a, menu.target) }))}
         />
       )}
+    </div>
     </div>
   );
 }

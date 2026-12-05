@@ -8,15 +8,15 @@ import {
   isUnplaced,
   automationDisplay,
   automationFleetWindow,
-  automationRunStatus,
   automationRunStop,
   leaveEditor,
   useAutomation,
+  useProjectRun,
+  useSchedules,
   type Block,
   type BlockSpec,
   type Branch,
   type DisplayInfo,
-  type RunState,
 } from "../../entities/automation";
 import type { MenuAction } from "../../widgets/LiveView/liveActions";
 import { BlockCanvas } from "../../widgets/BlockCanvas";
@@ -112,7 +112,12 @@ export function ProjectEditor() {
   const [browserTab, setBrowserTab] = useState<BrowserTab>("page");
   // The step whose Pick is waiting for a click on the page.
   const [pickFor, setPickFor] = useState<string | null>(null);
-  const [run, setRun] = useState<RunState | null>(null);
+  // A finished run keeps its last state on screen so the log can still be read;
+  // the log's lines are fetched only while the log is shown.
+  const { run, log, refresh: refreshRun } = useProjectRun(project?.id, showBrowser && browserTab === "log");
+  // The saved schedule and what the backend makes of it: asked again as runs start and end, and after a save.
+  const savedSchedule = useAutomation((s) => s.projects.find((p) => p.id === s.openId)?.schedule);
+  const { schedules } = useSchedules(!!project, `${run?.seq}:${run?.running}:${JSON.stringify(savedSchedule ?? null)}`);
   const [runReview, setRunReview] = useState<ReviewLine[] | null>(null);
   const [display, setDisplay] = useState<DisplayInfo | null>(null);
   // What is on the running browser: the project rules applied, or a test
@@ -198,8 +203,8 @@ export function ProjectEditor() {
   }, [run?.running]);
 
   // Undo covers every change to the project, deleting a step included. Skipped
-  // while a text field has focus, where the browser's own undo is what the
-  // operator means. Cmd/Ctrl+S saves, from a field too (an app command
+  // while something else has the keyboard (a text field, the live browser view,
+  // an open dialog), where that undo is what the operator means. Cmd/Ctrl+S saves, from a field too (an app command
   // cannot run in one, so the editor listens itself); with nothing unsaved,
   // nothing happens. In the live browser view the key is that browser's.
   useEffect(() => {
@@ -218,9 +223,8 @@ export function ProjectEditor() {
         return;
       }
       if (!(e.metaKey || e.ctrlKey) || (key !== "z" && key !== "y")) return;
-      const el = document.activeElement;
-      const tag = el?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || (el as HTMLElement)?.isContentEditable) return;
+      // A field, the live browser view or an open dialog keeps the key for itself.
+      if (keyboardIsTaken(document.activeElement)) return;
       e.preventDefault();
       if (key === "y" || e.shiftKey) void redo();
       else void undo();
@@ -229,15 +233,6 @@ export function ProjectEditor() {
     return () => window.removeEventListener("keydown", onKey);
   }, [undo, redo]);
 
-  // Poll only while something is going; a finished run keeps its last state on
-  // screen so the log can still be read.
-  useEffect(() => {
-    if (!project) return;
-    const tick = () => { automationRunStatus(project.id).then(setRun).catch(() => {}); };
-    tick();
-    const t = setInterval(tick, 800);
-    return () => clearInterval(t);
-  }, [project?.id]);
   useEffect(() => { profileList().then(setProfiles).catch(() => {}); }, []);
 
   // A project with no positions yet (new, or imported) gets one layout pass,
@@ -250,7 +245,9 @@ export function ProjectEditor() {
 
   // The "type" step typed keys go into while recording (SEC-06).
   const typing = useRef<string | null>(null);
-  useEffect(() => { if (!recording) typing.current = null; }, [recording]);
+  // The last recorded click, which a tab it opened marks to follow that tab.
+  const lastClick = useRef<{ id: string; at: number } | null>(null);
+  useEffect(() => { if (!recording) { typing.current = null; lastClick.current = null; } }, [recording]);
 
   if (!project) {
     open(null);
@@ -306,7 +303,7 @@ export function ProjectEditor() {
     if (!saved) return;
     const lines = reviewBeforeRun(saved);
     if (lines) { setRunReview(lines); return; }
-    void startProjectRun(saved);
+    void startProjectRun(saved).then(refreshRun);
   };
 
   // Export writes the stored project too (the backend reads it by id), so
@@ -381,6 +378,31 @@ export function ProjectEditor() {
       return;
     }
     typing.current = null;
+    // A tab the page opened and the view moved to: the click that opened it
+    // follows it on replay; with no such click, a step waits for the tab.
+    if (kind === "tab.follow") {
+      const last = lastClick.current;
+      lastClick.current = null;
+      const current = useAutomation.getState().edited(project.id);
+      const click = last && Date.now() - last.at < 5000 ? current?.blocks.find((b) => b.id === last.id) : undefined;
+      if (current && click) {
+        await patch(project.id, {
+          blocks: current.blocks.map((b) => (b.id === click.id ? { ...b, params: { ...b.params, newTab: "follow" } } : b)),
+        });
+        return;
+      }
+      await addBlock(project.id, newBlock("tab.wait", {}, t("palette.tabWait.label")));
+      return;
+    }
+    if (kind.startsWith("tab.")) {
+      lastClick.current = null;
+      const name =
+        kind === "tab.switch" ? t("projectEditor.stepTabSwitch", { n: String(extra?.index ?? "") })
+          : kind === "tab.open" ? t("palette.tabOpen.label")
+            : t("palette.tabClose.label");
+      await addBlock(project.id, newBlock(kind, { ...(extra ?? {}) }, name));
+      return;
+    }
     const params: Record<string, unknown> = { ...(extra ?? {}) };
     if (target?.selector) params.selector = target.selector;
     else if (target) {
@@ -405,7 +427,9 @@ export function ProjectEditor() {
             : what
               ? t("projectEditor.stepClick", { what })
               : t("projectEditor.stepClickPoint");
-    await addBlock(project.id, newBlock(kind, params, name));
+    const block = newBlock(kind, params, name);
+    lastClick.current = kind === "click" ? { id: block.id, at: Date.now() } : null;
+    await addBlock(project.id, block);
   };
 
   const addFromLibrary = (spec: BlockSpec) => {
@@ -512,10 +536,13 @@ export function ProjectEditor() {
         onDescribe={(notes) => patch(project.id, { notes })}
         onSave={() => { commitFocusedField(); if (!saving) void save(project.id); }}
         onRunOpts={setRunOpts}
+        savedSchedule={savedSchedule}
+        scheduleView={schedules.get(project.id)}
+        onSchedule={(schedule) => patch(project.id, { schedule })}
         onToggleBrowser={() => { if (showBrowser) closeBrowser(); else setShowBrowser(true); }}
         onShowLog={() => { focusNext.current = "log"; setBrowserTab("log"); setShowBrowser(true); }}
         onRun={() => { void tryRun(); }}
-        onStop={() => automationRunStop(project.id)}
+        onStop={() => { void automationRunStop(project.id).then(refreshRun, refreshRun); }}
         onFleet={() => automationFleetWindow()}
         onExport={() => { void tryExport(); }}
         onTidy={tidyUp}
@@ -664,6 +691,7 @@ export function ProjectEditor() {
               tab={browserTab}
               onTab={setBrowserTab}
               run={run}
+              log={log}
               onClose={() => { focusNext.current = "switch"; closeBrowser(); }}
               page={
                 <LiveView
@@ -728,7 +756,7 @@ export function ProjectEditor() {
           name={project.name}
           lines={runReview}
           onCancel={() => setRunReview(null)}
-          onConfirm={() => { setRunReview(null); markReviewed(project.id); void startProjectRun(savedProject() ?? project); }}
+          onConfirm={() => { setRunReview(null); markReviewed(project.id); void startProjectRun(savedProject() ?? project).then(refreshRun); }}
         />
       )}
     </>

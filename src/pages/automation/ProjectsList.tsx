@@ -1,10 +1,10 @@
 import { Fragment, useMemo } from "react";
 import { Badge, Button, DataList, EmptyState, Tooltip, cn, type MenuItem } from "@proxyshard/shardx-ui-kit";
-import { blockIcon, runOrder, type LastRun, type LastRuns, type Project, type RunningOn } from "../../entities/automation";
+import { blockIcon, describeSchedule, nextRunText, resultText, runOrder, type LastRun, type LastRuns, type Project, type RunningOn, type Schedules, type ScheduleView } from "../../entities/automation";
 import { formatExactRun, formatRelativeRun } from "../../entities/profile";
 import { teamRefusal, useRightsChange } from "../../entities/space";
-import { AddIcon, ChevronRightIcon, CopyIcon, DeleteIcon, DownloadIcon, NavAutomationIcon, PlayIcon, RenameIcon, StepIcon, StopIcon } from "../../shared/icons";
-import { useLang, useT, type Lang, type T } from "../../shared/i18n";
+import { AddIcon, ChevronRightIcon, ClockIcon, CopyIcon, DeleteIcon, DownloadIcon, NavAutomationIcon, PlayIcon, RenameIcon, StepIcon, StopIcon } from "../../shared/icons";
+import { intlLocale, useLang, useT, type Lang, type T } from "../../shared/i18n";
 import { ListColumn } from "../../shared/ui/ListColumn";
 import { LoadError, LoadingCards } from "../../shared/ui/ListStates";
 import { runPhrase } from "./RunSettingsButton";
@@ -45,9 +45,16 @@ function whenIn(t: T, lang: Lang, at: number, now: number): string {
   return text === t("profileRow.statusJustNow") || text === t("profileRow.statusYesterday") ? text.toLocaleLowerCase(lang) : text;
 }
 
+/** A run outcome the schedule kept from an earlier session, as a last run. */
+function keptRun(view: ScheduleView | undefined): LastRun | undefined {
+  const l = view?.last;
+  if (!l || (l.result !== "finished" && l.result !== "failed" && l.result !== "stopped")) return undefined;
+  return { outcome: l.result, at: l.at * 1000, scheduled: true };
+}
+
 /// How the project last ran, always in words: "Running on 2 profiles" while it
-/// runs, else how its last run this session ended and when, else "Never run".
-/// The exact time is on hover.
+/// runs, else how its last run ended and when (a scheduled one says so), else
+/// "Never run". The exact time is on hover.
 function RunStatus({ running, last, now }: { running: number | undefined; last: LastRun | undefined; now: number }) {
   const t = useT();
   const lang = useLang((s) => s.lang);
@@ -62,9 +69,34 @@ function RunStatus({ running, last, now }: { running: number | undefined; last: 
   const when = whenIn(t, lang, last.at, now);
   return (
     <Tooltip content={formatExactRun(last.at, lang)}>
-      <span data-run-status data-outcome={last.outcome} className={cn("block truncate text-secondary", last.outcome === "failed" ? "text-error-text" : "text-text-sub-600")}>
-        {last.outcome === "failed" ? t("automation.runFailed", { when }) : last.outcome === "stopped" ? t("automation.runStopped", { when }) : t("automation.runFinished", { when })}
+      <span data-run-status data-outcome={last.outcome} data-scheduled={last.scheduled ? "" : undefined} className={cn("block truncate text-secondary", last.outcome === "failed" ? "text-error-text" : "text-text-sub-600")}>
+        {last.scheduled
+          ? resultText(last.outcome, when, t)
+          : last.outcome === "failed" ? t("automation.runFailed", { when }) : last.outcome === "stopped" ? t("automation.runStopped", { when }) : t("automation.runFinished", { when })}
       </span>
+    </Tooltip>
+  );
+}
+
+/// The project's schedule in one line under its summary: when it runs next, or
+/// the computer it runs on. The rule and the timer's last word are on hover.
+function ScheduleLine({ p, view, now }: { p: Project; view: ScheduleView; now: number }) {
+  const t = useT();
+  const lang = useLang((s) => s.lang);
+  const locale = intlLocale(lang);
+  const text = !view.here
+    ? t("schedule.cardElsewhere", { device: view.device_name })
+    : view.next_at
+      ? t("schedule.next", { when: nextRunText(view.next_at * 1000, now, t, locale) })
+      : t("schedule.noNext");
+  const last = view.last ? resultText(view.last.result, whenIn(t, lang, (view.last.result === "running" ? view.last.due : view.last.at) * 1000, now), t) : null;
+  const tip = [p.schedule ? describeSchedule(p.schedule, t, locale) : null, view.next_at ? formatExactRun(view.next_at * 1000, lang) : null, last].filter(Boolean).join("\n");
+  return (
+    <Tooltip content={<span className="whitespace-pre-line">{tip}</span>}>
+      <div data-schedule-line className="flex min-w-0 items-center gap-1 text-secondary text-text-soft-400">
+        <ClockIcon aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="truncate">{text}</span>
+      </div>
     </Tooltip>
   );
 }
@@ -73,11 +105,12 @@ function RunStatus({ running, last, now }: { running: number | undefined; last: 
 /// content): its name, its description up to two lines, its step chain with
 /// the run summary under it, and at the bottom how it last ran with Run (Stop
 /// while it runs). The card's own click, Enter and menu are the grid's.
-function ProjectCard({ p, active, running, last, busy, now, onRun, onStop }: {
+function ProjectCard({ p, active, running, last, schedule, busy, now, onRun, onStop }: {
   p: Project;
   active: boolean;
   running: number | undefined;
   last: LastRun | undefined;
+  schedule: ScheduleView | undefined;
   busy: boolean;
   now: number;
   onRun: (p: Project) => void;
@@ -109,9 +142,10 @@ function ProjectCard({ p, active, running, last, busy, now, onRun, onStop }: {
             run: runPhrase(t, p.run),
           })}
         </div>
+        {schedule?.enabled && <ScheduleLine p={p} view={schedule} now={now} />}
       </div>
       <div className="mt-auto flex min-w-0 items-center justify-between gap-2">
-        <div className="min-w-0"><RunStatus running={running} last={last} now={now} /></div>
+        <div className="min-w-0"><RunStatus running={running} last={last ?? keptRun(schedule)} now={now} /></div>
         {running === undefined ? (
           <Button variant="primary" mode="lighter" size="2xsmall" static tabIndex={tabIndex} className="w-[64px] shrink-0 focus-ring-inset" disabled={busy} leftIcon={<PlayIcon className="size-3.5" />} onClick={(e) => { e.stopPropagation(); onRun(p); }}>
             {t("projectEditor.run")}
@@ -130,7 +164,7 @@ function ProjectCard({ p, active, running, last, busy, now, onRun, onStop }: {
 /// Tab stop, arrows by what is beside, above and below, a click or Enter on a
 /// card opens it, and Rename, Duplicate, Export and Delete are in its menu.
 /// Newest change first; the list keeps no layout, a card has no columns.
-export function ProjectsList({ projects, loading, failed, loadError, onRetry, runningOn, lastRuns, busy, now, onOpen, onNew, onRun, onStop, onDuplicate, onRename, onExport, onDelete }: {
+export function ProjectsList({ projects, loading, failed, loadError, onRetry, runningOn, lastRuns, schedules, busy, now, onOpen, onNew, onRun, onStop, onDuplicate, onRename, onExport, onDelete }: {
   projects: Project[];
   loading: boolean;
   failed: boolean;
@@ -138,6 +172,7 @@ export function ProjectsList({ projects, loading, failed, loadError, onRetry, ru
   onRetry: () => void;
   runningOn: RunningOn;
   lastRuns: LastRuns;
+  schedules: Schedules;
   busy: string | null;
   now: number;
   onOpen: (p: Project) => void;
@@ -179,7 +214,7 @@ export function ProjectsList({ projects, loading, failed, loadError, onRetry, ru
         error={<LoadError what={t("listStates.projects")} error={loadError} onRetry={onRetry} />}
         empty={<EmptyState icon={<NavAutomationIcon />} title={t("automation.emptyTitle")} hint={t("automation.emptyHint")} action={noCreate ? undefined : { label: t("automation.emptyAction"), icon: <AddIcon />, onClick: onNew }} />}
         renderCard={(p, { active }) => (
-          <ProjectCard p={p} active={active} running={runningOn.get(p.id)} last={lastRuns.get(p.id)} busy={busy === p.id} now={now} onRun={onRun} onStop={onStop} />
+          <ProjectCard p={p} active={active} running={runningOn.get(p.id)} last={lastRuns.get(p.id)} schedule={schedules.get(p.id)} busy={busy === p.id} now={now} onRun={onRun} onStop={onStop} />
         )}
         onOpen={onOpen}
         onDelete={(ids) => { const p = byId.get(ids[0] ?? ""); if (p) onDelete(p); }}

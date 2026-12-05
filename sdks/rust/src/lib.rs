@@ -32,14 +32,18 @@
 
 mod auto_resolve;
 mod browser;
+mod connect_udp;
+pub mod engine_caps;
 #[cfg(feature = "control")]
 mod control;
 #[cfg(feature = "control")]
 pub mod motion;
 mod geo;
 mod host;
+mod languages;
 mod profile;
 mod proxy;
+pub mod proxy_tls;
 mod randomize;
 mod runtime;
 mod screen;
@@ -64,9 +68,13 @@ pub use motion::Motion;
 pub use geo::{geo_check_via, GeoInfo};
 pub use host::{host_logical_cores, host_ram_bucket_gb, host_ram_gb, host_screen_size, Size};
 pub use profile::{apply_engine_version, user_data_dir, FingerprintLibrary, Profile};
-pub use proxy::{parse_proxy, probe_udp, proxy_to_arg, ParsedProxy, ProxyScheme};
+pub use proxy::{
+    parse_proxy, probe_proxy, probe_tls, probe_udp, probe_udp_reach, proxy_tls_args, proxy_to_arg, proxy_to_arg_tls,
+    ParsedProxy, ProxyProbe, ProxyScheme, TlsReach, UdpReach,
+};
+pub use proxy_tls::TlsTrust;
 pub use randomize::{
-    mac_hw_configs, randomize_hardware, randomize_platform_version, settle_platform_version,
+    mac_hw_configs, randomize_device_claims, randomize_hardware, randomize_platform_version, settle_platform_version,
     LINUX_PLATFORM_VERSIONS, MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, X86_CORES,
 };
 pub use runtime::{
@@ -88,11 +96,26 @@ pub struct ShardXOptions {
 }
 
 /// Result of [`ShardX::check_proxy`] — the same data the launcher uses to
-/// decide QUIC + WebRTC policy.
+/// decide QUIC + WebRTC policy and TLS to the proxy. The `udp_*` fields are of
+/// the way the launch would go: inside TLS when `would_use_tls`.
 #[derive(Debug, Clone)]
 pub struct ProxyCheckResult {
     pub udp_ms: Option<u128>,
+    /// What the relay carried, "ipv4" / "ipv6" (#179); QUIC takes either, WebRTC needs IPv4.
+    pub udp_families: Vec<&'static str>,
+    /// Why no UDP came back; None when it did.
+    pub udp_error: Option<String>,
+    /// HTTP proxy: the UDP tunnel's outside address (`Proxy-Public-Address`).
+    pub udp_public_address: Option<std::net::SocketAddr>,
+    /// HTTP proxy: TLS on its port passed (handshake, certificate, HTTP inside).
+    pub tls: bool,
+    /// Whose root the proxy's chain led to, when TLS passed.
+    pub tls_trust: Option<TlsTrust>,
+    /// Why TLS is not usable, when the check ran.
+    pub tls_error: Option<String>,
     pub geo: GeoInfo,
+    /// A launch with the same `proxy_tls` sends `https://` to the engine.
+    pub would_use_tls: bool,
     pub would_enable_quic: bool,
     pub would_set_webrtc: WebRtcMode,
 }
@@ -183,6 +206,7 @@ impl ShardX {
         // Seed hardware by the new id so the pick is stable across reopens.
         randomize_hardware(&mut config, Some(&id));
         randomize_platform_version(&mut config);
+        randomize_device_claims(&mut config);
         if let Some(hz) = refresh_rate {
             if !(24..=480).contains(&hz) {
                 anyhow::bail!("refresh_rate must be 24..480, got {hz}");
@@ -244,13 +268,14 @@ impl ShardX {
         Ok(out)
     }
 
-    /// Delete a saved profile and all its state (cookies, cache, …).
+    /// Delete a saved profile and all its state (cookies, cache, …). Waits a few seconds
+    /// for a browser still closing on it; fails if it stays.
     pub fn delete_profile(&self, id: &str) -> Result<()> {
-        let dir = self.runtime.profiles_root().join(id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\']) {
+            return Err(anyhow!("invalid profile id '{id}'"));
         }
-        Ok(())
+        let dir = self.runtime.profiles_root().join(id);
+        runtime::remove_profile_dir(&dir, runtime::PROFILE_RELEASE_WAIT, |p| fs::remove_dir_all(p))
     }
 
     fn profile_json_path(&self, id: &str) -> PathBuf {
@@ -325,25 +350,93 @@ impl ShardX {
         Ok(session)
     }
 
-    /// Validate a proxy URL before binding it to a profile.
+    /// Validate a proxy URL before binding it to a profile. SOCKS5 is asked by
+    /// UDP_ASSOCIATE, an HTTP proxy by bound UDP, with and without TLS side by
+    /// side; `proxy_tls` as in [`LaunchOptions::proxy_tls`].
     pub async fn check_proxy(&self, proxy_url: &str) -> Result<ProxyCheckResult> {
+        self.check_proxy_tls(proxy_url, None).await
+    }
+
+    /// [`ShardX::check_proxy`] with the TLS choice of a launch.
+    pub async fn check_proxy_tls(&self, proxy_url: &str, proxy_tls: Option<bool>) -> Result<ProxyCheckResult> {
         let parsed = parse_proxy(proxy_url)?;
-        let udp_ms = if parsed.scheme == ProxyScheme::Socks5 {
-            probe_udp(&parsed, 6000).await.ok()
-        } else {
-            None
-        };
-        let geo = geo_check_via(Some(&parsed), "ip-api.com").await?;
-        let udp_ok = udp_ms.is_some();
+        let sticky = self.runtime.proxy_tls_sticky_path();
+        // TLS only for an engine that checks the ShardX proxy roots (an installed one; none counts as older).
+        let engine_tls = engine_caps::checks_proxy_roots(&self.runtime.binary_path());
+        let probe = probe_proxy(&parsed, proxy_tls, 6000, true, Some(&sticky), engine_tls).await;
+        let reach = probe.udp;
+        // The geo request goes the way the launch would: over TLS to the proxy when it would.
+        let route = if probe.tls { parsed.via_tls(&sticky) } else { parsed.clone() };
+        let geo = geo_check_via(Some(&route), "ip-api.com").await?;
         Ok(ProxyCheckResult {
-            udp_ms,
+            udp_ms: reach.ms(),
+            udp_families: reach.families(),
+            udp_error: probe.udp_error,
+            udp_public_address: reach.public_address,
+            tls: probe.tls_trust.is_some(),
+            tls_trust: probe.tls_trust,
+            tls_error: probe.tls_error,
             geo,
-            would_enable_quic: udp_ok,
-            would_set_webrtc: if udp_ok {
+            would_use_tls: probe.tls,
+            would_enable_quic: reach.quic(),
+            would_set_webrtc: if reach.webrtc() {
                 WebRtcMode::Auto
             } else {
                 WebRtcMode::TcpOnly
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod delete_profile_tests {
+    //! #176: `delete_profile` after a session removes the profile, or fails.
+    use super::*;
+    use crate::runtime::profile_dir_tests::{profile, tmp};
+
+    fn sdk(root: &std::path::Path) -> ShardX {
+        ShardX::new(ShardXOptions {
+            cache_dir: Some(root.join("cache")),
+            profiles_dir: Some(root.join("profiles")),
+            progress: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_saved_profile_and_its_browser_data_go() {
+        let t = tmp();
+        let sdk = sdk(&t.0);
+        let d = profile(&sdk.runtime.profiles_root());
+        assert_eq!(sdk.list_saved_profiles().unwrap(), vec!["a".repeat(32)]);
+        sdk.delete_profile(&"a".repeat(32)).unwrap();
+        assert!(!d.exists());
+        assert!(sdk.list_saved_profiles().unwrap().is_empty());
+        sdk.delete_profile(&"b".repeat(32)).unwrap(); // unknown: nothing to do
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_folder_name_is_refused() {
+        let t = tmp();
+        let sdk = sdk(&t.0);
+        let d = profile(&sdk.runtime.profiles_root());
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b"] {
+            assert!(sdk.delete_profile(bad).is_err(), "{bad:?}");
+        }
+        assert!(d.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_that_cannot_be_deleted_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tmp();
+        let sdk = sdk(&t.0);
+        let d = profile(&sdk.runtime.profiles_root());
+        fs::set_permissions(d.join("Default").join("Network"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(sdk.delete_profile(&"a".repeat(32)).is_err());
     }
 }

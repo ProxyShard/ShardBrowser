@@ -1,17 +1,15 @@
 import { useEffect, useRef } from "react";
-import { helperProfiles, helperShow, helperClose } from "../../entities/profile/model/api";
+import { listen } from "@tauri-apps/api/event";
+import { HELPER_CHANGED, helperProfiles, helperShow, helperClose } from "../../entities/profile/model/api";
 
-/**
- * Opens and closes the Shard Helper panel as pages come and go. Renders nothing;
- * lives in the main window because the panel cannot watch for its own reason to
- * exist. Polls — the event is second-scale and the call reads a map in memory.
- */
+/** Opens and closes the Shard Helper panel as pages come and go; lives here because the panel
+ *  cannot watch for its own reason to exist. Asks once, then on each `helper-changed`: no timer. */
 export function HelperWatcher() {
   const shownFor = useRef<string | null>(null);
 
   useEffect(() => {
     let alive = true;
-    const tick = async () => {
+    const ask = async () => {
       try {
         const profiles = await helperProfiles();
         if (!alive) return;
@@ -23,9 +21,20 @@ export function HelperWatcher() {
         else await helperClose();
       } catch { /* the bus may not be up yet */ }
     };
-    void tick();
-    const id = setInterval(tick, 1500);
-    return () => { alive = false; clearInterval(id); };
+    // One question at a time; news that lands meanwhile is asked about once more after it.
+    let asking = false;
+    let again = false;
+    const tick = async () => {
+      if (asking) { again = true; return; }
+      asking = true;
+      do { again = false; await ask(); } while (again && alive);
+      asking = false;
+    };
+    // The first question once the listener is on, so no news falls between the two.
+    const off = listen(HELPER_CHANGED, () => void tick());
+    const first = () => { if (alive) void tick(); };
+    void off.then(first, first);
+    return () => { alive = false; void off.then((un) => un()).catch(() => {}); };
   }, []);
 
   return null;

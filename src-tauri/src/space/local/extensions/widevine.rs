@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::crx;
-use crate::space::local::proxy::{reqwest_proxy, ProxyEntry};
+use crate::space::local::proxy::ProxyEntry;
 
 /// Widevine's component id: the SHA-256 of its signing key, a..p.
 pub const WIDEVINE_ID: &str = "oimompecagnajdejgnnjijobebaeigek";
@@ -182,7 +182,7 @@ fn client(proxy: Option<&ProxyEntry>, chrome: &str) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180));
     if let Some(entry) = proxy.filter(|p| !p.host.is_empty()) {
-        builder = builder.proxy(reqwest_proxy(entry)?);
+        builder = crate::space::local::proxy::through(builder, entry)?;
     }
     Ok(builder.build()?)
 }

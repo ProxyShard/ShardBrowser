@@ -44,9 +44,14 @@ info:
 
     ## Proxies & QUIC/WebRTC
     On **every** launch (UI or API), before the browser starts, the bound
-    proxy is probed live for UDP-relay (SOCKS5 UDP_ASSOCIATE). If UDP works,
-    QUIC is enabled and WebRTC may use the proxied UDP relay; otherwise QUIC
-    is disabled and WebRTC collapses to TCP-only so the real IP can't leak.
+    proxy is probed live for UDP-relay (SOCKS5 UDP_ASSOCIATE), with a STUN
+    request to an IPv4 and to an IPv6 server. If either family comes back,
+    QUIC is enabled; WebRTC uses the proxied UDP relay only when IPv4 does,
+    and otherwise collapses to TCP-only, so a relay that carries IPv6 alone
+    keeps QUIC and leaves WebRTC on TCP. With no UDP at all QUIC is disabled
+    too. The real IP can't leak either way. A proxy test result lists what
+    the relay carried in `udp_families` (`ipv4`, `ipv6`; empty on results
+    from before this field, which tested IPv4 only).
     Timezone/locale/geo `auto` fields are resolved live through the proxy at
     launch too. Passing `proxy` (string) on a persistent create adds it to
     the store and full-tests it up front; a temporary profile keeps it inline.
@@ -383,9 +388,23 @@ paths:
               type: object
               properties:
                 headless:
-                  type: boolean
+                  oneOf:
+                    - type: boolean
+                    - type: string
+                      enum: [light]
                   default: false
-                  description: Launch headless (--headless=new).
+                  description: |
+                    `true` launches headless (--headless=new), without the
+                    browser's own idle pages. `"light"` is headless in one
+                    process: roughly half the memory, but a crash of any page
+                    closes the whole browser; on Linux it saves nothing over
+                    `true`. Pages see the same browser in all three.
+                lean:
+                  type: boolean
+                  description: |
+                    For a window: start without the browser's idle pages (spare
+                    tab process, Gemini extension, preloaded address bar popups).
+                    Absent follows the "Lighter browser windows" setting.
                 password:
                   type: string
                   description: |
@@ -402,7 +421,8 @@ paths:
                 properties:
                   profile_id: { type: string }
                   pid: { type: integer, format: int64, description: OS process id. }
-                  headless: { type: boolean }
+                  headless:
+                    oneOf: [{ type: boolean }, { type: string, enum: [light] }]
                   cdp:
                     nullable: true
                     allOf: [{ $ref: "#/components/schemas/CdpInfo" }]
@@ -637,7 +657,7 @@ paths:
     get:
       tags: [Profiles]
       summary: List running profiles
-      description: Profiles with a live browser process, including the CDP endpoint when launched via the API.
+      description: Profiles with a live browser process, including the CDP endpoint when launched via the API. Browsers this launcher left open in another space follow, marked `elsewhere`.
       responses:
         "200":
           description: Running profiles.
@@ -1615,6 +1635,68 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /automation/projects/{id}/schedule:
+    put:
+      tags: [Automation]
+      summary: Set or clear a project's schedule
+      description: |
+        Replaces only the project's `schedule`; send `null` to remove it. Times
+        are this computer's local wall clock. A schedule fires on one computer:
+        a changed rule moves to the computer that saved it, an unchanged one
+        stays where it was, and an empty `device_id` asks for this computer.
+        An enabled schedule that cannot run (no time, a day out of range) is a
+        `400`; a disabled one is kept as sent.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/AutomationSchedule"
+                - type: "null"
+      responses:
+        "200":
+          description: The saved project.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AutomationProject" }
+        "400":
+          description: Not a schedule, or an enabled one that cannot run.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such project.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /automation/schedules:
+    get:
+      tags: [Automation]
+      summary: Every scheduled project and its next run
+      description: |
+        One entry per project that has a schedule, in the space in use. A
+        schedule runs only while the launcher is open in that space on the
+        computer it names. A time missed while the launcher was closed or the
+        computer asleep is skipped, never caught up, and so is a time that
+        comes while the project's previous run is still going.
+      responses:
+        "200":
+          description: The schedules.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AutomationScheduleView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /automation/modules:
     get:
       tags: [Automation]
@@ -1756,7 +1838,14 @@ components:
             platform: { type: string, example: "Win32" }
             hardware_concurrency: { type: integer, example: 12 }
             device_memory: { type: integer, enum: [8, 16, 32], example: 16 }
-            language: { type: string }
+            language:
+              type: string
+              example: es-419
+              description: >
+                A BCP-47 tag, or "auto" to take the bound proxy's country at
+                launch (Latin America resolves to es-419, as Chrome there
+                shows). An edit that changes it without setting `icu_locale`
+                moves `icu_locale` along.
             do_not_track: { type: boolean }
         screen:
           type: object
@@ -1783,7 +1872,10 @@ components:
           description: >
             The browser window. With no size here the launcher derives one from
             the claimed screen at start, so a profile does not open in a window
-            sized for this computer's monitor.
+            sized for this computer's monitor. A window larger than the screen's
+            avail_width/avail_height is shrunk to fit when saved and at start
+            (inner within outer); a window that fits is kept as sent. Phones
+            keep theirs.
           properties:
             outer_width: { type: integer }
             outer_height: { type: integer }
@@ -2456,6 +2548,13 @@ components:
         cdp:
           nullable: true
           allOf: [{ $ref: "#/components/schemas/CdpInfo" }]
+        uptime_ms: { type: integer, format: int64 }
+        elsewhere:
+          type: boolean
+          description: >-
+            Present and true for a browser this launcher started in a space other than the one
+            in use. Such entries come after the others and carry no CDP; `POST /profiles/{id}/stop`
+            still stops them.
 
     LibraryEntry:
       type: object
@@ -2578,6 +2677,23 @@ components:
             | `touch.drag` | `selector`, `to`, `holdMs`, `timeout` | Press, wait for the item to be picked up, carry it, set it down. The wait is what makes it a drag and not a scroll. |
             | `touch.pinch` | `scale`, `selector` or `x`+`y` | Two fingers, to zoom. Above 1 spreads. |
             | `screen.rotate` | `angle` (0/90/180/270), `turnMs`, `into` | Turns the handset: the sensors move first, the picture commits at the end. `into` saves the new `screen.orientation.type`. |
+
+            **Tabs.** Every page step drives the current tab. A tab the run
+            leaves is let go of, never navigated, so its page keeps its state;
+            the project's traffic rules reach every tab. Tabs are numbered from
+            1 in the order they opened.
+
+            | kind | params | what it does |
+            | --- | --- | --- |
+            | `tab.open` | `url` (empty for a blank tab) | Opens a tab, makes it current and waits for it to load. |
+            | `tab.switch` | `index`, `url`, `title`, `timeout` | Makes another open tab current. `url` and `title` match a part, in any case; every one given has to hold; the first match in opening order wins. Waits up to `timeout` s (5) for such a tab. |
+            | `tab.wait` | `url`, `timeout` | Waits up to `timeout` s (15) for a tab or popup the run has not been on yet (the newest, whose address contains `url` if given), makes it current and waits for it to load. |
+            | `tab.close` | `index`, `url`, `title` | Closes the tab named, or the current one when none is; closing the current one goes back to the tab current before it. The browser's only tab is refused. |
+
+            `click`, `doubleClick` and `touch.tap` take `newTab`: `stay` (the
+            default) or `follow`, which waits up to 10 s for the tab the click
+            opens and goes on in it, failing the step when none opens. A popup
+            that closes itself hands the run back to the tab current before it.
           example: click
         label: { type: string }
         params:
@@ -2619,8 +2735,54 @@ components:
           type: array
           items: { $ref: "#/components/schemas/AutomationBlock" }
         run: { $ref: "#/components/schemas/AutomationRunSettings" }
+        schedule:
+          description: When it runs on its own. Absent when it has none.
+          allOf:
+            - $ref: "#/components/schemas/AutomationSchedule"
         created_at: { type: integer, description: "Unix seconds." }
         updated_at: { type: integer, description: "Unix seconds." }
+
+    AutomationSchedule:
+      type: object
+      description: |
+        A project's schedule, in this computer's local time. It travels with
+        the project (an export carries the rule; an import or a copy arrives
+        turned off).
+      properties:
+        enabled: { type: boolean }
+        kind: { type: string, enum: [once, interval, daily, weekly] }
+        at: { type: string, example: "2026-12-24T09:30", description: "once: local date and time." }
+        every_minutes: { type: integer, minimum: 1, maximum: 44640, description: "interval: minutes between runs." }
+        times:
+          type: array
+          items: { type: string, example: "09:00" }
+          description: "daily and weekly: local times, HH:MM. A time the clock skips at a DST change runs when it jumps; a repeated one runs once."
+        days:
+          type: array
+          items: { type: integer, minimum: 1, maximum: 7 }
+          description: "weekly: 1 Monday to 7 Sunday."
+        device_id: { type: string, description: "The computer it fires on, set when saved. Empty asks for this computer." }
+        device_name: { type: string, readOnly: true }
+        since: { type: integer, readOnly: true, description: "Unix seconds the rule last changed; an interval counts from here." }
+
+    AutomationScheduleView:
+      type: object
+      properties:
+        project_id: { type: string, format: uuid }
+        enabled: { type: boolean }
+        here: { type: boolean, description: "It fires on this computer." }
+        device_name: { type: string }
+        next_at: { type: integer, nullable: true, description: "Unix seconds; null when off, on another computer, or nothing is ahead." }
+        last:
+          oneOf:
+            - type: "null"
+            - type: object
+              description: What the timer did with the last scheduled run, kept on this computer.
+              properties:
+                due: { type: integer, description: "Unix seconds it was due." }
+                at: { type: integer, description: "Unix seconds the timer acted, or the run ended." }
+                result: { type: string, enum: [running, finished, failed, stopped, skipped, missed, refused] }
+                note: { type: string, description: "Why it did not start, for refused." }
 
     AutomationBundle:
       type: object
@@ -2677,6 +2839,7 @@ components:
         project_name: { type: string }
         started_at: { type: integer, description: "Unix seconds." }
         running: { type: boolean }
+        trigger: { type: string, enum: [manual, schedule], description: "What started it: Run or this API, or the project's schedule." }
         workers:
           type: array
           items: { $ref: "#/components/schemas/AutomationWorker" }

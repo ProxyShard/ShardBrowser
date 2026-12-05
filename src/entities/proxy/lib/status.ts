@@ -14,6 +14,12 @@ export function proxyStatus(snap: ProxyTestSnapshot | undefined): "ok" | "failed
   return snap.tcp_ms != null || snap.ip !== "" ? "ok" : "failed";
 }
 
+/// #179: the relay carries UDP to IPv6 only. The browser gets QUIC; WebRTC stays on TCP.
+export function udpIpv6Only(snap: Pick<ProxyTestSnapshot, "udp_ms" | "udp_families">): boolean {
+  const f = snap.udp_families ?? [];
+  return snap.udp_ms != null && f.includes("ipv6") && !f.includes("ipv4");
+}
+
 /// Owner feedback 5i: the one mapping from a proxy's Test result to its
 /// dot's color, shared by the Proxies list and Proxy Peek's status line so
 /// neither drifts from the other (fix round 1, finding 12: moved here from

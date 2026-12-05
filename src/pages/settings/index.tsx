@@ -114,6 +114,24 @@ export function SettingsPage() {
   }, [draft.saves]);
 
   const Section = SECTIONS[tab];
+  // A row asked for by name (a start's "Set in Settings"): in view, with the keyboard, once it renders.
+  const row = useNav((st) => st.settingsRow);
+  useEffect(() => {
+    if (!row) return;
+    let tries = 0;
+    let frame = 0;
+    const find = () => {
+      const el = document.querySelector<HTMLElement>(`main [data-setting='${row.id}']`);
+      if (!el) {
+        if (++tries < 120) frame = requestAnimationFrame(find);
+        return;
+      }
+      el.scrollIntoView({ block: "center" });
+      el.querySelector<HTMLElement>("button, input, [role='combobox'], [tabindex='0']")?.focus();
+    };
+    find();
+    return () => cancelAnimationFrame(frame);
+  }, [row]);
 
   return (
     <>

@@ -13,7 +13,7 @@ use anyhow::Result;
 use crate::auto_resolve::{has_auto_fields, resolve_auto_fields};
 use crate::geo::{geo_check_via, GeoInfo};
 use crate::profile::{user_data_dir, Profile};
-use crate::proxy::{parse_proxy, probe_udp, proxy_to_arg, ParsedProxy, ProxyScheme};
+use crate::proxy::{parse_proxy, probe_proxy, proxy_tls_args, proxy_to_arg_tls, ParsedProxy, UdpReach};
 use crate::runtime::Runtime;
 use crate::screen::{apply_screen_strategy, default_screen_mode_for, ScreenStrategy};
 
@@ -76,12 +76,21 @@ pub struct LaunchOptions {
     pub proxy: Option<String>,
     pub cdp: bool,
     pub headless: bool,
+    /// With `headless`: one process, about half the memory (a page crash closes the browser).
+    pub light: bool,
+    /// A window without the browser's idle pages (spare tab process, Gemini, preloaded popups).
+    pub lean: bool,
     pub extra_args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub webrtc: Option<WebRtcMode>,
     pub webrtc_public_ip: Option<String>,
     /// Override the UDP-probe auto-decision for QUIC.
     pub quic: Option<bool>,
+    /// TLS to an HTTP proxy (same port, `https://` to the engine): None = when the TLS check
+    /// passes, `Some(true)` = always (the engine refuses a bad certificate itself), `Some(false)` =
+    /// never. An engine without the ShardX proxy roots (158.0.8127.36) gets no TLS either way: a
+    /// warning for `Some(true)`. An `https://` proxy is always TLS.
+    pub proxy_tls: Option<bool>,
     /// Defaults to `CapToHost` on macOS, `UseHost` on Win/Linux. A phone always keeps its own screen.
     pub screen_mode: Option<ScreenStrategy>,
     pub probe_timeout_ms: Option<u64>,
@@ -103,6 +112,8 @@ pub struct BrowserSession {
     pub user_data_dir: PathBuf,
     pub cdp_url: Option<String>,
     pub proxy_udp_ms: Option<u128>,
+    /// TLS to the proxy: the engine got `https://`.
+    pub proxy_tls: bool,
     pub quic_enabled: bool,
     pub webrtc_mode: WebRtcMode,
     pub geo: Option<GeoInfo>,
@@ -111,8 +122,9 @@ pub struct BrowserSession {
 }
 
 impl BrowserSession {
-    /// Close the engine. Idempotent. A session with CDP is closed the way the launcher
-    /// closes it, with `Browser.close`; then SIGTERM on Unix; a kill is the last resort.
+    /// Close the engine and return once it has let go of the profile. Idempotent. A session with
+    /// CDP is closed the way the launcher closes it, with `Browser.close`; then SIGTERM on Unix;
+    /// a kill is the last resort.
     pub async fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
@@ -138,6 +150,9 @@ impl BrowserSession {
         })
         .await
         .ok();
+        // Chromium started elevated on Windows restarts itself without admin rights, so the
+        // browser holding the profile is not always our process (as the launcher's watch_lock).
+        crate::runtime::wait_profile_released_async(&self.user_data_dir, Duration::from_secs(5)).await;
         Ok(())
     }
 }
@@ -212,10 +227,37 @@ impl Browser {
             None => None,
         };
 
-        // ---- pre-launch: auto-resolve, screen strategy, UDP probe ----
+        // ---- pre-launch: UDP probe + TLS choice, auto-resolve, screen strategy ----
+        // QUIC takes a relay of either family; WebRTC through it needs IPv4 (#179).
+        // SOCKS5 relays UDP by UDP_ASSOCIATE, an HTTP proxy by bound UDP, in TLS or not.
+        let mut reach = UdpReach::default();
+        let mut use_tls = false;
+        let mut route: Option<ParsedProxy> = parsed.clone();
+        if let Some(p) = &parsed {
+            let ms = opts.probe_timeout_ms.unwrap_or(6000);
+            let sticky = self.runtime.proxy_tls_sticky_path();
+            // An engine without the ShardX proxy roots refuses https:// to our proxy: plain for it.
+            let engine_tls = crate::engine_caps::checks_proxy_roots(&self.runtime.binary_path());
+            let probe = probe_proxy(p, opts.proxy_tls, ms, false, Some(&sticky), engine_tls).await;
+            if let Some(e) = &probe.tls_error {
+                if probe.tls || opts.proxy_tls == Some(true) {
+                    eprintln!("[shardx] TLS to proxy {}: {e}", p.host);
+                }
+            }
+            if let Some(e) = probe.udp_error.as_ref().filter(|e| Some(*e) != probe.tls_error.as_ref()) {
+                eprintln!("[shardx] UDP probe failed for proxy {}: {e}", p.host);
+            }
+            reach = probe.udp;
+            use_tls = probe.tls;
+            // With TLS the SDK's own requests (geo, Widevine) go to the proxy over TLS too.
+            if use_tls {
+                route = Some(p.via_tls(&sticky));
+            }
+        }
+
         let mut geo: Option<GeoInfo> = None;
         if has_auto_fields(&profile.config) {
-            geo = resolve_auto_fields(&mut profile.config, parsed.as_ref()).await;
+            geo = resolve_auto_fields(&mut profile.config, route.as_ref()).await;
         }
 
         // A phone keeps its own screen whatever the option says, as in the launcher (#131).
@@ -226,16 +268,10 @@ impl Browser {
         };
         apply_screen_strategy(&mut profile.config, mode);
 
-        let mut proxy_udp_ms: Option<u128> = None;
-        if let Some(p) = &parsed {
-            if p.scheme == ProxyScheme::Socks5 {
-                proxy_udp_ms = probe_udp(p, opts.probe_timeout_ms.unwrap_or(6000)).await.ok();
-            }
-        }
-        let udp_ok = proxy_udp_ms.is_some();
-        let quic_enabled = opts.quic.unwrap_or(parsed.is_some() && udp_ok);
+        let proxy_udp_ms = reach.ms();
+        let quic_enabled = opts.quic.unwrap_or(parsed.is_some() && reach.quic());
         let mut webrtc_mode = opts.webrtc.unwrap_or(WebRtcMode::Auto);
-        if webrtc_mode == WebRtcMode::Auto && parsed.is_some() && !udp_ok {
+        if webrtc_mode == WebRtcMode::Auto && parsed.is_some() && !reach.webrtc() {
             webrtc_mode = WebRtcMode::TcpOnly;
         }
 
@@ -267,7 +303,7 @@ impl Browser {
         // Widevine from Google before the first start, through this profile's proxy:
         // Chrome ships with its CDM and this engine does not.
         let cdm = self.runtime.widevine_cache_dir();
-        crate::widevine::ensure_widevine(&cdm, &self.runtime.chromium_version(), parsed.as_ref()).await;
+        crate::widevine::ensure_widevine(&cdm, &self.runtime.chromium_version(), route.as_ref()).await;
         // Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
         if let Err(e) = crate::widevine::harvest_widevine(&cdm, &udd) {
             eprintln!("[shardx] Widevine harvest skipped: {e:#}");
@@ -300,8 +336,12 @@ impl Browser {
         if mode == ScreenStrategy::UseHost {
             argv.push("--shardx-real-screen".into());
         }
-        if let Some(p) = &parsed {
-            argv.push(format!("--proxy-server={}", proxy_to_arg(p)));
+        if let Some(p) = &route {
+            argv.push(format!("--proxy-server={}", proxy_to_arg_tls(p, use_tls)));
+            if use_tls {
+                // The floor of the irreversible switch, and the stand's roots when set.
+                argv.extend(proxy_tls_args(&self.runtime.proxy_tls_sticky_path())?);
+            }
             argv.push(if quic_enabled { "--enable-quic" } else { "--disable-quic" }.into());
         }
         match webrtc_mode {
@@ -318,7 +358,7 @@ impl Browser {
                     .clone()
                     .or_else(|| geo.as_ref().map(|g| g.ip.clone()).filter(|s| !s.is_empty()));
                 if ip.is_none() {
-                    if let Some(p) = &parsed {
+                    if let Some(p) = &route {
                         if let Ok(g) = geo_check_via(Some(p), "ip-api.com").await {
                             if !g.ip.is_empty() {
                                 ip = Some(g.ip);
@@ -347,6 +387,11 @@ impl Browser {
         }
         if opts.headless {
             argv.push("--headless=new".into());
+            if opts.light {
+                argv.push("--shardx-light".into());
+            }
+        } else if opts.lean {
+            argv.push("--shardx-lean".into());
         }
         argv.extend(opts.extra_args.iter().cloned());
 
@@ -372,6 +417,7 @@ impl Browser {
             user_data_dir: udd,
             cdp_url,
             proxy_udp_ms,
+            proxy_tls: use_tls,
             quic_enabled,
             webrtc_mode,
             geo,
@@ -441,5 +487,38 @@ mod close_over_cdp_tests {
     #[tokio::test]
     async fn nothing_listening_is_a_no() {
         assert!(!close_over_cdp("ws://127.0.0.1:1/devtools/browser/x").await);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_tests {
+    use super::*;
+    use crate::runtime::profile_dir_tests::{lock, profile, sleeper, this_host, tmp};
+    use crate::runtime::profile_in_use;
+
+    /// #176: our process exits at once; the browser it handed over to (Windows run elevated)
+    /// holds the profile longer, and stop returns only once it is gone.
+    #[tokio::test]
+    async fn stop_returns_once_the_browser_holding_the_profile_is_gone() {
+        let t = tmp();
+        let d = profile(&t.0);
+        let ours = Command::new("sleep").arg("30").spawn().unwrap();
+        lock(&d, &this_host(), sleeper(0.8));
+        let mut sess = BrowserSession {
+            pid: ours.id(),
+            user_data_dir: d.clone(),
+            cdp_url: None,
+            proxy_udp_ms: None,
+            proxy_tls: false,
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            geo: None,
+            child: Some(ours),
+            stopped: false,
+        };
+        let at = std::time::Instant::now();
+        sess.stop().await.unwrap();
+        assert!(!profile_in_use(&d));
+        assert!(at.elapsed() > Duration::from_millis(400));
     }
 }

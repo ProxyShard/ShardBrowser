@@ -3,6 +3,458 @@
   "repoUrl": "https://github.com/ProxyShard/ShardBrowser",
   "releases": [
     {
+      "version": "2.1.7",
+      "date": "2026-12-05",
+      "entries": [
+        {
+          "id": "mac-cookies",
+          "title": "Cookies on Mac",
+          "lead": "On a Mac, the first Chrome 158 build deleted the cookies of every profile it started.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Chrome 158 changed the key that protects profile data on a Mac, so profiles could not read what they had saved: cookies were deleted, saved passwords were hidden and some browser settings were reset. The browser now uses the old key again. Saved passwords show again, and cookies saved since the update are kept, in the launcher’s cookie export too. Deleted cookies and reset settings cannot be restored."
+            },
+            {
+              "type": "p",
+              "text": "On every system, a cookie the browser cannot read is now set aside, not deleted with the rest of its site’s cookies, and comes back once it can be read."
+            }
+          ]
+        },
+        {
+          "id": "udp-http-proxy",
+          "title": "UDP through HTTP proxies",
+          "lead": "HTTP/3, WebRTC and WebTransport now work through HTTP proxies that can carry UDP.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Before, a profile on an HTTP proxy had no UDP: sites loaded without HTTP/3, and WebRTC went over TCP. A proxy that supports UDP now carries it the way a SOCKS5 proxy with UDP does, with TLS or without, and the proxy test shows UDP for it. Behind either kind of proxy, WebTransport now leaves looking up the site’s address to the proxy. Proxies without UDP work as before. The SDKs do the same."
+            }
+          ]
+        },
+        {
+          "id": "proxy-tls",
+          "title": "Proxy TLS",
+          "lead": "Traffic to an HTTP proxy can now be encrypted, if the proxy supports TLS.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The proxy test now also tries TLS, and a proxy that passes shows Secure with a lock. For a proxy that works both with TLS and without, the setting “TLS for HTTP proxies” decides: ask at start, with TLS, or without. When it asks, you choose in a dialog as the profile starts; starts from the API, the SDKs, schedules and automation use TLS. An older browser engine, which cannot check the proxy’s certificate, starts without TLS instead of failing."
+            }
+          ]
+        },
+        {
+          "id": "lighter-headless",
+          "title": "Lighter headless mode",
+          "lead": "Headless profiles now start with fewer processes and less memory.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A headless profile no longer starts what only a visible window needs: a spare tab process, the Gemini extension and preloaded address bar popups. It also runs four processes instead of nine. On a Mac, a typical page went from about 450 to 280 MB. The local API and the SDKs can also ask for light mode: the whole browser in one process, about 190 MB on the same page, but a crash of any page closes it. On Linux, light mode uses as much memory as normal headless. Sites see the same profile in every mode."
+            }
+          ]
+        },
+        {
+          "id": "dns-behind-proxy",
+          "title": "DNS behind a proxy",
+          "lead": "On some computers the browser reached Google or Cloudflare DNS past the proxy.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "On a computer whose DNS server is 1.1.1.1 or 8.8.8.8, Chrome switches to secure DNS with that provider. Those requests went around the proxy, from this computer’s IP, as soon as the browser started. Behind a proxy the browser now leaves name lookups to the proxy and does not use secure DNS. Without a proxy it works as in Chrome."
+            }
+          ]
+        },
+        {
+          "id": "http3-under-load",
+          "title": "HTTP/3 under load",
+          "lead": "A site making hundreds of requests at once could break its HTTP/3 connection.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "When a page asked for more requests at once than the server allows on one connection, the browser told the server so again on every try. After a thousand such messages the connection closed, and the requests still in flight failed. Google Chrome does the same. The browser now tells the server once for each limit, as the QUIC standard asks, and the connection stays up, with a proxy or without."
+            }
+          ]
+        },
+        {
+          "id": "docs-offline",
+          "title": "Google Docs Offline",
+          "lead": "Profiles now get Google Docs Offline, the extension Chrome installs by itself.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Chrome adds it to every new profile from the Chrome Web Store, and sites can check whether it is there. Each profile now gets it the same way at its next start, through the profile’s proxy. If you remove it, it is not installed again. Phone profiles don’t get it, since Chrome on Android has no extensions; as in Chrome, neither do profiles whose interface language is set for China, Turkey or Iran."
+            }
+          ]
+        },
+        {
+          "id": "lighter-windows",
+          "title": "Lighter browser windows",
+          "lead": "A new setting starts profile windows with less memory.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "With “Lighter browser windows” on in Settings, profiles start without what the browser keeps ready for later: a spare tab process, the Gemini extension and preloaded address bar popups. This saves about 50–100 MB per window, and sites see no difference; back and forward keep one page ready instead of six. Headless profiles always start this way."
+            }
+          ]
+        },
+        {
+          "id": "human-type-shortcut",
+          "title": "Human Type shortcut",
+          "lead": "A shortcut now types what you copied into a field, the way Human Type does.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Press Ctrl+Shift+V (Cmd+Shift+V on a Mac) in a text field of a profile’s browser window, and the copied text is typed key by key, as with Human Type in the right-click menu. The page does not get the keys, so nothing is pasted at once. Change or remove the shortcut in Settings under “Human Type shortcut”, next to the Change IP shortcut."
+            }
+          ]
+        },
+        {
+          "id": "mac-keyboard",
+          "title": "Keyboard on Mac",
+          "lead": "A profile in the background could keep other Mac apps from getting the keyboard.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A password field in focus turns on macOS secure input, and apps such as Deskflow or TextExpander stop receiving keys. The browser kept it on after you switched to another app, for example with a profile left on a login page. It is now on only while the profile’s window is in front, and automation typing into a profile in the background never turns it on."
+            }
+          ]
+        },
+        {
+          "id": "gray-pixels",
+          "title": "Gray pixels",
+          "lead": "Canvas and WebGL noise could tint gray pixels, which real drawing never does.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A gray pixel has equal red, green and blue, and a page can check that this holds on the edges of gray text and shapes. On gray pixels the noise now changes all three by the same amount, so they stay gray, and the noise is still there. A profile’s canvas and WebGL readings can change once because of this."
+            }
+          ]
+        },
+        {
+          "id": "canvas-webgl-noise",
+          "title": "Canvas and WebGL noise",
+          "lead": "Some reads of what a page drew itself showed noise where Chrome gives exact values.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A page that filled a canvas with single-pixel squares, cleared part of a canvas, or uploaded its own image to WebGL could read back noise on pixels whose color it had set, and a copy of a canvas could differ from the original. These now come back as in Chrome, and the noise stays on what the browser draws itself. With Client rects noise on, an element’s size measured two ways now agrees."
+            }
+          ]
+        },
+        {
+          "id": "device-names",
+          "title": "Camera and microphone names",
+          "lead": "Once a site got the camera or microphone, it could see this computer’s device name.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The list of devices showed the names the profile claims, but a live camera or microphone stream carried the real name, so a site could compare the two. Both now show the profile’s name, for the default devices too."
+            }
+          ]
+        },
+        {
+          "id": "keyboard-layout",
+          "title": "Keyboard layout",
+          "lead": "Sites could read this computer’s keyboard layout, whatever the profile’s language.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Chrome lets a page ask which character each key types. Profiles now answer with the usual layout for the profile’s language on the system it claims, for example QWERTZ for German and the Latin American layout for Spanish outside Spain. Languages not written in Latin letters get the US layout."
+            }
+          ]
+        },
+        {
+          "id": "windows-fonts",
+          "title": "Fonts on Windows",
+          "lead": "A Windows profile on a Windows computer showed every font installed there.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "That included fonts added by other programs, and Windows 11 fonts in a Windows 10 profile. Such a profile now shows only the fonts Windows itself installs for the version it claims, plus those of the language packs for the profile’s languages. A profile with its own font list is not affected."
+            }
+          ]
+        },
+        {
+          "id": "font-lists",
+          "title": "Custom font lists",
+          "lead": "A desktop profile with its own font list measured fonts wrong.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Fonts this computer has were drawn as other fonts, standard families such as monospace could lose their shape, and a list of one font gave every font the same width. On a profile of this computer’s system, a listed font this computer has is now used as it is, and on every profile the standard families keep their usual fonts. Desktop font lists are set through the API; Android templates work as before."
+            }
+          ]
+        },
+        {
+          "id": "webgpu-subgroups",
+          "title": "WebGPU subgroups",
+          "lead": "A shader could show that a profile’s graphics card was not this computer’s.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Graphics cards run shader work in groups of a fixed size, and a shader can read the real size. When it falls outside the sizes the claimed card reports, profiles no longer offer subgroup features, so the two cannot be compared. On such profiles the claimed card lacks these features, which Chrome on that card would have."
+            }
+          ]
+        },
+        {
+          "id": "audio-passkeys-network",
+          "title": "Audio, passkeys and network",
+          "lead": "New profiles now differ in audio sample rate, passkey support and network delay.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Most templates had the same audio rate, and all had a built-in authenticator such as Windows Hello or Touch ID, so most profiles reported the same. Each new desktop profile now picks its audio output rate, whether it has such an authenticator, and its network round-trip time, in shares usual for its system. The passkey support sites read now follows the authenticator, as in Chrome. Existing and phone profiles keep their values. The SDKs do the same."
+            }
+          ]
+        },
+        {
+          "id": "latin-america-language",
+          "title": "Language in Latin America",
+          "lead": "On Auto, profiles in Peru, Chile and most of Latin America got US English.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Auto now gives Spanish (Latin America) in every Spanish-speaking country of the Americas, as Chrome there shows, and Arabic without a region in most Arab countries, as Chrome has it. The languages listed after the first are now the ones Chrome lists for it. The language menu adds Spanish for Latin America, Argentina, Colombia, Chile, Peru and Venezuela. Profiles on Auto change at their next start. The SDKs do the same."
+            }
+          ]
+        },
+        {
+          "id": "window-size",
+          "title": "Window size",
+          "lead": "A profile’s window could be larger than the screen it claims.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The window size is now made to fit the claimed screen when a profile is saved, when it is made from a template and when it starts. The local API and the SDKs do the same. Phone profiles keep their own window rules."
+            }
+          ]
+        },
+        {
+          "id": "automation-schedule",
+          "title": "Automation schedule",
+          "lead": "Automation projects can now run on a schedule.",
+          "tag": "new",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Press Schedule in a project: once, at an interval, every day, or on chosen days at set times. A schedule runs on this computer while ShardBrowser is open in that space. A time missed while the launcher was closed or the computer was asleep, or while the last run is still going, is skipped. A project scheduled on another computer says so, and saving its schedule here moves it to this computer. The API and the MCP server can set schedules too."
+            }
+          ]
+        },
+        {
+          "id": "automation-tabs",
+          "title": "Tabs in automation",
+          "lead": "Automation can now open, switch, wait for and close browser tabs.",
+          "tag": "new",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "New steps: Open new tab, Switch tab by number, address or title, Wait for a new tab or popup, and Close tab. A click that opens a tab can carry on in it, waiting up to 10 seconds for it. The live browser view has its own tab bar, and recording picks up the tabs you open, switch and close there and the tabs the page opens."
+            }
+          ]
+        },
+        {
+          "id": "team-cookies",
+          "title": "Cookies of team profiles",
+          "lead": "Cookies of team profiles can now be exported and imported.",
+          "tag": "new",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "You need the Start and Cookies rights for the profile. Export works whether the profile is closed or open on this computer. Import adds the cookies to the profile’s own, replacing matching ones, and saves a new version on the team server; the profile has to be closed. If it is open on another computer, the launcher says which one."
+            }
+          ]
+        },
+        {
+          "id": "shard-helper-off",
+          "title": "Shard Helper",
+          "lead": "Shard Helper is now off when the launcher is first installed.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Shard Helper offers to fill sign-up forms with the profile’s identity. Turn it on in Settings › Helper. If you already used the launcher, the setting stays as it was."
+            }
+          ]
+        },
+        {
+          "id": "client-rects-warning",
+          "title": "Client rects noise",
+          "lead": "The profile form now warns that Client rects noise can be detected.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Noised element sizes are values no real Chrome reports, and sites can tell them apart, so this noise makes a profile stand out rather than hide it. New profiles have it off. Leave it on Real; the form shows a warning while it is on Auto noise."
+            }
+          ]
+        },
+        {
+          "id": "automation-loops",
+          "title": "Fast automation loops",
+          "lead": "A loop whose steps fail or finish at once no longer loads the processor.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "When steps fail at once 20 times in a row, the run now waits 1, 2, 4, then 8 seconds, and after 100 it stops and names the step in the log. A loop whose passes finish at once pauses for a second every 1000 passes, then goes on."
+            }
+          ]
+        },
+        {
+          "id": "editor-undo",
+          "title": "Undo in the project editor",
+          "lead": "Cmd+Z in the project editor could undo project changes behind an open dialog.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "With a dialog open, or with the live browser view in focus, Cmd+Z (Ctrl+Z on Windows and Linux) now goes to the dialog or the page, and the project is left as it is. Redo works the same way."
+            }
+          ]
+        },
+        {
+          "id": "udp-ipv6",
+          "title": "UDP on IPv6-only proxies",
+          "lead": "The proxy test reported No UDP for proxies that relay UDP to IPv6 only.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The test now tries IPv4 and IPv6 and shows UDP IPv6 for such a proxy. Profiles on it start with HTTP/3 on, while WebRTC goes over TCP, since nearly all of its connections are to IPv4 addresses."
+            }
+          ]
+        },
+        {
+          "id": "mac-gpu-mismatch",
+          "title": "GPU mismatch on Mac",
+          "lead": "On some Macs, every Mac template was marked as not fitting this computer.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A failed check of this Mac’s graphics was saved as “no WebGPU”, so every Mac template showed a GPU mismatch. Such a result is no longer kept, and the check runs again when the browser engine changes. A template of this Mac’s own chip no longer counts missing WebGPU features as a mismatch: the browser reports only those the chip has."
+            }
+          ]
+        },
+        {
+          "id": "small-profile-icons",
+          "title": "Small profile icons",
+          "lead": "On the Windows taskbar and in Linux panels, profile icons were hard to read.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "There the icon is shown at 16 to 48 pixels. It is now a tile in the profile’s color with one large label: the name if it fits, otherwise a short tag such as P12 for “Profile 12” or AU for “Amazon US seller”. On Windows the icon is also made at the size the system asks for, so it is no longer blurred at 125% or 150% scaling. Mac icons are unchanged."
+            }
+          ]
+        },
+        {
+          "id": "launcher-memory",
+          "title": "Launcher memory",
+          "lead": "Left open for days, the launcher could grow to about half a gigabyte of memory.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "It now does far less work in the background: a hidden window checks on running profiles every 10 seconds, and automation logs and the live browser view load only what is new."
+            }
+          ]
+        },
+        {
+          "id": "linux-launcher-crash",
+          "title": "Launcher on Linux",
+          "lead": "On Linux with X11, the launcher could crash when a profile started.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "It happened now and then, mostly with the screen size taken from the fingerprint. The launcher now reads the screen the way X11 requires and no longer crashes there."
+            }
+          ]
+        },
+        {
+          "id": "other-space-api",
+          "title": "Profiles in another space",
+          "lead": "The local API now lists and stops profiles left running in another space.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A profile started before you switched to another space keeps running. The API’s list of running profiles now includes it, marked as elsewhere, and stopping it works. The launcher’s own list still shows the space in use."
+            }
+          ]
+        },
+        {
+          "id": "sdk-delete-profile",
+          "title": "Deleting profiles in the SDKs",
+          "lead": "In the Python SDK, deleting a profile could leave it on disk without an error.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "This happened mostly on Windows, where a browser that has just closed still holds the profile’s files. All three SDKs now wait for the browser to let go, keep trying for up to 10 seconds, then raise an error if the profile is still there. An empty or invalid profile id is refused."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "version": "2.1.6",
       "date": "2026-11-19",
       "entries": [

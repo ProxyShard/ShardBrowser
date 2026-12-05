@@ -35,6 +35,153 @@ pub struct Frame {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Notify = Arc<dyn Fn(String, Value) + Send + Sync>;
+
+/// One open tab, as the browser reports it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Tab {
+    /// The browser's target id.
+    pub id: String,
+    /// 1-based, in the order the tabs opened.
+    pub index: usize,
+    pub url: String,
+    pub title: String,
+    /// The tab whose page opened this one, when the browser says.
+    pub opener: String,
+    /// The one every page step goes to.
+    pub active: bool,
+    /// Order of appearance; higher is newer.
+    pub seq: u64,
+    /// Open when the launcher attached, or driven since; a new tab is not.
+    pub seen: bool,
+}
+
+/// The open tabs and which were current before, so a closed one hands back.
+#[derive(Debug, Default)]
+struct Tabs {
+    open: Vec<Tab>,
+    last_seq: u64,
+    /// Made current, oldest first.
+    recent: Vec<String>,
+    /// Closed: a late answer about one does not bring it back.
+    gone: std::collections::HashSet<String>,
+}
+
+/// A page target a person would call a tab: not DevTools, not the browser's own bubbles, not a prerender.
+fn is_tab(info: &Value) -> bool {
+    let s = |k: &str| info.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let url = s("url");
+    s("type") == "page"
+        && s("subtype").is_empty()
+        && !url.starts_with("devtools://")
+        && !url.contains(".top-chrome")
+}
+
+impl Tabs {
+    /// Adds a tab or refreshes its address and title; true when it is new.
+    fn upsert(&mut self, info: &Value, seen: bool) -> bool {
+        let s = |k: &str| info.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let id = s("targetId");
+        if id.is_empty() || self.gone.contains(&id) {
+            return false;
+        }
+        if let Some(t) = self.open.iter_mut().find(|t| t.id == id) {
+            if !is_tab(info) {
+                return false;
+            }
+            t.url = s("url");
+            t.title = s("title");
+            return false;
+        }
+        if !is_tab(info) {
+            return false;
+        }
+        self.last_seq += 1;
+        self.open.push(Tab {
+            id,
+            index: 0,
+            url: s("url"),
+            title: s("title"),
+            opener: s("openerId"),
+            active: false,
+            seq: self.last_seq,
+            seen,
+        });
+        true
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.open.retain(|t| t.id != id);
+        self.recent.retain(|t| t != id);
+        self.gone.insert(id.to_string());
+    }
+
+    /// Made current: seen, and last in line to hand back to.
+    fn touch(&mut self, id: &str) {
+        self.recent.retain(|t| t != id);
+        self.recent.push(id.to_string());
+        if let Some(t) = self.open.iter_mut().find(|t| t.id == id) {
+            t.seen = true;
+        }
+    }
+
+    /// Where to carry on when `gone` goes: the tab current before it, else the newest other one.
+    fn fallback(&self, gone: &str) -> Option<String> {
+        let open = |id: &str| self.open.iter().any(|t| t.id == id);
+        self.recent
+            .iter()
+            .rev()
+            .find(|id| *id != gone && open(id))
+            .cloned()
+            .or_else(|| self.open.iter().rev().find(|t| t.id != gone).map(|t| t.id.clone()))
+    }
+
+    fn view(&self, active: Option<&str>) -> Vec<Tab> {
+        self.open
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Tab { index: i + 1, active: Some(t.id.as_str()) == active, ..t.clone() })
+            .collect()
+    }
+}
+
+/// Which tab a step names. Empty parts are not asked about; text matches in any case.
+#[derive(Debug, Default, Clone)]
+pub struct TabQuery {
+    pub index: Option<usize>,
+    pub url: String,
+    pub title: String,
+}
+
+impl TabQuery {
+    pub fn is_empty(&self) -> bool {
+        self.index.is_none() && self.url.trim().is_empty() && self.title.trim().is_empty()
+    }
+
+    pub fn matches(&self, tab: &Tab) -> bool {
+        let has = |hay: &str, needle: &str| {
+            let n = needle.trim();
+            n.is_empty() || hay.to_lowercase().contains(&n.to_lowercase())
+        };
+        self.index.is_none_or(|i| i == tab.index) && has(&tab.url, &self.url) && has(&tab.title, &self.title)
+    }
+}
+
+/// The first tab, in opening order, that the query names.
+pub fn find_tab(tabs: &[Tab], q: &TabQuery) -> Option<Tab> {
+    tabs.iter().find(|t| q.matches(t)).cloned()
+}
+
+/// The newest tab nothing has been to yet, whose address contains `url` when one is given.
+pub fn newest_unseen(tabs: &[Tab], url: &str) -> Option<Tab> {
+    let q = TabQuery { url: url.to_string(), ..Default::default() };
+    tabs.iter().rev().find(|t| !t.seen && !t.active && q.matches(t)).cloned()
+}
+
+/// The newest tab that appeared after `seq`.
+pub fn opened_after(tabs: &[Tab], seq: u64) -> Option<Tab> {
+    tabs.iter().rev().find(|t| t.seq > seq && !t.active).cloned()
+}
 
 struct Session {
     out: mpsc::UnboundedSender<Message>,
@@ -42,6 +189,15 @@ struct Session {
     next_id: AtomicU64,
     /// Target session for the page, once attached.
     page_session: Mutex<Option<String>>,
+    /// The tab that session drives.
+    page_target: Mutex<Option<String>>,
+    tabs: Mutex<Tabs>,
+    /// The live view's screencast settings while it runs, so it moves with the tab.
+    screencast: Mutex<Option<Value>>,
+    /// One tab change at a time.
+    switching: tokio::sync::Mutex<()>,
+    /// Events the caller wanted, and tab changes.
+    notify: Notify,
     /// Every event, by method name, for callers that need to wait for one.
     events: broadcast::Sender<String>,
     /// A run drives this browser: the studio does not attach to it as well.
@@ -103,6 +259,71 @@ impl Session {
     fn page(&self) -> Option<String> {
         self.page_session.lock().ok()?.clone()
     }
+
+    fn target(&self) -> Option<String> {
+        self.page_target.lock().ok()?.clone()
+    }
+
+    fn tab_list(&self) -> Vec<Tab> {
+        let active = self.target();
+        self.tabs.lock().map(|t| t.view(active.as_deref())).unwrap_or_default()
+    }
+
+    fn tabs_changed(&self, why: &str, params: Value) {
+        (self.notify)(why.to_string(), params);
+    }
+
+    /// Moves the page session to `target`: attaches to it, carries the screencast over,
+    /// then lets go of the tab before, which keeps its page as it was.
+    async fn bind(&self, target: &str) -> Result<()> {
+        let attached = self
+            .call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None)
+            .await?;
+        let sid = attached
+            .get("sessionId")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("no sessionId from attachToTarget"))?
+            .to_string();
+        self.call("Page.enable", json!({}), Some(&sid)).await?;
+        self.call("DOM.enable", json!({}), Some(&sid)).await?;
+
+        let old = self.page_session.lock().map_err(|_| anyhow!("cdp lock poisoned"))?.replace(sid.clone());
+        *self.page_target.lock().map_err(|_| anyhow!("cdp lock poisoned"))? = Some(target.to_string());
+        if let Ok(mut t) = self.tabs.lock() {
+            t.touch(target);
+        }
+        let cast = self.screencast.lock().ok().and_then(|c| c.clone());
+        if let Some(params) = cast {
+            if let Some(o) = old.as_deref() {
+                let _ = self.call("Page.stopScreencast", json!({}), Some(o)).await;
+            }
+            let _ = self.call("Page.startScreencast", params, Some(&sid)).await;
+        }
+        // Attached first, let go after: the browser's request sink follows the newest session.
+        if let Some(o) = old.filter(|o| *o != sid) {
+            let _ = self.call("Target.detachFromTarget", json!({ "sessionId": o }), None).await;
+        }
+        self.tabs_changed("Shardx.tabActivated", json!({ "targetId": target }));
+        Ok(())
+    }
+
+    /// The current tab went away on its own (a popup that closed itself): carry on in the one before it.
+    async fn recover(&self) -> Result<String> {
+        let _turn = self.switching.lock().await;
+        if let Some(p) = self.page() {
+            return Ok(p);
+        }
+        let gone = self.target().unwrap_or_default();
+        let next = self
+            .tabs
+            .lock()
+            .ok()
+            .and_then(|t| t.fallback(&gone))
+            .ok_or_else(|| anyhow!("no page attached"))?;
+        self.bind(&next).await?;
+        let _ = self.call("Target.activateTarget", json!({ "targetId": next }), None).await;
+        self.page().ok_or_else(|| anyhow!("no page attached"))
+    }
 }
 
 /// A run's attach to an already-running profile's first page; the session is marked as the run's.
@@ -142,12 +363,18 @@ where
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
 
-    let (events, _) = broadcast::channel::<String>(64);
+    let (events, _) = broadcast::channel::<String>(256);
+    let notify: Notify = Arc::new(on_event);
     let session = Arc::new(Session {
         out: out_tx.clone(),
         pending: pending.clone(),
         next_id: AtomicU64::new(1),
         page_session: Mutex::new(None),
+        page_target: Mutex::new(None),
+        tabs: Mutex::new(Tabs::default()),
+        screencast: Mutex::new(None),
+        switching: tokio::sync::Mutex::new(()),
+        notify: notify.clone(),
         events,
         by_run: AtomicBool::new(false),
     });
@@ -166,7 +393,7 @@ where
         let session = session.clone();
         let profile_id = profile_id.clone();
         let out_tx = out_tx.clone();
-        let on_event = on_event;
+        let on_event = notify;
         tokio::spawn(async move {
             while let Some(Ok(msg)) = source.next().await {
                 let text = match msg {
@@ -196,6 +423,9 @@ where
                 // The whole event, not just its name: a caller waiting on a
                 // navigation needs the URL that arrived with it.
                 let _ = session.events.send(text.clone());
+                // A page event from a tab that is no longer the current one is not the operator's.
+                let from = v.get("sessionId").and_then(|s| s.as_str());
+                let current = from.is_none() || from.map(str::to_string) == session.page();
 
                 match Some(method) {
                     Some("Page.screencastFrame") => {
@@ -215,6 +445,9 @@ where
                                 m["sessionId"] = json!(s);
                             }
                             let _ = out_tx.send(Message::Text(m.to_string()));
+                        }
+                        if !current {
+                            continue;
                         }
                         let md = p.get("metadata").cloned().unwrap_or(Value::Null);
                         let num = |k: &str| md.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
@@ -244,16 +477,47 @@ where
                             .and_then(|p| p.get("frame"))
                             .cloned()
                             .unwrap_or(Value::Null);
-                        if frame.get("parentId").is_none() {
+                        if frame.get("parentId").is_none() && current {
                             if let Some(url) = frame.get("url").and_then(|u| u.as_str()) {
                                 on_nav(profile_id.clone(), url.to_string());
                             }
                         }
                     }
                     Some("Target.detachedFromTarget") => {
-                        if let Ok(mut g) = session.page_session.lock() {
-                            *g = None;
+                        // Only the current tab's session: a switch lets go of the one before on purpose.
+                        let gone = v.pointer("/params/sessionId").and_then(|s| s.as_str());
+                        let was_current = {
+                            let mut g = session.page_session.lock().unwrap_or_else(|e| e.into_inner());
+                            let hit = gone.is_none() || g.as_deref() == gone;
+                            if hit {
+                                *g = None;
+                            }
+                            hit
+                        };
+                        if was_current {
+                            let s = session.clone();
+                            tokio::spawn(async move {
+                                let _ = s.recover().await;
+                            });
                         }
+                    }
+                    Some("Target.targetCreated") | Some("Target.targetInfoChanged") => {
+                        let info = v.pointer("/params/targetInfo").cloned().unwrap_or(Value::Null);
+                        let changed = match session.tabs.lock() {
+                            Ok(mut t) => t.upsert(&info, false) || t.open.iter().any(|x| Some(x.id.as_str()) == info.get("targetId").and_then(|i| i.as_str())),
+                            Err(_) => false,
+                        };
+                        if changed {
+                            on_event(method.to_string(), v.get("params").cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                    Some("Target.targetDestroyed") => {
+                        if let Some(id) = v.pointer("/params/targetId").and_then(|s| s.as_str()) {
+                            if let Ok(mut t) = session.tabs.lock() {
+                                t.remove(id);
+                            }
+                        }
+                        on_event(method.to_string(), v.get("params").cloned().unwrap_or(Value::Null));
                     }
                     _ => {
                         on_event(
@@ -270,40 +534,32 @@ where
         });
     }
 
+    // Tabs as they open and close, so a step can move between them.
+    let pages_only = json!({ "discover": true, "filter": [{ "type": "page" }] });
+    if session.call("Target.setDiscoverTargets", pages_only, None).await.is_err() {
+        session.call("Target.setDiscoverTargets", json!({ "discover": true }), None).await?;
+    }
+
     // Attach to the first page target. flatten:true makes the page reachable
     // over this same socket with a sessionId, so one connection serves both.
     let targets = session.call("Target.getTargets", json!({}), None).await?;
-    let page_target = targets
-        .get("targetInfos")
-        .and_then(|t| t.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
-        })
+    let infos = targets.get("targetInfos").and_then(|t| t.as_array()).cloned().unwrap_or_default();
+    // Every tab already open is known; only those that open later count as new.
+    if let Ok(mut t) = session.tabs.lock() {
+        for info in &infos {
+            t.upsert(info, true);
+        }
+        for tab in t.open.iter_mut() {
+            tab.seen = true;
+        }
+    }
+    let page_target = infos
+        .iter()
+        .find(|t| is_tab(t))
         .and_then(|t| t.get("targetId").and_then(|x| x.as_str()))
         .ok_or_else(|| anyhow!("the profile has no page open"))?
         .to_string();
-
-    let attached = session
-        .call(
-            "Target.attachToTarget",
-            json!({ "targetId": page_target, "flatten": true }),
-            None,
-        )
-        .await?;
-    let page_session = attached
-        .get("sessionId")
-        .and_then(|s| s.as_str())
-        .ok_or_else(|| anyhow!("no sessionId from attachToTarget"))?
-        .to_string();
-
-    *session.page_session.lock().unwrap() = Some(page_session.clone());
-    session
-        .call("Page.enable", json!({}), Some(&page_session))
-        .await?;
-    session
-        .call("DOM.enable", json!({}), Some(&page_session))
-        .await?;
+    session.bind(&page_target).await?;
 
     sessions()
         .lock()
@@ -321,27 +577,125 @@ pub fn detach(profile_id: &str) {
 /// Sends a page-scoped command. Every automation action goes through here.
 pub async fn page_call(profile_id: &str, method: &str, params: Value) -> Result<Value> {
     let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
-    let page = s.page().ok_or_else(|| anyhow!("no page attached"))?;
+    let page = match s.page() {
+        Some(p) => p,
+        None => s.recover().await?,
+    };
     s.call(method, params, Some(&page)).await
 }
 
+/// The open tabs, in the order they opened.
+pub fn tabs(profile_id: &str) -> Vec<Tab> {
+    get(profile_id).map(|s| s.tab_list()).unwrap_or_default()
+}
+
+/// The same, asked of the browser now: a title change does not always arrive as an event.
+pub async fn fresh_tabs(profile_id: &str) -> Vec<Tab> {
+    let Some(s) = get(profile_id) else { return Vec::new() };
+    if let Ok(v) = s.call("Target.getTargets", json!({}), None).await {
+        let infos = v.get("targetInfos").and_then(|t| t.as_array()).cloned().unwrap_or_default();
+        if let Ok(mut t) = s.tabs.lock() {
+            for info in &infos {
+                t.upsert(info, false);
+            }
+        }
+    }
+    s.tab_list()
+}
+
+/// The newest tab's place in the opening order, to tell a tab that opens after now.
+pub fn tab_seq(profile_id: &str) -> u64 {
+    get(profile_id).and_then(|s| s.tabs.lock().ok().map(|t| t.last_seq)).unwrap_or(0)
+}
+
+/// Makes `target_id` the current tab and brings it to the front. The tab left keeps its page.
+pub async fn activate(profile_id: &str, target_id: &str) -> Result<()> {
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    if !s.tab_list().iter().any(|t| t.id == target_id) {
+        return Err(anyhow!("that tab is no longer open"));
+    }
+    {
+        let _turn = s.switching.lock().await;
+        if s.target().as_deref() != Some(target_id) || s.page().is_none() {
+            s.bind(target_id).await?;
+        }
+    }
+    let _ = s.call("Target.activateTarget", json!({ "targetId": target_id }), None).await;
+    Ok(())
+}
+
+/// Opens a tab in the browser's window at `url` and makes it the current one.
+pub async fn open_tab(profile_id: &str, url: &str) -> Result<String> {
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    let made = s.call("Target.createTarget", json!({ "url": url }), None).await?;
+    let id = made
+        .get("targetId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("the browser opened no tab"))?
+        .to_string();
+    // The event may still be on its way; the tab is known either way, and not new to anyone.
+    if let Ok(mut t) = s.tabs.lock() {
+        if !t.open.iter().any(|x| x.id == id) {
+            t.upsert(&json!({ "targetId": id, "type": "page", "url": url }), true);
+        }
+        t.touch(&id);
+    }
+    activate(profile_id, &id).await?;
+    Ok(id)
+}
+
+/// Closes a tab. Closing the current one carries on in the tab current before it, which is returned.
+pub async fn close_tab(profile_id: &str, target_id: &str) -> Result<Option<String>> {
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    let _turn = s.switching.lock().await;
+    let current = s.target().as_deref() == Some(target_id);
+    let next = s.tabs.lock().ok().and_then(|t| t.fallback(target_id));
+    if current && next.is_none() {
+        return Err(anyhow!("this is the browser's only tab, and closing it would close the browser"));
+    }
+    if current {
+        // Nothing may use the session of a tab on its way out.
+        if let Ok(mut g) = s.page_session.lock() {
+            *g = None;
+        }
+    }
+    s.call("Target.closeTarget", json!({ "targetId": target_id }), None).await?;
+    if let Ok(mut t) = s.tabs.lock() {
+        t.remove(target_id);
+    }
+    if !current {
+        s.tabs_changed("Target.targetDestroyed", json!({ "targetId": target_id }));
+        return Ok(s.target());
+    }
+    let next = next.unwrap_or_default();
+    s.bind(&next).await?;
+    let _ = s.call("Target.activateTarget", json!({ "targetId": next }), None).await;
+    Ok(Some(next))
+}
+
 pub async fn start_screencast(profile_id: &str, max_width: u32, max_height: u32) -> Result<()> {
-    page_call(
-        profile_id,
-        "Page.startScreencast",
-        json!({
-            "format": "jpeg",
-            "quality": 60,
-            "maxWidth": max_width,
-            "maxHeight": max_height,
-            "everyNthFrame": 1,
-        }),
-    )
-    .await
-    .map(|_| ())
+    let params = json!({
+        "format": "jpeg",
+        "quality": 60,
+        "maxWidth": max_width,
+        "maxHeight": max_height,
+        "everyNthFrame": 1,
+    });
+    page_call(profile_id, "Page.startScreencast", params.clone()).await?;
+    if let Some(s) = get(profile_id) {
+        if let Ok(mut c) = s.screencast.lock() {
+            *c = Some(params);
+        }
+    }
+    Ok(())
 }
 
 pub async fn stop_screencast(profile_id: &str) -> Result<()> {
+    if let Some(s) = get(profile_id) {
+        if let Ok(mut c) = s.screencast.lock() {
+            *c = None;
+        }
+    }
     page_call(profile_id, "Page.stopScreencast", json!({}))
         .await
         .map(|_| ())
@@ -758,11 +1112,13 @@ pub async fn pick_element(profile_id: &str, x: f64, y: f64) -> Result<Picked> {
 /// navigation is most of them.
 pub struct EventWait {
     rx: broadcast::Receiver<String>,
+    /// The tab's session at the time; another tab's events do not count.
+    page: Option<String>,
 }
 
 pub fn watch(profile_id: &str) -> Option<EventWait> {
     let s = get(profile_id)?;
-    Some(EventWait { rx: s.events.subscribe() })
+    Some(EventWait { rx: s.events.subscribe(), page: s.page() })
 }
 
 impl EventWait {
@@ -775,10 +1131,11 @@ impl EventWait {
             }
             match tokio::time::timeout(left, self.rx.recv()).await {
                 Ok(Ok(raw)) => {
-                    let m = serde_json::from_str::<Value>(&raw)
-                        .ok()
-                        .and_then(|v| v.get("method").and_then(|x| x.as_str()).map(str::to_string));
-                    if m.as_deref() == Some(method) {
+                    let v = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+                    let m = v.get("method").and_then(|x| x.as_str());
+                    let from = v.get("sessionId").and_then(|x| x.as_str());
+                    let other_tab = matches!((from, self.page.as_deref()), (Some(a), Some(b)) if a != b);
+                    if m == Some(method) && !other_tab {
                         return true;
                     }
                     continue;
@@ -789,5 +1146,106 @@ impl EventWait {
                 Err(_) => return false,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: &str, url: &str, title: &str) -> Value {
+        json!({ "targetId": id, "type": "page", "url": url, "title": title })
+    }
+
+    fn three() -> Tabs {
+        let mut t = Tabs::default();
+        t.upsert(&info("a", "https://site.example/login", "Sign in"), true);
+        t.touch("a");
+        t.upsert(&info("b", "https://mail.example/inbox", "Inbox (3)"), false);
+        t.upsert(&info("c", "about:blank", ""), false);
+        t
+    }
+
+    #[test]
+    fn only_tabs_are_tabs() {
+        assert!(is_tab(&info("a", "https://x.example/", "")));
+        assert!(!is_tab(&json!({ "targetId": "w", "type": "service_worker", "url": "https://x/" })));
+        assert!(!is_tab(&json!({ "targetId": "d", "type": "page", "url": "devtools://devtools/bundled/inspector.html" })));
+        assert!(!is_tab(&json!({ "targetId": "s", "type": "page", "url": "chrome://tab-search.top-chrome/" })));
+        assert!(!is_tab(&json!({ "targetId": "p", "type": "page", "subtype": "prerender", "url": "https://x/" })));
+    }
+
+    #[test]
+    fn tabs_keep_their_opening_order_and_refresh_in_place() {
+        let mut t = three();
+        assert!(!t.upsert(&info("b", "https://mail.example/msg/1", "Your code"), false));
+        let v = t.view(Some("a"));
+        assert_eq!(v.iter().map(|x| x.index).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(v[1].title, "Your code");
+        assert!(v[0].active && !v[1].active);
+        assert!(v[0].seq < v[1].seq && v[1].seq < v[2].seq);
+    }
+
+    #[test]
+    fn a_closed_tab_hands_back_to_the_one_current_before_it() {
+        let mut t = three();
+        t.touch("b");
+        t.touch("c");
+        assert_eq!(t.fallback("c").as_deref(), Some("b"));
+        t.remove("b");
+        assert_eq!(t.fallback("c").as_deref(), Some("a"));
+        // A late report of a closed tab does not reopen it.
+        assert!(!t.upsert(&info("b", "https://mail.example/inbox", "Inbox"), false));
+        assert!(t.open.iter().all(|x| x.id != "b"));
+        // Never current, but open: the newest other tab.
+        let mut u = Tabs::default();
+        u.upsert(&info("x", "https://x/", ""), true);
+        u.upsert(&info("y", "https://y/", ""), false);
+        assert_eq!(u.fallback("z").as_deref(), Some("y"));
+        assert_eq!(u.fallback("y").as_deref(), Some("x"));
+        let mut one = Tabs::default();
+        one.upsert(&info("x", "https://x/", ""), true);
+        assert_eq!(one.fallback("x"), None);
+    }
+
+    #[test]
+    fn a_step_names_a_tab_by_number_address_or_title() {
+        let v = three().view(Some("a"));
+        let by = |index: Option<usize>, url: &str, title: &str| {
+            find_tab(&v, &TabQuery { index, url: url.into(), title: title.into() }).map(|t| t.id)
+        };
+        assert_eq!(by(Some(2), "", "").as_deref(), Some("b"));
+        assert_eq!(by(None, "MAIL.example", "").as_deref(), Some("b"));
+        assert_eq!(by(None, "", "inbox").as_deref(), Some("b"));
+        assert_eq!(by(None, "example", "").as_deref(), Some("a"), "the first in opening order");
+        assert_eq!(by(Some(1), "mail", ""), None, "every part given has to hold");
+        assert_eq!(by(Some(9), "", ""), None);
+        assert!(TabQuery::default().is_empty());
+        assert!(!TabQuery { title: "x".into(), ..Default::default() }.is_empty());
+    }
+
+    #[test]
+    fn a_new_tab_is_one_nothing_has_been_to() {
+        let mut t = three();
+        let v = t.view(Some("a"));
+        assert_eq!(newest_unseen(&v, "").map(|x| x.id).as_deref(), Some("c"));
+        assert_eq!(newest_unseen(&v, "mail").map(|x| x.id).as_deref(), Some("b"));
+        // Been there: no longer new, so a later wait does not take it again.
+        t.touch("c");
+        t.touch("b");
+        t.touch("a");
+        assert_eq!(newest_unseen(&t.view(Some("a")), ""), None);
+    }
+
+    #[test]
+    fn a_tab_opened_after_a_click_is_told_from_older_ones() {
+        let mut t = three();
+        let before = t.last_seq;
+        assert_eq!(opened_after(&t.view(Some("a")), before), None);
+        t.upsert(&info("d", "https://oauth.example/", "Authorize"), false);
+        assert_eq!(opened_after(&t.view(Some("a")), before).map(|x| x.id).as_deref(), Some("d"));
+        // A known tab that only changed its address is not a new one.
+        t.upsert(&info("b", "https://mail.example/2", ""), false);
+        assert_eq!(opened_after(&t.view(Some("a")), t.last_seq), None);
     }
 }

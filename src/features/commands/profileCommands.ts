@@ -76,8 +76,13 @@ function noneMay(list: ProfileMeta[], why: (p: ProfileMeta, many: boolean) => st
 const lacks = (right: ProfileRight) => (s: Subject) => noneMay(metas(s), (p, many) => profileRefusal(p, right, many));
 /** A new profile needs Create in some folder of the team. */
 const createRefusal = () => createAnywhereRefusal(folderNamesOf(data().profiles, data().folderRegistry));
-/** Only rows of the personal space: a team's cookies and pins are not offered yet (perm.rs, space/mod.rs). */
+/** Only rows of the personal space: a team's pins are not offered yet (perm.rs, space/mod.rs). */
 const personalRows = (s: Subject) => metas(s).every((p) => !isTeamRow(p));
+/** A team profile's cookies go through its session: Cookies and Start, and not open elsewhere (open.rs, #173). */
+const cookieRefusal = (s: Subject) => {
+  const p = metas(s)[0];
+  return p && isTeamRow(p) ? profileRefusal(p, "cookies") ?? startRefusal(p) : null;
+};
 /** Why none of them may: each is protected by a password (#127). */
 const allLocked = (s: Subject) => noneMay(metas(s), lockedRefusal);
 /** One row, protected; a password's own commands. */
@@ -436,18 +441,16 @@ export const PROFILE_COMMANDS: readonly Command[] = [
     ...LIST, id: "profile.exportCookies", scope: "active", group: "copy", icon: UploadIcon,
     label: () => t("commands.exportCookies"),
     surfaces: ["rowMenu", "paletteActions", "peekMenu"],
-    when: personalRows,
-    disabled: allLocked,
+    disabled: (s) => allLocked(s) ?? cookieRefusal(s),
     run: async (s) => { const p = metas(s)[0]; if (p) await data().exportCookies(p); },
   },
   {
     ...LIST, id: "profile.importCookies", scope: "active", group: "copy", icon: DownloadIcon,
     label: () => t("commands.importCookies"),
     surfaces: ["rowMenu", "paletteActions", "peekMenu"],
-    when: personalRows,
     // A running browser holds its cookie store: the item says so before the
     // click (Pair 18 review, M6), rather than a toast after it.
-    disabled: (s) => allLocked(s) ?? stopFirst(s),
+    disabled: (s) => allLocked(s) ?? stopFirst(s) ?? cookieRefusal(s),
     run: async (s) => { const p = metas(s)[0]; if (p) await data().importCookies(p); },
   },
   {

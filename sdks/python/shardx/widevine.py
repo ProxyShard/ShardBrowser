@@ -538,7 +538,9 @@ def _client(proxy: Optional["ParsedProxy"], chrome: str):
     kw: dict = {"timeout": httpx.Timeout(180.0, connect=15.0), "follow_redirects": True,
                 "headers": {"User-Agent": f"Mozilla/5.0 Chrome/{major}.0.0.0"}}
     if proxy is not None and proxy.host:
-        kw["proxy"] = _proxy_url(proxy)
+        from .proxy import proxy_ssl_context
+        # An https proxy: TLS to it checked as its probe checks it; Google keeps the public roots.
+        kw["proxy"] = httpx.Proxy(_proxy_url(proxy), ssl_context=proxy_ssl_context(proxy))
     else:
         kw["trust_env"] = False
     return httpx.Client(**kw)

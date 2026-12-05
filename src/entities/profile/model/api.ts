@@ -25,17 +25,19 @@ export type CdpInfo = { port: number; http_url: string; web_socket_debugger_url:
 export const processList = () =>
   invoke<{ profile_id: string; pid: number; uptime_ms: number; cdp?: CdpInfo }[]>("process_list");
 export const processKill = (profileId: string) => invoke<boolean>("process_kill", { profileId });
-/** A protected profile starts only with its password. */
-export const launch = (profileId: string, password?: string) =>
-  invoke<number>("launch", password === undefined ? { profileId } : { profileId, password });
+/** The answer to the TLS question for an HTTP proxy that works both ways. */
+export type ProxyTlsAnswer = "tls" | "plain";
+/** A protected profile starts only with its password. `proxyTls` answers the TLS question; without it a proxy that takes both is asked about. */
+export const launch = (profileId: string, password?: string, proxyTls?: ProxyTlsAnswer) =>
+  invoke<number>("launch", { profileId, ...(password === undefined ? {} : { password }), ...(proxyTls ? { proxyTls } : {}) });
 /** Ends a launch in progress (backend B49). The backend has no such command yet: it rejects, and the caller falls back. */
 export const launchCancel = (profileId: string) => invoke<void>("launch_cancel", { profileId });
 /** Brings a running profile's browser window to the front, with the keyboard. */
 export const profileFocusWindow = (profileId: string) => invoke<void>("profile_focus_window", { profileId });
 
 /** A group of profiles that mirror each other's input. Returns the group name. */
-export const syncLaunch = (profileIds: string[], group?: string) =>
-  invoke<string>("sync_launch", { profileIds, group });
+export const syncLaunch = (profileIds: string[], group?: string, proxyTls?: ProxyTlsAnswer) =>
+  invoke<string>("sync_launch", { profileIds, group, ...(proxyTls ? { proxyTls } : {}) });
 
 export type SyncMember = { profile: string; excluded: boolean; driving: boolean };
 export type SyncStatus = { group: string; members: SyncMember[]; paused: boolean };
@@ -55,6 +57,8 @@ export type HelperField = { kind: string; select: boolean; x: number; y: number 
 export type HelperReport = { fields: HelperField[] } | null;
 
 export const helperProfiles = () => invoke<string[]>("helper_profiles");
+/** Raised when what `helperProfiles` answers may have changed: an offer came or went, a dismiss, a settings save. */
+export const HELPER_CHANGED = "helper-changed";
 export const helperFields = (profile: string) => invoke<HelperReport>("helper_fields", { profile });
 /** Returns how many windows were told to fill — the whole group, when in one. */
 export const helperFill = (profile: string) => invoke<number>("helper_fill", { profile });

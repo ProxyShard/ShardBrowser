@@ -203,3 +203,50 @@ def randomize_hardware(config: dict, profile_id: Optional[str] = None) -> None:
     nav = config.setdefault("navigator", {})
     nav["hardware_concurrency"] = cores
     nav["device_memory"] = mem
+
+
+def _pick_weighted(table):
+    """`table` is [(value, weight)], weights summing to 100."""
+    return random.choices([v for v, _ in table], weights=[w for _, w in table])[0]
+
+
+def _claims_mobile(config: dict) -> bool:
+    """The engine's three phone signals, as Profile.claims_mobile."""
+    ch = config.get("client_hints") or {}
+    if ch.get("mobile") is True:
+        return True
+    if str(ch.get("platform") or "").lower().startswith("android"):
+        return True
+    return "android" in str((config.get("navigator") or {}).get("user_agent") or "").lower()
+
+
+def randomize_device_claims(config: dict) -> None:
+    """In-place: audio rate, uvpa and rtt for a NEW desktop profile, by the
+    claimed OS. Mirrors `randomize_device_claims` in src-tauri/src/lib.rs
+    (#217). A phone keeps its template's values."""
+    if _claims_mobile(config):
+        return
+    platform = (config.get("navigator") or {}).get("platform") or ""
+    webgl = config.get("webgl") or {}
+    renderer = str(webgl.get("unmasked_renderer") or webgl.get("renderer") or "")
+    # Rate of the default output device; uvpa = Windows Hello / Touch ID or
+    # iCloud Keychain, none on Linux.
+    if platform == "Windows":
+        rate, uvpa = [(48000, 76), (44100, 24)], [(True, 90), (False, 10)]
+    elif platform == "macOS" and "Apple" in renderer:
+        rate, uvpa = [(48000, 60), (44100, 40)], [(True, 98), (False, 2)]
+    elif platform == "macOS":
+        rate, uvpa = [(44100, 75), (48000, 25)], [(True, 98), (False, 2)]
+    elif platform == "Linux":
+        rate, uvpa = [(48000, 80), (44100, 20)], [(False, 100)]
+    else:
+        return
+    if not isinstance(config.get("audio"), dict):
+        config["audio"] = {}
+    config["audio"]["sample_rate"] = _pick_weighted(rate)
+    if not isinstance(config.get("webauthn"), dict):
+        config["webauthn"] = {}
+    config["webauthn"]["uvpa"] = _pick_weighted(uvpa)
+    # Chrome rounds rtt to 50 ms; broadband reads 50-150.
+    if isinstance(config.get("connection"), dict):
+        config["connection"]["rtt_msec"] = _pick_weighted([(50, 45), (100, 40), (150, 15)])

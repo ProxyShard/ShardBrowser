@@ -144,7 +144,7 @@ test("a row's menu: one idle profile gets Start, Open in Peek, Change proxy and 
   const rows = await describeIn(page, "rowMenu", "profiles", ["f62a9d43"]); // Sandbox: idle, no Folder
   const labels = rows.map((r) => r.label);
   expect(labels).toEqual([
-    "Start", "Open in Peek", "Edit", "Rename", "Clone", "Pin",
+    "Start", "Open in Peek", "Edit", "Rename", "Clone", "Save as template", "Pin",
     "Move to folder", "Edit tags", "Change proxy",
     "Copy ID", "Export cookies", "Import cookies",
     "Move to Trash",
@@ -223,7 +223,7 @@ test("every command has an English and a Chinese label, and no key is taken twic
 test("Settings commands come from one typed record: every tab has one", async ({ page }) => {
   await loadCommands(page);
   const ids = await page.evaluate(() => (window as unknown as CW).__cmds.SETTINGS_TAB_IDS);
-  expect(ids.sort()).toEqual(["about", "api", "appearance", "general", "helper", "other", "profiles", "storage", "sync", "tags", "views"]);
+  expect(ids.sort()).toEqual(["about", "api", "appearance", "general", "helper", "other", "profiles", "storage", "sync", "tags", "templates", "views"]);
 });
 
 test("a command run on the selection keeps the selection exactly as it was (owner rule, ORDER R26 a)", async ({ page }) => {

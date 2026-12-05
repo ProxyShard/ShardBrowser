@@ -6,8 +6,12 @@
 //   • applyScreenStrategy — cap to host monitor (macOS) or replace with
 //     the host monitor (Win/Linux), matching the launcher's
 //     `clamp_screen_to_real_display` / `--shardx-real-screen` switch.
-//   • probeUdp             — decide QUIC + WebRTC policy from a live
-//     SOCKS5 UDP_ASSOCIATE probe.
+//   • probeUdpReach        — decide QUIC + WebRTC policy from a live probe
+//     (SOCKS5 UDP_ASSOCIATE, HTTP bound UDP): QUIC on either family,
+//     WebRTC relay on IPv4 (#179).
+//   • probeTls             — TLS to an HTTP proxy on the same port, its
+//     certificate checked by the ShardX roots; with `proxyTls` auto the
+//     engine gets `https://` when it passed.
 //   • ensureWidevine       — the Widevine CDM from Google, put into the
 //     profile's user-data-dir before the engine starts.
 import { spawn, type ChildProcess } from "node:child_process";
@@ -19,9 +23,10 @@ import { join } from "node:path";
 import { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
 import { geoCheckVia, type GeoInfo } from "./geo.js";
 import { Profile, userDataDir, adoptLibraryFields, applyAppleWebGpuFeatures, applyChromeBrand, applyEngineVersion } from "./profile.js";
-import { parseProxy, probeUdp, proxyToArg, type ParsedProxy } from "./proxy.js";
+import { checksProxyRoots } from "./engineCaps.js";
+import { parseProxy, probeProxy, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach, type ParsedProxy } from "./proxy.js";
 import { settlePlatformVersion } from "./randomize.js";
-import type { Runtime } from "./runtime.js";
+import { waitProfileReleased, type Runtime } from "./runtime.js";
 import { applyScreenStrategy, defaultScreenModeFor, type ScreenStrategy } from "./screen.js";
 import { ensureWidevine, harvestWidevine, installWidevine } from "./widevine.js";
 
@@ -67,7 +72,10 @@ function applyNoiseSeeds(config: Record<string, unknown>, id: string): void {
 export interface LaunchOptions {
   proxy?: string;
   cdp?: boolean;
-  headless?: boolean;
+  /** true, or "light": headless in one process, about half the memory (a page crash closes the browser). */
+  headless?: boolean | "light";
+  /** A window without the browser's idle pages (spare tab process, Gemini, preloaded popups). */
+  lean?: boolean;
   extraArgs?: string[];
   /** Claim the protected-video support a phone has. Mobile profiles only. */
   androidMedia?: boolean;
@@ -78,6 +86,11 @@ export interface LaunchOptions {
   webrtcPublicIp?: string;
   /** Override the UDP-probe auto-decision. */
   quic?: boolean;
+  /** TLS to an HTTP proxy (same port, `https://` to the engine): undefined = when the TLS check
+   *  passes, true = always (the engine refuses a bad certificate itself), false = never. An
+   *  engine without the ShardX proxy roots (158.0.8127.36) gets no TLS either way: a warning
+   *  for `true`. An https:// proxy is always TLS. */
+  proxyTls?: boolean;
   /** Defaults to "cap_to_host" on macOS, "use_host" on Win/Linux. A phone always keeps its own screen. */
   screenMode?: ScreenStrategy;
   probeTimeoutMs?: number;
@@ -133,23 +146,38 @@ export class BrowserSession {
     readonly quicEnabled: boolean = false,
     readonly webrtcMode: WebRtcMode = "auto",
     readonly geo: GeoInfo | null = null,
+    /** TLS to the proxy: the engine got `https://`. */
+    readonly proxyTls: boolean = false,
   ) {}
 
+  /** Closes the browser and resolves once it has let go of the profile. */
   async stop(timeoutMs = 5000): Promise<void> {
     if (this._stopped) return;
     this._stopped = true;
-    if (!this.process.pid || this.process.exitCode !== null || this.process.signalCode !== null) return;
-    const gone = new Promise<void>((resolve) => this.process.once("exit", () => resolve()));
+    try {
+      await this.end(timeoutMs);
+    } finally {
+      // Chromium started elevated on Windows restarts itself without admin rights, so the
+      // browser holding the profile is not always our process (as the launcher's watch_lock).
+      await waitProfileReleased(this.userDataDir, timeoutMs);
+    }
+  }
+
+  private async end(timeoutMs: number): Promise<void> {
+    const running = !!this.process.pid && this.process.exitCode === null && this.process.signalCode === null;
+    const gone = running ? new Promise<void>((resolve) => this.process.once("exit", () => resolve())) : Promise.resolve();
     const exitsWithin = (ms: number) => new Promise<boolean>((resolve) => {
       const t = setTimeout(() => resolve(false), ms);
       void gone.then(() => { clearTimeout(t); resolve(true); });
     });
-    // A session with CDP is closed the way the launcher closes it; the signals
-    // below are what is left when that is not possible.
+    // A session with CDP is closed the way the launcher closes it, also once our process is gone
+    // (the browser it handed over to); the signals below are what is left when that is not possible.
     if (this.cdpUrl && await closeOverCdp(this.cdpUrl) && await exitsWithin(timeoutMs)) return;
+    if (!running) return;
     try { this.process.kill("SIGTERM"); } catch { /* already gone */ }
     if (await exitsWithin(timeoutMs)) return;
     try { this.process.kill("SIGKILL"); } catch { /* ignore */ }
+    await exitsWithin(2000);
   }
 }
 
@@ -164,24 +192,37 @@ export class Browser {
 
     const parsed: ParsedProxy | null = opts.proxy ? parseProxy(opts.proxy) : null;
 
-    // ---- pre-launch: auto-resolve, screen strategy, UDP probe ------
+    // ---- pre-launch: UDP probe + TLS choice, auto-resolve, screen strategy ------
+    // SOCKS5 relays UDP by UDP_ASSOCIATE, an HTTP proxy by bound UDP, in TLS or not.
+    let reach = udpReach(null, null);
+    let useTls = false;
+    let route: ParsedProxy | null = parsed;
+    if (parsed) {
+      const stickyPath = this.runtime.proxyTlsStickyPath;
+      // An engine without the ShardX proxy roots refuses https:// to our proxy: plain for it.
+      const engineTls = checksProxyRoots(this.runtime.binaryPath);
+      const probed = await probeProxy(parsed, opts.proxyTls, opts.probeTimeoutMs ?? 6000, { stickyPath, engineTls });
+      reach = probed.udp;
+      useTls = probed.tls;
+      const tlsError = probed.check?.error;
+      if (tlsError && (useTls || opts.proxyTls)) console.warn(`[shardx] TLS to proxy ${parsed.host}: ${tlsError}`);
+      if (reach.error && reach.error !== tlsError) console.warn(`[shardx] UDP probe failed for proxy ${parsed.host}: ${reach.error}`);
+      // With TLS the SDK's own requests (geo, Widevine) go to the proxy over TLS too.
+      if (useTls) route = proxyViaTls(parsed, stickyPath);
+    }
+
     let geo: GeoInfo | null = null;
     if (hasAutoFields(profile.config)) {
-      geo = await resolveAutoFields(profile.config, parsed);
+      geo = await resolveAutoFields(profile.config, route);
     }
 
     // A phone keeps its own screen whatever the option says, as in the launcher (#131).
     const mode: ScreenStrategy = profile.claimsMobile ? "profile" : opts.screenMode ?? defaultScreenModeFor(profile.platform);
     applyScreenStrategy(profile.config, mode);
-
-    let proxyUdpMs: number | null = null;
-    if (parsed && parsed.scheme === "socks5") {
-      proxyUdpMs = await probeUdp(parsed, opts.probeTimeoutMs ?? 6000);
-    }
-    const udpOk = proxyUdpMs !== null;
-    const quicEnabled = opts.quic ?? (parsed !== null && udpOk);
+    const proxyUdpMs = reach.ms;
+    const quicEnabled = opts.quic ?? (parsed !== null && reach.quic);
     let webrtcMode: WebRtcMode = opts.webrtc ?? "auto";
-    if (webrtcMode === "auto" && parsed !== null && !udpOk) webrtcMode = "tcp_only";
+    if (webrtcMode === "auto" && parsed !== null && !reach.webrtc) webrtcMode = "tcp_only";
 
     // ---- profile + udd ----------------------------------------------
     const udd = userDataDir(this.runtime, profile.id, opts.userDataDir);
@@ -202,7 +243,7 @@ export class Browser {
     // Widevine from Google before the first start, through this profile's proxy:
     // Chrome ships with its CDM and this engine does not.
     const cdm = this.runtime.widevineCacheDir;
-    await ensureWidevine(cdm, this.runtime.chromiumVersion, parsed);
+    await ensureWidevine(cdm, this.runtime.chromiumVersion, route);
     // Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
     try { harvestWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine harvest skipped: ${(e as Error).message}`); }
     try { installWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine not put in place: ${(e as Error).message}`); }
@@ -226,7 +267,9 @@ export class Browser {
     // already rewrote screen.* — keep them in sync with the launcher).
     if (mode === "use_host") argv.push("--shardx-real-screen");
     if (parsed) {
-      argv.push(`--proxy-server=${proxyToArg(parsed)}`);
+      argv.push(`--proxy-server=${proxyToArg(route ?? parsed)}`);
+      // The floor of the irreversible switch, and the stand's roots when set.
+      if (useTls) argv.push(...proxyTlsArgs(this.runtime.proxyTlsStickyPath));
       argv.push(quicEnabled ? "--enable-quic" : "--disable-quic");
     }
     if (webrtcMode === "block") {
@@ -244,8 +287,8 @@ export class Browser {
       // on `geo` from auto-resolve only works when the profile has auto
       // sentinels, otherwise the engine falls back to the host IP.
       let ip = opts.webrtcPublicIp ?? geo?.ip;
-      if (!ip && parsed) {
-        try { ip = (await geoCheckVia(parsed)).ip || undefined; } catch { /* leave undefined */ }
+      if (!ip && route) {
+        try { ip = (await geoCheckVia(route)).ip || undefined; } catch { /* leave undefined */ }
       }
       if (ip) argv.push(`--shardx-webrtc-public-ip=${ip}`);
     }
@@ -259,7 +302,12 @@ export class Browser {
       // free when nobody uses it. The launcher passes the same flag.
       argv.push("--remote-debugging-port=0", "--remote-allow-origins=*", "--shardx-automation");
     }
-    if (opts.headless) argv.push("--headless=new");
+    if (opts.headless) {
+      argv.push("--headless=new");
+      if (opts.headless === "light") argv.push("--shardx-light");
+    } else if (opts.lean) {
+      argv.push("--shardx-lean");
+    }
     if (opts.extraArgs) argv.push(...opts.extraArgs);
 
     const child = spawn(this.runtime.binaryPath, argv, {
@@ -270,7 +318,7 @@ export class Browser {
 
     const cdpUrl = opts.cdp ? await readCdpEndpoint(udd, 15_000) : null;
     return new BrowserSession(
-      child.pid!, udd, cdpUrl, child, proxyUdpMs, quicEnabled, webrtcMode, geo,
+      child.pid!, udd, cdpUrl, child, proxyUdpMs, quicEnabled, webrtcMode, geo, useTls,
     );
   }
 }

@@ -71,6 +71,7 @@ try {
   // Inspect what the SDK resolved before launch:
   console.log(session.geo);             // { countryCode: 'DE', timezone: 'Europe/Berlin', ... }
   console.log(session.proxyUdpMs,       // UDP RTT in ms or null
+              session.proxyTls,         // boolean: TLS to the proxy (https:// to the engine)
               session.quicEnabled,      // boolean
               session.webrtcMode);      // "auto" | "tcp_only" | "block"
 } finally {
@@ -112,11 +113,96 @@ console.log(profile.id, profile.config.webgl.renderer);
 console.log(await sdk.checkProxy("socks5://user:pass@host:port"));
 // {
 //   udpMs: 142,
+//   udpFamilies: ['ipv4', 'ipv6'],   // what the relay carried
+//   // udpError: "... (HTTP 407)"    // only when no UDP came back
+//   // udpPublicAddress: "…:40000"   // HTTP proxy: the UDP tunnel's outside ip:port
+//   tls: false,                      // HTTP proxy: TLS on its port passed
+//   // tlsTrust: "shardx" | "public", tlsError: "…"
 //   geo: { countryCode: 'DE', timezone: 'Europe/Berlin', ... },
+//   wouldUseTls: false,              // a launch would send https:// to the engine
 //   wouldEnableQuic: true,
 //   wouldSetWebrtc: 'auto',
 // }
 ```
+
+SOCKS5 is asked by `UDP_ASSOCIATE`. An `http://` proxy is asked by bound UDP
+(`Connect-UDP-Bind`, draft-ietf-masque-connect-udp-listen): one tunnel, a
+context per STUN server. Plain CONNECT-UDP (one target per request) is gone:
+a proxy that answers it with 400, or 101 without `Connect-UDP-Bind`, has no
+UDP. `checkProxy(url, { proxyTls })` takes the same TLS choice as a launch;
+the `udp*` fields are of the way that launch would go (inside TLS when
+`wouldUseTls`).
+
+### TLS to an HTTP proxy
+
+A ShardX proxy answers TLS on the same port as plain HTTP. With TLS the
+engine gets `https://user:pass@host:port`, and CONNECT and UDP both go
+inside TLS, so nobody between you and the proxy sees the traffic or the
+login.
+With TLS the SDK's own requests before the launch (the geo lookup, the
+Widevine download) go to the proxy over TLS too, with the same check of its
+certificate: undici gets our connection to the proxy (`connectProxyTls`; its
+own `proxyTls` would send the proxy's IP as SNI), the Widevine download wraps
+its socket with `secureProxySocket`. The sites behind the proxy (the geo
+service, Google) keep Node's ordinary public roots.
+
+```ts
+await sdk.launch(profile, { proxy: "http://user:pass@1.2.3.4:8080" });                    // TLS if the check passes
+await sdk.launch(profile, { proxy: "http://user:pass@1.2.3.4:8080", proxyTls: true });    // always TLS
+await sdk.launch(profile, { proxy: "http://user:pass@1.2.3.4:8080", proxyTls: false });   // never
+```
+
+TLS needs an engine that checks the ShardX roots: the SDK looks for the
+`shardx-proxy-tls-floor` mark in the engine's code (the framework on macOS,
+`chrome.dll` on Windows, the binary on Linux; `checksProxyRoots`). An older
+engine (158.0.8127.36) checks the proxy against the system roots and refuses
+it, so an `http://` proxy goes to it without TLS whatever `proxyTls` says
+(`true` prints a warning); an `https://` proxy is left as given.
+`checkProxy` counts the installed engine the same way (none installed counts
+as older) in `wouldUseTls`, and `tlsError` says why.
+
+`proxyTls` left out (the default) checks plain and TLS side by side and
+takes TLS when it passed. `true` sends `https://` even when the check failed
+(the engine checks the certificate itself and refuses a bad one; a warning
+is printed); an `https://` proxy is always TLS. `probeTls(parsed)` runs the
+check alone and resolves `{ ok, ms, trust, error?, udp }`.
+
+The check (`connectProxyTls`): TLS 1.3, no SNI for an IP, ALPN `http/1.1`.
+The chain must lead to one of the two ShardX roots (primary, backup), the
+leaf must name the IP or host you connected to, be in date and for
+`serverAuth`. On top, an irreversible switch: a chain from the backup root
+makes the primary distrusted for good, and an intermediate
+`ShardX Proxy Intermediate G<N>` makes every generation below `N` refused.
+Both live in `proxy_tls_sticky.json` in the cache folder, only ever go up,
+and reach the engine as `--shardx-proxy-tls-floor=<0|1>,<N>`. A chain that
+does not lead to a ShardX root at all (someone else's proxy with a public
+certificate) is checked against Node's bundled public roots instead
+(`trust: "public"`); one that leads to a ShardX root but fails is refused.
+OpenSSL verifies against one store of both; the peer's chain is then followed
+by signature (`X509Certificate.checkIssued` + `verify`) to tell whose root it
+reached, before anything is written to the socket.
+
+The two ShardX roots are built in (`EMBEDDED_ROOTS`, src/proxyTls.ts):
+Root A, SHA-256 `A2:06:B8:58…29:B7`, and Root B, `A1:AA:EC:B1…E8:E2`. For a
+test stand set `SHARDX_PROXY_TLS_ROOTS=/path/roots.pem` (primary, then
+backup): it replaces them, and the launch hands the file to the engine as
+`--shardx-proxy-tls-roots-pem=<base64>`.
+
+## Headless and light mode
+
+```ts
+await sdk.session(profile, { headless: true });     // no window
+await sdk.session(profile, { headless: "light" });  // one process
+await sdk.session(profile, { lean: true });         // lighter window
+```
+
+Headless starts without what only a window needs (the spare tab process,
+the Gemini extension, preloaded address bar popups) and runs four processes
+instead of nine: on a Mac a typical page takes about 280 MB instead of 450.
+Light mode puts the whole browser in one process, about 190 MB on the same
+page, but a crash of any page closes the browser; on Linux it uses as much
+memory as plain headless. `lean: true` gives a window the same diet. Pages see the
+same profile in every mode.
 
 ## Persistent profiles
 
@@ -145,7 +231,8 @@ await close();
 // Later — even a different process — reopen by id: same fingerprint + state.
 const reopened = sdk.openProfile("<id>");
 
-// Remove the profile and all its state when you're done.
+// Remove the profile and all its state when you're done. A browser still closing
+// on it is waited for a few seconds; a profile that cannot be removed throws.
 sdk.deleteProfile("<id>");
 ```
 
@@ -234,8 +321,12 @@ pipeline the desktop launcher uses:
    last-resort fallback. The resolved geo is surfaced on
    `session.geo`.
 2. **`applyScreenStrategy`** — see below.
-3. **`probeUdp`** — SOCKS5 UDP_ASSOCIATE round-trip. If it fails, QUIC
-   is force-disabled and WebRTC switches to `tcp_only` automatically.
+3. **`probeUdpReach`** / **`probeTls`** — a STUN round-trip through the
+   proxy: SOCKS5 by UDP_ASSOCIATE, HTTP by bound UDP (one tunnel, a context
+   per STUN server), inside TLS when the launch goes with TLS (see "TLS to an
+   HTTP proxy"). The launch asks IPv4. QUIC stays on if either family
+   answers; WebRTC uses the relay only with IPv4 and otherwise switches to
+   `tcp_only`. If neither answers, QUIC is force-disabled too.
 
 ### Screen strategy
 
@@ -250,7 +341,8 @@ pipeline the desktop launcher uses:
   `window.outer*` / `window.inner*`.
 
 Default mode is picked from `navigator.platform`. A phone profile keeps its
-own screen in every mode. Override per launch:
+own screen in every mode; any other window larger than its screen's
+`avail_*` is shrunk to fit in every mode. Override per launch:
 
 ```ts
 await sdk.session(profile, { screenMode: "profile" });
@@ -338,7 +430,7 @@ await sess.stop();
 
 `launch()` runs the same pre-launch pipeline (auto-resolve, screen
 strategy, UDP probe, hw randomisation) and returns a `BrowserSession`
-with `cdpUrl`, `geo`, `proxyUdpMs`, `quicEnabled`, `webrtcMode`,
+with `cdpUrl`, `geo`, `proxyUdpMs`, `proxyTls`, `quicEnabled`, `webrtcMode`,
 `userDataDir`, and `stop()`.
 
 ## Cache layout
@@ -348,6 +440,7 @@ with `cdpUrl`, `geo`, `proxyUdpMs`, `quicEnabled`, `webrtcMode`,
 %LOCALAPPDATA%\shardx-sdk\                   (win)
 ~/.cache/shardx-sdk/                         (linux)
 ├── manifest.json             ← etag cache
+├── proxy_tls_sticky.json     ← floor of the proxy TLS check (only goes up)
 ├── widevine-cdm/             ← Widevine CDM from Google, rechecked every 5 h
 ├── ShardX-Mac-arm64/         ← extracted engine
 ├── fingerprints/             ← 220 bundled .json templates (read-only)

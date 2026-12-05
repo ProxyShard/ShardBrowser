@@ -496,6 +496,8 @@ fn client(proxy: Option<&ParsedProxy>, chrome: &str) -> Result<reqwest::Client> 
                 format!("{scheme}://{}:{}@{}:{}", pct(&p.username), pct(&p.password), p.host, p.port)
             };
             builder = builder.proxy(reqwest::Proxy::all(&url).context("bad proxy URL")?);
+            // An https proxy: TLS to it checked as its probe checks it; Google keeps the public roots.
+            builder = p.tls_for_reqwest(builder)?;
         }
         None => builder = builder.no_proxy(),
     }

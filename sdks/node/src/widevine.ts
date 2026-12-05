@@ -16,6 +16,7 @@ import { connect as tlsConnect } from "node:tls";
 import AdmZip from "adm-zip";
 
 import type { ParsedProxy } from "./proxy.js";
+import { secureProxySocket } from "./proxyTls.js";
 
 /** Widevine's component id: the SHA-256 of its signing key, a..p. */
 export const WIDEVINE_ID = "oimompecagnajdejgnnjijobebaeigek";
@@ -431,9 +432,9 @@ async function openSocket(
   try {
     await waitFor(s, "connect", ready.signal);
     if (proxy?.scheme === "https") {
-      s = tlsConnect({ socket: s, servername: isIP(proxy.host) ? undefined : proxy.host });
+      // The proxy's certificate is checked as its TLS probe checks it; Google's, below, with the public roots.
+      s = (await secureProxySocket(s, proxy.host, CONNECT_TIMEOUT_MS, { stickyPath: proxy.tlsStickyPath })).socket;
       loose(s);
-      await waitFor(s, "secureConnect", ready.signal);
     }
     if (proxy?.scheme === "socks5") await socksConnect(s, host, port, proxy, ready.signal);
     else if (proxy) await httpConnect(s, host, port, proxy, ready.signal);

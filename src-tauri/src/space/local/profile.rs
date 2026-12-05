@@ -195,6 +195,46 @@ pub fn names_a_window(config: &serde_json::Map<String, serde_json::Value>) -> bo
         .unwrap_or(false)
 }
 
+/// Shrinks a window bigger than its screen's work area (#215): outer within avail, inner within
+/// outer, the browser's chrome kept. A window that fits, a phone or no window is left as it is.
+pub fn fit_window_to_screen(config: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    if claims_mobile(config) || !names_a_window(config) {
+        return false;
+    }
+    let Some((w, h)) = claimed_screen(config) else { return false };
+    let screen = config.get("screen");
+    let avail = |k: &str, full: i64| {
+        screen.and_then(|s| s.get(k)).and_then(|v| v.as_i64()).filter(|v| *v > 0).unwrap_or(full).min(full)
+    };
+    let (avail_w, avail_h) = (avail("avail_width", w), avail("avail_height", h));
+    let Some(win) = config.get_mut("window").and_then(|v| v.as_object_mut()) else { return false };
+    let get = |win: &serde_json::Map<String, serde_json::Value>, k: &str| win.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    let (ow, oh, iw, ih) = (get(win, "outer_width"), get(win, "outer_height"), get(win, "inner_width"), get(win, "inner_height"));
+    // A side that does not fit takes the size the launch derives (launch.rs `fill_window_from_screen`).
+    let fit_ow = ow.min(avail_w);
+    let fit_oh = if oh > avail_h { (avail_h - 1).max(1) } else { oh };
+    let inner = |inner: i64, outer: i64, fitted: i64| {
+        if inner <= 0 {
+            return inner;
+        }
+        let shrunk = if fitted < outer { fitted - (outer - inner).max(0) } else { inner };
+        shrunk.clamp(1, fitted)
+    };
+    let (fit_iw, fit_ih) = (inner(iw, ow, fit_ow), inner(ih, oh, fit_oh));
+    if (fit_ow, fit_oh, fit_iw, fit_ih) == (ow, oh, iw, ih) {
+        return false;
+    }
+    win.insert("outer_width".into(), fit_ow.into());
+    win.insert("outer_height".into(), fit_oh.into());
+    if iw > 0 {
+        win.insert("inner_width".into(), fit_iw.into());
+    }
+    if ih > 0 {
+        win.insert("inner_height".into(), fit_ih.into());
+    }
+    true
+}
+
 /// The screen the profile claims, as (width, height).
 pub fn claimed_screen(
     config: &serde_json::Map<String, serde_json::Value>,
@@ -458,6 +498,18 @@ pub(in crate::space) fn fill_missing_window(id: &str, window: serde_json::Value)
     Ok(true)
 }
 
+/// Keeps the launch's fit of a window bigger than its screen (#215) in the file, rev untouched
+/// as in `fill_missing_window`. A protected profile is fitted on its next save instead.
+pub(in crate::space) fn fit_stored_window(id: &str) -> Result<bool> {
+    let _guard = file_lock();
+    let mut stored = load_raw(id)?;
+    if stored.meta.lock.is_some() || !fit_window_to_screen(&mut stored.config) {
+        return Ok(false);
+    }
+    write_atomic(&path_for(id)?, serde_json::to_string_pretty(&stored)?.as_bytes())?;
+    Ok(true)
+}
+
 pub(in crate::space) fn save_raw(stored: &mut StoredProfile) -> Result<()> {
     let _guard = file_lock();
     save_raw_locked(stored)
@@ -591,9 +643,10 @@ pub(in crate::space) fn make_copy(src: &mut StoredProfile) -> String {
     src.meta.rev = 0;
     let name = format!("{old_name} (copy)");
     src.config.insert("name".into(), serde_json::Value::String(name.clone()));
-    // Re-randomize CPU/RAM/platform_version so the copy doesn't collide on those axes.
+    // Re-randomize CPU/RAM/platform_version/audio/uvpa/rtt so the copy doesn't collide on those axes.
     crate::randomize_platform_version(&mut src.config);
     crate::randomize_hardware(&mut src.config);
+    crate::randomize_device_claims(&mut src.config);
     // Same reasoning for the fingerprint noise: drop the source's seeds so
     // they are derived again from the new id, giving the copy its own
     // canvas/audio/WebGL fingerprint instead of a clone of the original's.
@@ -897,6 +950,78 @@ mod tests {
         let w = kept.config.get("window").and_then(|v| v.as_object()).unwrap();
         assert_eq!(w.get("keep_focus"), Some(&serde_json::json!(true)));
         assert_eq!(w.get("outer_width"), Some(&serde_json::json!(1920)));
+    }
+
+    fn cfg(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    /// #215: the windows the issue saw on a 1920x1080 screen whose work area is 1920x1032.
+    #[test]
+    fn a_window_bigger_than_its_screen_is_fitted() {
+        let screen = serde_json::json!({"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032});
+        let fitted = |win: serde_json::Value| {
+            let mut c = cfg(serde_json::json!({"screen": screen, "window": win}));
+            assert!(fit_window_to_screen(&mut c), "{c:?}");
+            assert!(!fit_window_to_screen(&mut c), "a fitted window stays");
+            let w = c["window"].clone();
+            (w["outer_width"].as_i64(), w["outer_height"].as_i64(), w["inner_width"].as_i64(), w["inner_height"].as_i64())
+        };
+        // The size the launch derives for that screen, the viewport 87 px shorter.
+        let big = serde_json::json!({"outer_width": 2560, "outer_height": 1391, "inner_width": 2560, "inner_height": 1304, "keep_focus": true});
+        assert_eq!(fitted(big.clone()), (Some(1920), Some(1031), Some(1920), Some(944)));
+        assert_eq!(fitted(serde_json::json!({"outer_width": 2560, "outer_height": 1031})), (Some(1920), Some(1031), None, None));
+        assert_eq!(fitted(serde_json::json!({"outer_width": 1920, "outer_height": 1159, "inner_width": 1920, "inner_height": 1072})),
+                   (Some(1920), Some(1031), Some(1920), Some(944)));
+        // A viewport bigger than its own window is brought inside it.
+        assert_eq!(fitted(serde_json::json!({"outer_width": 1280, "outer_height": 800, "inner_width": 1400, "inner_height": 713})),
+                   (Some(1280), Some(800), Some(1280), Some(713)));
+        // The window's own settings stay.
+        let mut c = cfg(serde_json::json!({"screen": screen, "window": big}));
+        fit_window_to_screen(&mut c);
+        assert_eq!(c["window"]["keep_focus"], true);
+    }
+
+    #[test]
+    fn a_window_that_fits_a_phone_and_no_window_are_left_alone() {
+        let screen = serde_json::json!({"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032});
+        for win in [
+            serde_json::json!({"outer_width": 1280, "outer_height": 800, "inner_width": 1280, "inner_height": 713}),
+            serde_json::json!({"outer_width": 1920, "outer_height": 1032, "inner_width": 1920, "inner_height": 945}),
+            serde_json::json!({"keep_focus": true}),
+        ] {
+            let mut c = cfg(serde_json::json!({"screen": screen, "window": win}));
+            let before = c.clone();
+            assert!(!fit_window_to_screen(&mut c));
+            assert_eq!(c, before);
+        }
+        let mut no_screen = cfg(serde_json::json!({"window": {"outer_width": 5000, "outer_height": 5000}}));
+        assert!(!fit_window_to_screen(&mut no_screen));
+        // A phone keeps the handset's own window rules.
+        let mut phone = cfg(serde_json::json!({
+            "client_hints": {"mobile": true},
+            "screen": {"width": 412, "height": 892},
+            "window": {"outer_width": 980, "outer_height": 1800}
+        }));
+        assert!(!fit_window_to_screen(&mut phone));
+        assert_eq!(phone["window"]["outer_width"], 980);
+    }
+
+    #[test]
+    fn a_launch_keeps_the_fit_without_moving_the_rev() {
+        let _root = crate::store::test_root("fsw");
+        let id = "fswtest";
+        fs::write(path_for(id).unwrap(), r#"{
+            "_meta": {"id": "fswtest", "rev": 4},
+            "screen": {"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040},
+            "window": {"outer_width": 2560, "outer_height": 1391, "inner_width": 2560, "inner_height": 1304}
+        }"#).unwrap();
+        assert!(fit_stored_window(id).unwrap());
+        let back = load_raw(id).unwrap();
+        assert_eq!(back.meta.rev, 4, "a correction is not an edit");
+        assert_eq!(back.config["window"]["outer_width"], 1920);
+        assert_eq!(back.config["window"]["outer_height"], 1039);
+        assert!(!fit_stored_window(id).unwrap(), "nothing left to fit");
     }
 
     /// The launcher's rule and the core's rule must agree about what a phone is.

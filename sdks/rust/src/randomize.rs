@@ -211,6 +211,54 @@ pub fn randomize_hardware(cfg: &mut Value, profile_id: Option<&str>) {
     nav.insert("device_memory".into(), json!(mem));
 }
 
+/// Weighted pick: `table` is (value, weight) with weights summing to 100.
+fn pick_weighted<T: Copy>(table: &[(T, u32)], rng: &mut impl rand::Rng) -> T {
+    let roll = rng.gen_range(0..100);
+    let mut acc = 0;
+    for &(v, w) in table {
+        acc += w;
+        if roll < acc {
+            return v;
+        }
+    }
+    table[table.len() - 1].0
+}
+
+/// Audio rate, uvpa and rtt for a NEW desktop profile, by the claimed OS.
+/// Mirrors `randomize_device_claims` in src-tauri/src/lib.rs (#217). A phone
+/// keeps its template's values.
+pub fn randomize_device_claims(cfg: &mut Value) {
+    if crate::profile::config_claims_mobile(cfg) {
+        return;
+    }
+    let plat = platform_of(cfg);
+    let renderer = cfg
+        .get("webgl")
+        .and_then(|w| w.get("unmasked_renderer").or_else(|| w.get("renderer")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    // Rate of the default output device; uvpa = Windows Hello / Touch ID or
+    // iCloud Keychain, none on Linux.
+    let (rate, uvpa): (&[(u64, u32)], &[(bool, u32)]) = match plat.as_str() {
+        "Windows" => (&[(48000, 76), (44100, 24)], &[(true, 90), (false, 10)]),
+        "macOS" if renderer.contains("Apple") => (&[(48000, 60), (44100, 40)], &[(true, 98), (false, 2)]),
+        "macOS" => (&[(44100, 75), (48000, 25)], &[(true, 98), (false, 2)]),
+        "Linux" => (&[(48000, 80), (44100, 20)], &[(false, 100)]),
+        _ => return,
+    };
+    let mut rng = rand::thread_rng();
+    let sample_rate = pick_weighted(rate, &mut rng);
+    let uvpa = pick_weighted(uvpa, &mut rng);
+    let rtt = pick_weighted(&[(50u64, 45), (100, 40), (150, 15)], &mut rng);
+    ensure_obj(cfg, "audio").insert("sample_rate".into(), json!(sample_rate));
+    ensure_obj(cfg, "webauthn").insert("uvpa".into(), json!(uvpa));
+    // Chrome rounds rtt to 50 ms; broadband reads 50-150.
+    if let Some(conn) = cfg.get_mut("connection").and_then(|v| v.as_object_mut()) {
+        conn.insert("rtt_msec".into(), json!(rtt));
+    }
+}
+
 /// A count from [`X86_CORES`] within `[host-4, host+2]`, else the nearest one: never under 4.
 fn x86_cores_for(host: i64, rng: &mut impl rand::Rng) -> u64 {
     let (lo, hi) = ((host - 4).max(0), host + 2);
@@ -319,5 +367,55 @@ mod platform_version_tests {
             assert!(major_of(&pv(&c).0).unwrap() >= 26, "{:?}", pv(&c));
             assert!(!settle_platform_version(&mut c));
         }
+    }
+}
+
+#[cfg(test)]
+mod device_claims_tests {
+    use super::*;
+
+    fn desktop(platform: &str, renderer: &str) -> Value {
+        json!({
+            "navigator": { "platform": platform, "user_agent": "Mozilla/5.0" },
+            "webgl": { "unmasked_renderer": renderer },
+            "audio": { "sample_rate": 44100 },
+            "webauthn": { "uvpa": true },
+            "connection": { "effective_type": "4g", "rtt_msec": 75, "downlink_mbps": 10.0 }
+        })
+    }
+
+    /// #217: every desktop profile said 44100 and uvpa true.
+    #[test]
+    fn a_desktop_profile_varies_by_its_os() {
+        let mut rates = std::collections::HashSet::new();
+        let mut uvpas = std::collections::HashSet::new();
+        for _ in 0..400 {
+            let mut cfg = desktop("Windows", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060)");
+            randomize_device_claims(&mut cfg);
+            let rate = cfg["audio"]["sample_rate"].as_u64().unwrap();
+            assert!(rate == 44100 || rate == 48000);
+            assert!([50, 100, 150].contains(&cfg["connection"]["rtt_msec"].as_u64().unwrap()));
+            rates.insert(rate);
+            uvpas.insert(cfg["webauthn"]["uvpa"].as_bool().unwrap());
+        }
+        assert_eq!((rates.len(), uvpas.len()), (2, 2));
+        for _ in 0..50 {
+            let mut cfg = desktop("Linux", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630)");
+            randomize_device_claims(&mut cfg);
+            assert_eq!(cfg["webauthn"]["uvpa"], false);
+        }
+    }
+
+    #[test]
+    fn a_phone_keeps_its_template() {
+        let mut cfg = json!({
+            "navigator": { "platform": "Android", "user_agent": "Mozilla/5.0 (Linux; Android 14; K) Mobile" },
+            "client_hints": { "mobile": true },
+            "audio": { "sample_rate": 48000 },
+            "connection": { "type": "cellular4g", "rtt_msec": 250 }
+        });
+        let before = cfg.clone();
+        randomize_device_claims(&mut cfg);
+        assert_eq!(cfg, before);
     }
 }

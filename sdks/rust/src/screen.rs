@@ -6,6 +6,8 @@
 //!   smaller than the FP claim; no-op otherwise.
 //! * `UseHost` — Win/Linux default. Overwrite screen/window with the host
 //!   display, subtract a taskbar inset for avail_height.
+//!
+//! In every mode a window bigger than its screen is fitted ([`fit_window_to_screen`]).
 
 use serde_json::{json, Value};
 
@@ -36,17 +38,59 @@ fn as_int(v: Option<&Value>) -> i64 {
 /// Apply `mode` to `cfg` in place. No-op for `Profile` or when the host size
 /// can't be probed, and for a phone in every mode, as in the launcher (#131).
 pub fn apply_screen_strategy(cfg: &mut Value, mode: ScreenStrategy) {
-    if mode == ScreenStrategy::Profile || crate::profile::config_claims_mobile(cfg) {
+    if crate::profile::config_claims_mobile(cfg) {
         return;
     }
-    let Some((hw, hh)) = host_screen_size() else {
-        return;
+    let host = if mode == ScreenStrategy::Profile { None } else { host_screen_size() };
+    if let Some((hw, hh)) = host {
+        match mode {
+            ScreenStrategy::CapToHost => cap_to_host(cfg, hw as i64, hh as i64),
+            ScreenStrategy::UseHost => use_host(cfg, hw as i64, hh as i64),
+            ScreenStrategy::Profile => {}
+        }
+    }
+    fit_window_to_screen(cfg);
+}
+
+/// A window bigger than its screen's work area shrinks to fit (#215), as the launcher's
+/// `fit_window_to_screen`: outer within avail, inner within outer, the browser's chrome kept.
+pub fn fit_window_to_screen(cfg: &mut Value) -> bool {
+    if crate::profile::config_claims_mobile(cfg) {
+        return false;
+    }
+    let (Some(scr), Some(win)) = (cfg.get("screen"), cfg.get("window")) else { return false };
+    let (w, h) = (as_int(scr.get("width")), as_int(scr.get("height")));
+    let (ow, oh) = (as_int(win.get("outer_width")), as_int(win.get("outer_height")));
+    if w <= 0 || h <= 0 || ow <= 0 || oh <= 0 {
+        return false;
+    }
+    let avail = |k: &str, full: i64| Some(as_int(scr.get(k))).filter(|v| *v > 0).unwrap_or(full).min(full);
+    let (aw, ah) = (avail("avail_width", w), avail("avail_height", h));
+    let (iw, ih) = (as_int(win.get("inner_width")), as_int(win.get("inner_height")));
+    // A side that does not fit takes the size the launcher derives for it.
+    let fit_ow = ow.min(aw);
+    let fit_oh = if oh > ah { (ah - 1).max(1) } else { oh };
+    let inner = |i: i64, outer: i64, fitted: i64| {
+        if i <= 0 {
+            return i;
+        }
+        let shrunk = if fitted < outer { fitted - (outer - i).max(0) } else { i };
+        shrunk.clamp(1, fitted)
     };
-    match mode {
-        ScreenStrategy::CapToHost => cap_to_host(cfg, hw as i64, hh as i64),
-        ScreenStrategy::UseHost => use_host(cfg, hw as i64, hh as i64),
-        ScreenStrategy::Profile => {}
+    let (fit_iw, fit_ih) = (inner(iw, ow, fit_ow), inner(ih, oh, fit_oh));
+    if (fit_ow, fit_oh, fit_iw, fit_ih) == (ow, oh, iw, ih) {
+        return false;
     }
+    let Some(win) = cfg.get_mut("window").and_then(|v| v.as_object_mut()) else { return false };
+    win.insert("outer_width".into(), json!(fit_ow));
+    win.insert("outer_height".into(), json!(fit_oh));
+    if iw > 0 {
+        win.insert("inner_width".into(), json!(fit_iw));
+    }
+    if ih > 0 {
+        win.insert("inner_height".into(), json!(fit_ih));
+    }
+    true
 }
 
 fn cap_to_host(cfg: &mut Value, hw: i64, hh: i64) {
@@ -111,4 +155,37 @@ fn use_host(cfg: &mut Value, hw: i64, hh: i64) {
     win.insert("outer_height".into(), json!((avail_h - 1).max(1)));
     win.insert("inner_width".into(), json!(avail_w));
     win.insert("inner_height".into(), json!((avail_h - 88).max(1)));
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn screen() -> Value {
+        json!({ "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032 })
+    }
+
+    /// #215: the window the issue saw on a 1920x1080 screen.
+    #[test]
+    fn a_window_bigger_than_its_screen_is_fitted_in_the_profile_mode_too() {
+        let mut cfg = json!({ "screen": screen(), "window": {
+            "outer_width": 2560, "outer_height": 1391, "inner_width": 2560, "inner_height": 1304, "keep_focus": true } });
+        apply_screen_strategy(&mut cfg, ScreenStrategy::Profile);
+        assert_eq!(cfg["window"], json!({
+            "outer_width": 1920, "outer_height": 1031, "inner_width": 1920, "inner_height": 944, "keep_focus": true }));
+        assert!(!fit_window_to_screen(&mut cfg), "a fitted window stays");
+    }
+
+    #[test]
+    fn a_window_that_fits_and_a_phone_are_left_alone() {
+        let mut fits = json!({ "screen": screen(), "window": {
+            "outer_width": 1280, "outer_height": 800, "inner_width": 1280, "inner_height": 713 } });
+        let before = fits.clone();
+        assert!(!fit_window_to_screen(&mut fits));
+        assert_eq!(fits, before);
+        let mut phone = json!({ "client_hints": { "mobile": true }, "screen": { "width": 412, "height": 892 },
+                                "window": { "outer_width": 980, "outer_height": 1800 } });
+        assert!(!fit_window_to_screen(&mut phone));
+        assert_eq!(phone["window"]["outer_width"], 980);
+    }
 }

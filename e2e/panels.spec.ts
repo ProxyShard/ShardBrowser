@@ -21,7 +21,7 @@ for (const [name, hash] of [["fleet monitor", "#/?fleet=1"], ["sync panel", "#/?
 test("the fleet monitor asks every 3 s while no run is going", async ({ page }) => {
   await openApp(page, { hash: "#/?fleet=1", idle: false });
   await page.waitForTimeout(500);
-  const first = await calls(page, "automation_fleet");
+  const first = await calls(page, "automation_runs");
   await page.waitForTimeout(6200);
-  expect((await calls(page, "automation_fleet")) - first).toBeLessThanOrEqual(3);
+  expect((await calls(page, "automation_runs")) - first).toBeLessThanOrEqual(3);
 });

@@ -15,6 +15,7 @@ mod os;
 mod swap;
 
 // A launch asks the engine binary whether it still needs --disable-extensions-except.
+pub(crate) use caps::checks_proxy_roots as engine_checks_proxy_roots;
 pub(crate) use caps::loads_extensions_alone as engine_loads_extensions_alone;
 // Extension updates measure the same disk before unpacking.
 pub(crate) use os::free_bytes;
@@ -33,7 +34,7 @@ const MANIFEST_URL: &str =
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const LAUNCHER_RELEASE_REPO: &str = "ProxyShard/ShardBrowser";
 /// Chromium version baked into the current bundle (used for Mac Framework path).
-pub const CHROMIUM_VERSION: &str = "158.0.8127.36";
+pub const CHROMIUM_VERSION: &str = "158.0.8127.88";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ArchiveSpec {
@@ -365,10 +366,15 @@ fn installed_engine_build(local: &Manifest) -> Option<String> {
     from_disk.or_else(|| local.installed_engine_build.clone())
 }
 
-/// The engine build on disk. The GPU-caps probe keys its cache on it: a
-/// Chromium bump can move ANGLE, and a stale extension list misjudges profiles.
+/// Chromium version of the engine on disk. The GPU-caps probe keys its cache on
+/// it and on engine_build(): either can change what the engine reports.
 pub fn engine_version() -> Option<String> {
     effective_installed_version(&load_manifest())
+}
+
+/// Build stamp of the engine on disk: a rebuild of the same Chromium has its own.
+pub fn engine_build() -> Option<String> {
+    installed_engine_build(&load_manifest())
 }
 
 fn effective_installed_version(local: &Manifest) -> Option<String> {

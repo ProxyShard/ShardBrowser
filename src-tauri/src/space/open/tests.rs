@@ -780,6 +780,10 @@ async fn a_team_profiles_debugging_address_shows_only_with_cookies_and_only_in_i
     team::set_space(team::Space::Personal).unwrap();
     assert_eq!(shown(), None);
     assert!(super::super::cdp_pass(&id).unwrap_err().starts_with("no profile"));
+    // The API still lists it, marked and without its address, so it can be found and stopped (#178).
+    let left = super::super::running_everywhere().into_iter().find(|r| r.profile_id == id).unwrap();
+    assert!(left.elsewhere && left.cdp.is_none());
+    assert_eq!(serde_json::to_value(&left).unwrap()["elsewhere"], true);
     t.stop(&id).await;
     t.assert_nothing_here(&id);
 }
@@ -1232,4 +1236,72 @@ async fn a_copy_saved_just_before_the_launcher_died_is_not_taken_for_stale() {
     drop(s);
     until("the watcher let go", Duration::from_secs(10), || watched.strong_count() == 0).await;
     t.assert_nothing_here(&id);
+}
+
+/// Cookies read and merged without the browser (#173): through the session, under its lease.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_team_profiles_cookies_are_read_and_merged_through_its_session() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    t.launch(&id).await.unwrap();
+    cookies::import(&t.udd(&id), &[a_cookie(".shop.example", "sid", "s3cret")]).unwrap();
+    t.stop(&id).await;
+    assert_eq!(outcomes(&id), [Outcome::Saved(1)]);
+
+    // Read: from the server's session, nothing sent back, nothing left here.
+    let jar = export_cookies(&t.team_id, &id).await.unwrap();
+    assert_eq!(jar.iter().map(|c| (c.name.as_str(), c.value.as_str())).collect::<Vec<_>>(), [("sid", "s3cret")]);
+    assert_eq!(t.session_rev(&id).await, 1, "a read sends nothing");
+    assert!(t.row(&id).await["open_on"].is_null(), "the lease is given back");
+    t.assert_nothing_here(&id);
+
+    // Merged: a new revision of the session, the old cookie kept.
+    let n = import_cookies(&t.team_id, &id, vec![a_cookie(".shop.example", "cart", "42")]).await.unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(t.session_rev(&id).await, 2);
+    assert_eq!(outcomes(&id).last(), Some(&Outcome::Saved(2)));
+    assert!(t.row(&id).await["open_on"].is_null());
+    t.assert_nothing_here(&id);
+
+    // Open here: read from its copy; an import waits for it to stop.
+    t.launch(&id).await.unwrap();
+    let mut names: Vec<_> = export_cookies(&t.team_id, &id).await.unwrap().into_iter().map(|c| c.name).collect();
+    names.sort();
+    assert_eq!(names, ["cart", "sid"]);
+    let err = import_cookies(&t.team_id, &id, vec![a_cookie(".shop.example", "x", "1")]).await.unwrap_err();
+    assert_eq!(super::super::error::find(&err).map(|e| (e.status(), e.code().to_string())), Some((409, "running".into())));
+    t.stop(&id).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_team_profiles_cookies_need_both_rights_and_wait_for_another_device() {
+    {
+        let t = Team::new(&team_wide(&[Action::See, Action::Start])).await;
+        let id = t.profile().await;
+        t.read().await;
+        let err = export_cookies(&t.team_id, &id).await.unwrap_err();
+        assert_eq!(err.to_string(), "not allowed in this team: needs cookies on the profile");
+        t.assert_nothing_here(&id);
+    }
+    {
+        let t = Team::new(&team_wide(&[Action::See, Action::Cookies])).await;
+        let id = t.profile().await;
+        t.read().await;
+        let err = import_cookies(&t.team_id, &id, vec![a_cookie(".a.example", "k", "v")]).await.unwrap_err();
+        assert_eq!(err.to_string(), "not allowed in this team: needs start on the profile");
+        t.assert_nothing_here(&id);
+    }
+    // Open on the PC: refused with where, nothing taken here.
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    t.pc().call(Method::POST, &Team::lease_path(&id), None).await.unwrap();
+    let err = export_cookies(&t.team_id, &id).await.unwrap_err();
+    assert_eq!(super::super::error::find(&err).map(|e| e.code().to_string()), Some("leased".into()));
+    t.closed(&id).await;
+    t.assert_nothing_here(&id);
+    assert_eq!(t.row(&id).await["open_on"]["device_id"], "vera-pc", "the PC keeps it");
 }

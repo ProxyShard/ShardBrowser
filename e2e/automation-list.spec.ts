@@ -138,17 +138,18 @@ test("New project opens the editor with its name selected", async ({ page }) => 
 
 /** The fleet as the Fleet monitor reads it, held to `runs` (a finished run stays in it until the next one). */
 async function fleetOf(page: Page, runs: object[]) {
-  await page.evaluate((fleet) => {
+  await page.evaluate((runs) => {
     const w = window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, ...rest: unknown[]) => Promise<unknown> } };
     const real = w.__TAURI_INTERNALS__.invoke.bind(w.__TAURI_INTERNALS__);
-    w.__TAURI_INTERNALS__.invoke = (cmd, ...rest) => (cmd === "automation_fleet" ? Promise.resolve(fleet) : real(cmd, ...rest));
+    const fleet = { rev: Math.random(), runs };
+    w.__TAURI_INTERNALS__.invoke = (cmd, ...rest) => (cmd === "automation_runs" ? Promise.resolve(fleet) : real(cmd, ...rest));
   }, runs);
 }
 
 const worker = (status: string) => ({ profile_id: "e51f8c32", profile_name: "Scraper pricing", pass: 1, step: 1, steps_total: 5, status, note: "" });
 const ranAt = (projectId: string, agoSecs: number, status: string, running = false) => ({
   project_id: projectId, project_name: projectId, started_at: Math.floor(NOW.getTime() / 1000) - agoSecs - 30, running,
-  workers: [worker(status)], log: [`[${Math.floor(NOW.getTime() / 1000) - agoSecs - 30}] started`, `[${Math.floor(NOW.getTime() / 1000) - agoSecs}] finished`],
+  workers: [worker(status)], seq: 1, log_total: 2, last_at: Math.floor(NOW.getTime() / 1000) - agoSecs,
 });
 
 test("the projects are cards in a grid, newest change first, each a tile with no border", async ({ page }) => {

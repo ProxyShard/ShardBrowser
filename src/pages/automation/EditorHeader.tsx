@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, IconButton, Menu, Tooltip } from "@proxyshard/shardx-ui-kit";
-import type { Project, RunSettings, RunState } from "../../entities/automation";
+import type { Project, RunSettings, RunSummary, Schedule, ScheduleView } from "../../entities/automation";
 import { BackIcon, ComputerIcon, MoreIcon, PlayIcon, SpinnerIcon, StopIcon } from "../../shared/icons";
 import { keyCaps } from "../../shared/commands";
 import { useT } from "../../shared/i18n";
 import { PageHeader } from "../../widgets/PageHeader";
 import { RunSettingsButton } from "./RunSettingsButton";
+import { ScheduleButton } from "./ScheduleButton";
 import { teamRefusal, useRightsChange } from "../../entities/space";
 
 /// The editor's one header row: "Projects" (a Back button to the list), the
@@ -14,10 +15,13 @@ import { teamRefusal, useRightsChange } from "../../entities/space";
 /// while the column is closed), Run (Stop while a run goes) and More (Fleet,
 /// Export). The name shows once on the page, here, and is edited in place.
 export function EditorHeader({
-  project, run, browserOpen, selectName, dirty, saving, saveError, onNameSelected, onBack, onRename, onDescribe, onSave, onRunOpts, onToggleBrowser, onShowLog, onRun, onStop, onFleet, onExport, onTidy,
+  project, run, savedSchedule, scheduleView, browserOpen, selectName, dirty, saving, saveError, onNameSelected, onBack, onRename, onDescribe, onSave, onRunOpts, onSchedule, onToggleBrowser, onShowLog, onRun, onStop, onFleet, onExport, onTidy,
 }: {
   project: Project;
-  run: RunState | null;
+  run: RunSummary | null;
+  /** The schedule as saved, and the backend's view of it. */
+  savedSchedule: Schedule | null | undefined;
+  scheduleView: ScheduleView | undefined;
   browserOpen: boolean;
   /** The project has changes not yet saved. */
   dirty: boolean;
@@ -32,6 +36,7 @@ export function EditorHeader({
   onDescribe: (notes: string) => void;
   onSave: () => void;
   onRunOpts: (next: Partial<RunSettings>) => void;
+  onSchedule: (next: Schedule) => void;
   onToggleBrowser: () => void;
   /** Opens the browser column on its Run log. */
   onShowLog: () => void;
@@ -137,6 +142,7 @@ export function EditorHeader({
             </Button>
           </div>
           <RunSettingsButton run={project.run} onChange={onRunOpts} readOnly={!!noEdit} />
+          <ScheduleButton schedule={project.schedule} saved={savedSchedule} view={scheduleView} readOnly={!!noEdit} onChange={onSchedule} />
           <Button
             variant="neutral" mode="stroke" size="xsmall"
             data-browser-toggle=""

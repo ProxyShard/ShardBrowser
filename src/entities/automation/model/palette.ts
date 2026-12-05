@@ -13,10 +13,12 @@ import {
   StopCircleIcon,
   ArrowReloadHorizontalIcon,
   ArrowTurnForwardIcon,
+  BrowserIcon,
   Building02Icon,
   Calculator01Icon,
   Camera01Icon,
   CancelCircleIcon,
+  CancelSquareIcon,
   Clock01Icon,
   CodeIcon,
   CodeSquareIcon,
@@ -36,6 +38,7 @@ import {
   DragDropIcon,
   Edit02Icon,
   Eraser01Icon,
+  Exchange01Icon,
   FileAddIcon,
   FloppyDiskIcon,
   GitBranchIcon,
@@ -45,6 +48,7 @@ import {
   KeyboardIcon,
   Link01Icon,
   Link04Icon,
+  LinkSquare02Icon,
   Loading03Icon,
   Login01Icon,
   Logout01Icon,
@@ -115,6 +119,8 @@ export type ParamSpec = {
   min?: number;
   max?: number;
   options?: string[];
+  /** A select's options in words, by value: translation keys. Unlisted ones show as stored. */
+  optionLabels?: Record<string, string>;
   default?: string | number;
   /** For a dependent picker: the sibling param whose value it reads. */
   of?: string;
@@ -135,6 +141,23 @@ export type BlockSpec = {
 };
 
 export type Category = { id: string; label: string; icon?: StepIconData; blocks: BlockSpec[] };
+
+/** On a click or tap: go on in the tab it opens (runner.rs `follow_new_tab`). */
+const NEW_TAB: ParamSpec = {
+  name: "newTab",
+  label: "palette.newTab.label",
+  kind: "select",
+  options: ["stay", "follow"],
+  optionLabels: { stay: "palette.newTab.stay", follow: "palette.newTab.follow" },
+  default: "stay",
+};
+
+/** Which tab a tab step means: any of the three, all that are filled have to hold. */
+const TAB_BY: ParamSpec[] = [
+  { name: "index", label: "palette.tab.index.label", kind: "number", decimals: 0, min: 1, hint: "palette.tab.index.hint" },
+  { name: "url", label: "palette.tab.url.label", kind: "text", hint: "palette.tab.url.hint" },
+  { name: "title", label: "palette.tab.title.label", kind: "text", hint: "palette.tab.title.hint" },
+];
 
 export const PALETTE: Category[] = [
   {
@@ -310,6 +333,37 @@ export const PALETTE: Category[] = [
         about: "palette.waitload.about",
         params: [{ name: "timeout", label: "palette.waitload.timeout.label", kind: "number", default: 30 }],
       },
+      {
+        kind: "tab.open",
+        icon: BrowserIcon,
+        label: "palette.tabOpen.label",
+        about: "palette.tabOpen.about",
+        params: [{ name: "url", label: "palette.tabOpen.url.label", kind: "url", hint: "palette.tabOpen.url.hint" }],
+      },
+      {
+        kind: "tab.switch",
+        icon: Exchange01Icon,
+        label: "palette.tabSwitch.label",
+        about: "palette.tabSwitch.about",
+        params: [...TAB_BY, { name: "timeout", label: "palette.tabSwitch.timeout.label", kind: "number", default: 5 }],
+      },
+      {
+        kind: "tab.wait",
+        icon: LinkSquare02Icon,
+        label: "palette.tabWait.label",
+        about: "palette.tabWait.about",
+        params: [
+          { name: "url", label: "palette.tab.url.label", kind: "text", hint: "palette.tabWait.url.hint" },
+          { name: "timeout", label: "palette.tabWait.timeout.label", kind: "number", default: 15 },
+        ],
+      },
+      {
+        kind: "tab.close",
+        icon: CancelSquareIcon,
+        label: "palette.tabClose.label",
+        about: "palette.tabClose.about",
+        params: [{ ...TAB_BY[0], hint: "palette.tabClose.index.hint" }, TAB_BY[1], TAB_BY[2]],
+      },
     ],
   },
   {
@@ -331,6 +385,7 @@ export const PALETTE: Category[] = [
           { name: "y", label: "palette.touchTap.y.label", kind: "number", decimals: 0 },
           { name: "tapCount", label: "palette.touchTap.tapcount.label", kind: "number", decimals: 0, default: 1 },
           { name: "timeout", label: "palette.touchTap.timeout.label", kind: "number", default: 5 },
+          NEW_TAB,
         ],
       },
       {
@@ -406,6 +461,7 @@ export const PALETTE: Category[] = [
         about: "palette.click.about",
         params: [{ name: "selector", label: "palette.click.selector.label", kind: "text", hint: "palette.click.selector.hint" },
           { name: "timeout", label: "palette.click.timeout.label", kind: "number", default: 5 },
+          NEW_TAB,
         ],
       },
       {
@@ -415,6 +471,7 @@ export const PALETTE: Category[] = [
         about: "palette.doubleclick.about",
         params: [{ name: "selector", label: "palette.doubleclick.selector.label", kind: "text", hint: "palette.doubleclick.selector.hint" },
           { name: "timeout", label: "palette.doubleclick.timeout.label", kind: "number", default: 5 },
+          NEW_TAB,
         ],
       },
       {
