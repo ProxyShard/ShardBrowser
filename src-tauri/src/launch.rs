@@ -542,7 +542,17 @@ pub async fn launch_profile_synced_as(
 }
 
 /// The launch, with the engine found by `binary` (tests hand in their own).
+/// On the heap: the body's future is a few hundred KB, and Tauri builds an async command's
+/// future on the main thread, which Windows gives 1 MB — 2.1.7 overflowed it on every Start.
 async fn launch_using(
+    binary: impl FnOnce() -> Result<PathBuf>,
+    profile_id: &str,
+    opts: &LaunchOpts<'_>,
+) -> Result<LaunchOutcome> {
+    Box::pin(launch_using_inner(binary, profile_id, opts)).await
+}
+
+async fn launch_using_inner(
     binary: impl FnOnce() -> Result<PathBuf>,
     profile_id: &str,
     opts: &LaunchOpts<'_>,

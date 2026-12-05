@@ -1,5 +1,11 @@
+import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { openApp } from "./support/app";
+
+type Release = { version: string; date: string; entries: { scope: string }[] };
+const RELEASES = (JSON.parse(readFileSync("src/widgets/WhatsNewDialog/patchlog.json", "utf8")) as { releases: Release[] }).releases;
+// The layout tests need a release with many entries in both groups, not whatever shipped last.
+const RICH = RELEASES.find((r) => r.entries.length > 5 && new Set(r.entries.map((e) => e.scope)).size > 1)!;
 
 // CRAFT-28: titles first; a body opens on demand.
 const open = async (page: Page, lang: "en" | "zh" = "en") => {
@@ -10,8 +16,16 @@ const open = async (page: Page, lang: "en" | "zh" = "en") => {
   return dialog;
 };
 
-test("every entry opens collapsed, as a row with its lead", async ({ page }) => {
+const openRich = async (page: Page) => {
   const dialog = await open(page);
+  await dialog.getByRole("combobox", { name: "Release" }).click();
+  await page.getByRole("option", { name: `v${RICH.version} (${RICH.date})` }).click();
+  await expect(dialog.locator("[data-entry]")).toHaveCount(RICH.entries.length);
+  return dialog;
+};
+
+test("every entry opens collapsed, as a row with its lead", async ({ page }) => {
+  const dialog = await openRich(page);
   const entries = dialog.locator("[data-entry]");
   expect(await entries.count()).toBeGreaterThan(5);
   await expect(dialog.locator("[data-entry-body]")).toHaveCount(0);
@@ -35,7 +49,7 @@ test("first focus is the panel, not the release picker (plan ruling 23)", async 
 });
 
 test("entries are grouped by what changed, with counts", async ({ page }) => {
-  const dialog = await open(page);
+  const dialog = await openRich(page);
   await expect(dialog.locator("[data-scope-group='launcher'] h3")).toHaveText(/^Launcher\s*\d+$/);
   await expect(dialog.locator("[data-scope-group='browser'] h3")).toHaveText(/^Browser\s*\d+$/);
 });
@@ -59,7 +73,7 @@ test("in Chinese the notes say they are in English (WRITE-27)", async ({ page })
 test.describe("with motion", () => {
   test.use({ reducedMotion: "no-preference" });
   test("a body opens from its current height and turns around mid-way", async ({ page }) => {
-    const dialog = await open(page);
+    const dialog = await openRich(page);
     // Slowed tenfold, so "mid-way" does not depend on the machine's speed.
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Animation.enable");

@@ -3,6 +3,25 @@
   "repoUrl": "https://github.com/ProxyShard/ShardBrowser",
   "releases": [
     {
+      "version": "2.1.8",
+      "date": "2026-12-05",
+      "entries": [
+        {
+          "id": "windows-profile-start",
+          "title": "Profile start on Windows",
+          "lead": "On Windows, launcher 2.1.7 closed itself when you started a profile.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Starting a profile from the launcher window on Windows closed the launcher a few seconds later, before the browser opened. Profiles started through the local API, the SDKs or automation were not affected. The launcher starts profiles from its window again. Nothing was lost: profiles, proxies and settings stay as they were."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "version": "2.1.7",
       "date": "2026-12-05",
       "entries": [

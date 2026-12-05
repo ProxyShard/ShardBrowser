@@ -3641,3 +3641,43 @@ mod device_claims_tests {
         assert!(p.get("connection").is_none());
     }
 }
+
+#[cfg(test)]
+mod command_future_tests {
+    use super::*;
+
+    /// Tauri builds an async command's future on the main thread, and Windows gives that thread
+    /// 1 MB: 2.1.7's `launch` future was ~225 KB and, with tokio's task cell, overflowed it.
+    #[test]
+    fn command_futures_stay_small_for_the_main_thread() {
+        let p = || space::proxy::parse_single("http://1.2.3.4:8080").unwrap();
+        let s = String::new;
+        let sizes: Vec<(&str, usize)> = vec![
+            ("launch", std::mem::size_of_val(&launch(s(), None, None))),
+            ("automation_run", std::mem::size_of_val(&automation_run(s()))),
+            ("automation_tab_open", std::mem::size_of_val(&automation_tab_open(s(), None))),
+            ("profile_unlock", std::mem::size_of_val(&profile_unlock(s(), s()))),
+            ("profile_import", std::mem::size_of_val(&profile_import(vec![], None))),
+            ("profile_clone", std::mem::size_of_val(&profile_clone(s(), None))),
+            ("extension_import_url", std::mem::size_of_val(&extension_import_url(s(), None, None))),
+            ("extension_update", std::mem::size_of_val(&extension_update(s(), None, None))),
+            ("gpu_caps", std::mem::size_of_val(&gpu_caps(false))),
+            ("proxy_check", std::mem::size_of_val(&proxy_check(p()))),
+            ("proxy_check_udp", std::mem::size_of_val(&proxy_check_udp(p()))),
+            ("proxy_full_test", std::mem::size_of_val(&proxy_full_test(p()))),
+            ("proxy_geo", std::mem::size_of_val(&proxy_geo(p(), None))),
+            ("proxy_bulk_import", std::mem::size_of_val(&proxy_bulk_import(s(), s(), None))),
+            ("proxy_change_ip", std::mem::size_of_val(&proxy_change_ip(s(), None))),
+            ("helper_fill", std::mem::size_of_val(&helper_fill(s()))),
+            ("cookies_export", std::mem::size_of_val(&cookies_export(s()))),
+            ("process_kill", std::mem::size_of_val(&process_kill(s()))),
+            ("profile_focus_window", std::mem::size_of_val(&profile_focus_window(s()))),
+            ("mcp_download", std::mem::size_of_val(&mcp_download(s()))),
+        ];
+        // The starts go through launch_using's box; everything else stays well under a tenth of a stack.
+        assert!(sizes[0].1 < 4 * 1024, "launch future is {} bytes", sizes[0].1);
+        for (name, size) in &sizes {
+            assert!(*size < 64 * 1024, "{name} future is {size} bytes");
+        }
+    }
+}
