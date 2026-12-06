@@ -32,9 +32,17 @@ export function TagsField({ value, newNames, onChange, onNewNamesChange, onCreat
     return out;
   }, [newNames, tags]);
   const shown = [...tags.filter((tag) => value.includes(tag.id)), ...pending];
+  // A tag deleted elsewhere can still be in this draft. Keep a checked option
+  // for it so the user can remove it from the form.
+  const unavailable = useMemo(() => value.filter((id) => !tags.some((tag) => tag.id === id)), [value, tags]);
+  const unavailableLabel = t("tagPicker.unavailable");
+  const empty = shown.length === 0 && unavailable.length === 0;
   const options = useMemo<ComboboxOption[]>(
-    () => [...tags, ...pending].map((tag) => ({ value: tag.id, label: tag.name, content: <TagChip tag={tag} /> })),
-    [tags, pending],
+    () => [
+      ...[...tags, ...pending].map((tag) => ({ value: tag.id, label: tag.name, content: <TagChip tag={tag} /> })),
+      ...unavailable.map((id) => ({ value: id, label: unavailableLabel })),
+    ],
+    [tags, pending, unavailable, unavailableLabel],
   );
   const toggle = (id: string) => {
     if (id.startsWith(NEW)) onNewNamesChange(newNames.filter((n) => `${NEW}${n}` !== id));
@@ -44,8 +52,10 @@ export function TagsField({ value, newNames, onChange, onNewNamesChange, onCreat
     <PropertyRow id="tags" label={t("peek.tags")}>
       {(labelId) => (
         <>
-          <PropertyButton ref={anchor} labelledBy={labelId} empty={shown.length === 0} wrap expanded={open} onClick={() => setOpen((v) => !v)}>
-            {shown.length === 0 ? <span className="truncate">{t("peek.noTags")}</span> : shown.map((tag) => <TagChip key={tag.id} tag={tag} />)}
+          <PropertyButton ref={anchor} labelledBy={labelId} empty={empty} wrap expanded={open} onClick={() => setOpen((v) => !v)}>
+            {empty && <span className="truncate">{t("peek.noTags")}</span>}
+            {shown.map((tag) => <TagChip key={tag.id} tag={tag} />)}
+            {unavailable.map((id) => <span key={id} className="truncate text-secondary text-text-sub-600">{unavailableLabel}</span>)}
           </PropertyButton>
           <Popover
             open={open}
@@ -67,7 +77,7 @@ export function TagsField({ value, newNames, onChange, onNewNamesChange, onCreat
               onChange={toggle}
               onCreate={onCreate && ((name) => { onCreate(name); setQuery(""); })}
               createLabel={(name) => t("tagPicker.create", { name })}
-              emptyText={tags.length === 0 && pending.length === 0 ? (onCreate ? t("tagPicker.empty") : t("tagPicker.emptyNoCreate")) : undefined}
+              emptyText={options.length === 0 ? (onCreate ? t("tagPicker.empty") : t("tagPicker.emptyNoCreate")) : undefined}
             />
           </Popover>
         </>

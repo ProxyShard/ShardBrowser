@@ -859,6 +859,7 @@ pub enum Code {
     NoLease,
     Conflict,
     BadProxy,
+    BadTag,
     InTrash,
     TooLarge,
     /// The server never issued the token, or the member is gone; said before the server is trusted.
@@ -880,6 +881,7 @@ impl Code {
             "no_lease" => Code::NoLease,
             "conflict" => Code::Conflict,
             "bad_proxy" => Code::BadProxy,
+            "bad_tag" => Code::BadTag,
             "in_trash" => Code::InTrash,
             "too_large" => Code::TooLarge,
             team_wire::UNKNOWN_TOKEN => Code::UnknownToken,
@@ -901,6 +903,7 @@ impl Code {
             Code::NoLease => "no_lease",
             Code::Conflict => "conflict",
             Code::BadProxy => "bad_proxy",
+            Code::BadTag => "bad_tag",
             Code::InTrash => "in_trash",
             Code::TooLarge => "too_large",
             Code::UnknownToken => team_wire::UNKNOWN_TOKEN,

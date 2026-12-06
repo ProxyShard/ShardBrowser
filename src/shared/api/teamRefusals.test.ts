@@ -95,7 +95,8 @@ test("the team server's own refusals the app reads are its words", () => {
   const api = read("team-server/src/api.rs");
   assert.ok(api.includes(`"${TEAM_REFUSALS.folderInTrash}"`), "the folder-in-trash refusal moved");
   assert.ok(api.includes(`"${TEAM_REFUSALS.badProxy}"`), "the bad-proxy refusal moved");
+  assert.ok(api.includes(`"${TEAM_REFUSALS.badTag}"`), "the unavailable-tag refusal moved");
   assert.ok(rust("space/mod.rs").includes(`"${TEAM_REFUSALS.teamExtensionsNotYet}"`), "the extension updates refusal moved");
   const app = read("src/shared/lib/errors.ts");
-  for (const key of ["folderInTrash", "badProxy", "teamExtensionsNotYet"]) assert.ok(app.includes(`phrase(TEAM_REFUSALS.${key})`), `${key} is shown raw`);
+  for (const key of ["folderInTrash", "badProxy", "badTag", "teamExtensionsNotYet"]) assert.ok(app.includes(`phrase(TEAM_REFUSALS.${key})`), `${key} is shown raw`);
 });

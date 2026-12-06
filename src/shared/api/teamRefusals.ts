@@ -38,6 +38,8 @@ export const TEAM_REFUSALS = {
   trashTagTaken: (name: string) => `a tag named ${name} already exists`,
   /** A proxy the writer may not use, bound to a team profile (team-server api.rs `bad_proxy`). */
   badProxy: "no such proxy to bind",
+  /** A tag the writer tried to attach is no longer in the team's live tag registry. */
+  badTag: "one or more tags are no longer available",
   /** Saved by someone else since it was read (CmdError::Stale). */
   stale: (what: string, now: number, had: number) =>
     `This ${what} changed after you opened it (rev ${now}, you have ${had}) — someone else saved it. Reopen it and apply your changes to the current version.`,
