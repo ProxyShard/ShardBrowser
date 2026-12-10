@@ -204,6 +204,12 @@ impl Team {
         self.admin().call(Method::PUT, &path, Some(&json!({ "grants": grants }))).await.unwrap();
     }
 
+    async fn reissue(&self) -> String {
+        let path = format!("/admin/members/{}/token", self.vera.id);
+        let (_, body) = self.admin().call(Method::POST, &path, None).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string()
+    }
+
     fn follow(&self) {
         super::super::live::follow_with(&self.team_id, Arc::new(|_: &str, _| {}));
     }
@@ -221,6 +227,281 @@ impl Team {
 
 fn a_cookie(domain: &str, name: &str, value: &str) -> cookies::Cookie {
     serde_json::from_value(json!({ "domain": domain, "name": name, "value": value, "expires": 4_000_000_000.0 })).unwrap()
+}
+
+#[tokio::test]
+async fn a_team_session_with_a_pack_error_is_kept_and_sent_on_retry() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let store = opened.udd.join("Default/Local Storage/leveldb");
+    fs::create_dir_all(&store).unwrap();
+    let data = store.join("000003.log");
+    fs::write(&data, b"kept after packing failed").unwrap();
+    let copy = t.copy(&id);
+    let archive = copy.join(ARCHIVE);
+    fs::create_dir(&archive).unwrap();
+
+    let outcome = opened.hand.finish().await;
+    assert!(matches!(outcome, Outcome::Unsent(ref why) if why.contains(ARCHIVE)), "{outcome:?}");
+    assert_eq!(fs::read(&data).unwrap(), b"kept after packing failed");
+    assert_eq!(read_marker(&copy).unwrap().base, Some(0));
+    assert_eq!(t.session_rev(&id).await, 0);
+    assert_eq!(t.row(&id).await["open_on"]["device_id"], team::device_id());
+
+    fs::remove_dir(&archive).unwrap();
+    sweep();
+    until("the retry finished", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Saved(1));
+    t.assert_nothing_here(&id);
+    assert!(t.row(&id).await["open_on"].is_null());
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    assert_eq!(fs::read(&data).unwrap(), b"kept after packing failed");
+    assert_eq!(opened.hand.finish().await, Outcome::Saved(2));
+}
+
+#[tokio::test]
+async fn a_discard_during_close_wipes_a_team_session_with_a_pack_error() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let session = find(&Home::team(&t.team_id), &id).unwrap();
+    fs::create_dir(session.archive()).unwrap();
+    let renewing = session.renewing.lock().await;
+
+    let (outcome, ()) = tokio::join!(opened.hand.finish(), async {
+        until("waiting for renewal to stop", Duration::from_secs(10), || session.state().stopped).await;
+        session.ask(End::Discard);
+        drop(renewing);
+    });
+    assert_eq!(outcome, Outcome::Discarded);
+    t.assert_nothing_here(&id);
+    assert_eq!(t.session_rev(&id).await, 0);
+}
+
+#[tokio::test]
+async fn a_revoked_team_session_with_a_pack_error_is_wiped_on_recovery() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    fs::create_dir(t.copy(&id).join(ARCHIVE)).unwrap();
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_)));
+
+    // The member was withdrawn after the session left the open list.
+    assert!(team::revoke(&t.team_id, |_, _| true).unwrap().is_some());
+    sweep();
+    until("the withdrawn copy wiped", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Discarded);
+    t.assert_nothing_here(&id);
+    assert_eq!(t.session_rev(&id).await, 0);
+}
+
+#[tokio::test]
+async fn a_pending_team_copy_is_never_recovered_for_a_different_member() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let copy = t.copy(&id);
+    let owner = read_marker(&copy).unwrap().owner.unwrap();
+    let data = opened.udd.join("Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, b"previous member's data").unwrap();
+    let archive = copy.join(ARCHIVE);
+    fs::create_dir(&archive).unwrap();
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_)));
+    fs::remove_dir(&archive).unwrap();
+    t.lease_runs_out(&id);
+
+    let next = t.srv.add_member("Lee", &everything()).unwrap();
+    super::super::join(&t.srv.url, &next.token).await.unwrap();
+    until("the previous member's copy discarded", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Discarded);
+    assert!(TeamClient::for_team_session(&t.team_id, &owner).is_err());
+    t.assert_nothing_here(&id);
+    assert_eq!(t.session_rev(&id).await, 0);
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    assert!(!data.exists());
+    assert_eq!(opened.hand.finish().await, Outcome::Saved(1));
+}
+
+#[tokio::test]
+async fn live_withdrawal_discards_a_pending_team_copy_after_its_lock_is_released() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    t.follow();
+    until("the permission", Duration::from_secs(5), || perm::held_epoch(&t.team_id).is_some()).await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let copy = t.copy(&id);
+    fs::create_dir(copy.join(ARCHIVE)).unwrap();
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_)));
+    let reaping = take_reaping(&copy).unwrap();
+
+    t.admin().call(Method::DELETE, &format!("/admin/members/{}", t.vera.id), None).await.unwrap();
+    until("the withdrawal", Duration::from_secs(5), || {
+        team::link(&t.team_id).ok().flatten().is_some_and(|link| link.revoked)
+    }).await;
+    assert!(copy.join(MARKER).is_file(), "the current reaping lock is respected");
+    drop(reaping);
+
+    until("the pending copy discarded", Duration::from_secs(10), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Discarded);
+    assert_eq!(t.session_rev(&id).await, 0);
+    t.assert_nothing_here(&id);
+}
+
+#[tokio::test]
+async fn a_legacy_team_copy_is_preserved_outside_automatic_recovery() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    let copy = t.copy(&id);
+    let data = Path::new("udd/Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(copy.join(data).parent().unwrap()).unwrap();
+    fs::write(copy.join(data), b"legacy team data").unwrap();
+    let marker = Marker {
+        home: Home::team(&t.team_id), owner: None, id: id.clone(), name: String::new(),
+        base: Some(0), nonce: "legacy".into(), own: None, browser: None,
+    };
+    fs::write(copy.join(MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+
+    sweep();
+    until("the legacy copy set aside", Duration::from_secs(10), || !outcomes(&id).is_empty()).await;
+    assert_eq!(outcomes(&id), [Outcome::Unverified]);
+    t.assert_nothing_here(&id);
+    assert_eq!(t.session_rev(&id).await, 0);
+
+    let held = root().unwrap().join(UNVERIFIED);
+    let copies: Vec<_> = fs::read_dir(held).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(copies.len(), 1);
+    sweep();
+    assert_eq!(fs::read(copies[0].join(data)).unwrap(), b"legacy team data");
+    assert!(copies[0].join(UNVERIFIED_MARKER).is_file());
+    assert!(!copies[0].join(MARKER).exists());
+}
+
+#[tokio::test]
+async fn a_damaged_team_session_marker_does_not_erase_the_browser_data() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let copy = t.copy(&id);
+    let data = copy.join("udd/Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, b"local work").unwrap();
+    let damaged = b"{";
+    fs::write(copy.join(MARKER), damaged).unwrap();
+
+    let junk = t.copy("unmarked");
+    fs::create_dir_all(junk.join("udd")).unwrap();
+    sweep();
+    assert!(!junk.exists(), "a genuinely unmarked directory is cleaned");
+    assert!(taken(&copy, &[]), "the delayed wipe respects the damaged marker too");
+    assert!(!reap(copy.clone(), "an-earlier-opening").await);
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let err = open_team(&t.team_id, &start, false).await.err().unwrap();
+    assert_eq!(err.to_string(), UNREADABLE_MARKER);
+    assert_eq!(fs::read(copy.join(MARKER)).unwrap(), damaged);
+    assert_eq!(fs::read(data).unwrap(), b"local work");
+    assert_eq!(t.session_rev(&id).await, 0);
+    assert!(t.row(&id).await["open_on"].is_null());
+}
+
+#[tokio::test]
+async fn an_unreadable_team_session_marker_can_be_recovered_once_restored() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let copy = t.copy(&id);
+    let data = opened.udd.join("Default/Local Storage/leveldb/000003.log");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, b"retained work").unwrap();
+    let archive = copy.join(ARCHIVE);
+    fs::create_dir(&archive).unwrap();
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_)));
+    fs::remove_dir(&archive).unwrap();
+
+    let marker = copy.join(MARKER);
+    let original = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    sweep();
+    let err = open_team(&t.team_id, &start, false).await.err().unwrap();
+    assert_eq!(err.to_string(), UNREADABLE_MARKER);
+    assert!(marker.is_dir());
+    assert_eq!(fs::read(&data).unwrap(), b"retained work");
+    assert_eq!(t.session_rev(&id).await, 0);
+
+    fs::remove_dir(&marker).unwrap();
+    fs::write(&marker, original).unwrap();
+    sweep();
+    until("the restored session recovered", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Saved(1));
+    t.assert_nothing_here(&id);
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let reopened = open_team(&t.team_id, &start, false).await.unwrap();
+    assert_eq!(fs::read(&data).unwrap(), b"retained work");
+    assert_eq!(reopened.hand.finish().await, Outcome::Saved(2));
+}
+
+#[tokio::test]
+async fn a_team_invite_pasted_during_close_still_recovers_the_session() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let session = opened.hand.session().unwrap();
+    let token = t.reissue().await;
+    assert!(team::token_replaced(&t.team_id, |_, old| old == t.vera.token).unwrap().is_some());
+    session.ask(End::Keep);
+    let renewing = session.renewing.lock().await;
+    let (outcome, ()) = tokio::join!(opened.hand.finish(), async {
+        until("waiting for renewal to stop", Duration::from_secs(10), || session.state().stopped).await;
+        super::super::join(&t.srv.url, &token).await.unwrap();
+        drop(renewing);
+    });
+    assert_eq!(outcome, Outcome::Kept);
+    until("the copy sent with the new invite", Duration::from_secs(10), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Saved(1));
+    t.assert_nothing_here(&id);
+}
+
+#[tokio::test]
+async fn a_replaced_token_reported_by_the_upload_keeps_the_session() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let session = opened.hand.session().unwrap();
+    let token = t.reissue().await;
+
+    assert!(matches!(session.send_back(None).await, Outcome::Unsent(_)));
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_) | Outcome::Kept));
+    assert!(t.copy(&id).join(MARKER).is_file());
+    assert_eq!(t.session_rev(&id).await, 0);
+
+    super::super::join(&t.srv.url, &token).await.unwrap();
+    until("the copy sent with the new invite", Duration::from_secs(10), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Saved(1));
+    t.assert_nothing_here(&id);
 }
 
 #[cfg(unix)]
@@ -391,7 +672,8 @@ fn left_behind(t: &Team, id: &str, base: Option<u64>) -> u32 {
     let store = dir.join("udd/Default/Local Storage/leveldb");
     fs::create_dir_all(&store).unwrap();
     fs::write(store.join("000003.log"), id.as_bytes()).unwrap();
-    let m = Marker { home: Home::team(&t.team_id), id: id.to_string(), name: id.to_string(), base, nonce: format!("n-{id}"), own: None, browser: None };
+    let owner = Some(team::session_owner(&t.team_id).unwrap());
+    let m = Marker { home: Home::team(&t.team_id), owner, id: id.to_string(), name: id.to_string(), base, nonce: format!("n-{id}"), own: None, browser: None };
     fs::write(dir.join(MARKER), serde_json::to_vec(&m).unwrap()).unwrap();
     let pid = stray_sleep();
     let host = crate::reset::this_host().unwrap();
@@ -687,9 +969,7 @@ async fn a_replaced_token_keeps_the_copy_until_the_new_invite_sends_it_back() {
     fs::create_dir_all(&store).unwrap();
     fs::write(store.join("000003.log"), b"worked on").unwrap();
 
-    let path = format!("/admin/members/{}/token", t.vera.id);
-    let (_, body) = t.admin().call(Method::POST, &path, None).await.unwrap();
-    let token = serde_json::from_slice::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string();
+    let token = t.reissue().await;
     t.closed(&id).await;
     assert!(!alive(pid));
     assert_eq!(outcomes(&id), [Outcome::Kept]);
@@ -741,7 +1021,8 @@ async fn delete_all_data_and_a_data_move_wait_for_an_open_team_profile_and_the_r
     // for a new invite too; none of it is in the backup.
     let kept = t.copy("p-kept");
     fs::create_dir_all(kept.join("udd")).unwrap();
-    let m = Marker { home: Home::team(&t.team_id), id: "p-kept".into(), name: String::new(), base: Some(0), nonce: String::new(), own: None, browser: None };
+    let owner = Some(team::session_owner(&t.team_id).unwrap());
+    let m = Marker { home: Home::team(&t.team_id), owner, id: "p-kept".into(), name: String::new(), base: Some(0), nonce: String::new(), own: None, browser: None };
     fs::write(kept.join(MARKER), serde_json::to_vec(&m).unwrap()).unwrap();
     super::super::forget_teams().unwrap();
     assert!(!crate::store::local_root().unwrap().join("teams.json").exists(), "the token went");

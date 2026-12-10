@@ -532,7 +532,7 @@ pub fn session_closed(id: &str, outcome: &Outcome, ran: bool) {
                 Err(e) => Err(e),
             }
         }
-        Outcome::Stale | Outcome::Discarded | Outcome::Kept => Ok(()),
+        Outcome::Stale | Outcome::Discarded | Outcome::Kept | Outcome::Unverified => Ok(()),
         Outcome::NotSaved(why) | Outcome::Unsent(why) => {
             eprintln!("[sync] {id}: session not sent ({why}); it goes at the next sync");
             book::change(|b| {
