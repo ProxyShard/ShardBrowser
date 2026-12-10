@@ -5,7 +5,7 @@ import { toast } from "../../../shared/model/toast";
 import { confirmModal } from "../../../shared/model/confirm";
 import { activeTeam, useAccess, useSpace } from "../../../entities/space";
 import { useTemplates } from "../../../entities/template";
-import { decide, teamCall, trashError, useTeamAdmin, type Target, type TeamTrashKind, type TeamTrashRow } from "../../../entities/team";
+import { decide, teamCall, trashError, useTeamAdmin, type Target, type TeamRestored, type TeamTrashKind, type TeamTrashRow } from "../../../entities/team";
 import { reloadFolders, useProfile, useProfileUi } from "../../../entities/profile";
 import { useBookmarks } from "../../../entities/bookmark";
 import { useExtensions } from "../../../entities/extension";
@@ -16,11 +16,12 @@ import { rawError } from "../../../shared/lib/errors";
 import { TEAM_REFUSALS } from "../../../shared/api/teamRefusals";
 
 type Status = "idle" | "loading" | "ready" | "error";
+type Scope = { teamId: string; member: string; view: string };
 
 /// The team's trash on its server (30 days), as this launcher's token may see it:
 /// the admin sees all of it, a member what they may See where it was deleted from.
 export const useTeamTrash = create<{
-  teamId: string | null;
+  view: string | null;
   status: Status;
   error: string | null;
   rows: TeamTrashRow[];
@@ -29,7 +30,7 @@ export const useTeamTrash = create<{
   search: string;
   setSearch: (q: string) => void;
 }>((set) => ({
-  teamId: null,
+  view: null,
   status: "idle",
   error: null,
   rows: [],
@@ -39,6 +40,16 @@ export const useTeamTrash = create<{
 }));
 
 const team = () => activeTeam(useSpace.getState().state);
+
+function currentScope(): Scope | undefined {
+  const state = useSpace.getState().state;
+  const now = activeTeam(state);
+  if (!now || now.revoked || now.needs_invite) return;
+  const member = JSON.stringify([now.id, now.server, now.admin, now.member_id]);
+  return { teamId: now.id, member, view: JSON.stringify([member, state?.epoch]) };
+}
+
+const inView = (scope: Scope) => currentScope()?.view === scope.view;
 
 /** Whether the Trash item shows in a team: always for its admin, for a member once they see rows. */
 export const useTeamTrashShown = (): boolean => {
@@ -50,22 +61,25 @@ export const useTeamTrashShown = (): boolean => {
 /** Rows a restore or a purge is taking out right now: a read meanwhile leaves them out. */
 const leaving = new Set<string>();
 const keyOf = (r: Pick<TeamTrashRow, "kind" | "id">) => `${r.kind}:${r.id}`;
+const sameRow = (a: TeamTrashRow, b: TeamTrashRow) => keyOf(a) === keyOf(b) && a.revision === b.revision;
+const pendingKey = (scope: Scope, r: TeamTrashRow) => JSON.stringify([scope.member, keyOf(r), r.revision]);
 let seq = 0;
 
 /** Reads the trash of the team in use; outside a team it empties. */
 export async function loadTeamTrash(): Promise<void> {
-  const now = team();
+  const scope = currentScope();
   const mine = ++seq;
-  if (!now) { useTeamTrash.setState({ teamId: null, status: "idle", error: null, rows: [], seen: false }); return; }
-  const fresh = useTeamTrash.getState().teamId !== now.id;
-  if (fresh) useTeamTrash.setState({ teamId: now.id, status: "loading", error: null, rows: [], seen: false, search: "" });
+  if (!scope) { useTeamTrash.setState({ view: null, status: "idle", error: null, rows: [], seen: false }); return; }
+  if (useTeamTrash.getState().view !== scope.view) {
+    useTeamTrash.setState({ view: scope.view, status: "loading", error: null, rows: [], seen: false, search: "" });
+  }
   try {
-    const read = await teamCall("team_trash_list", { teamId: now.id });
-    if (mine !== seq) return;
-    const rows = read.filter((r) => !leaving.has(keyOf(r)));
+    const read = await teamCall("team_trash_list", { teamId: scope.teamId });
+    if (mine !== seq || !inView(scope)) return;
+    const rows = read.filter((r) => !leaving.has(pendingKey(scope, r)));
     useTeamTrash.setState((s) => ({ rows, status: "ready", error: null, seen: s.seen || rows.length > 0 }));
   } catch (e) {
-    if (mine === seq) useTeamTrash.setState({ status: "error", error: String(e) });
+    if (mine === seq && inView(scope)) useTeamTrash.setState({ status: "error", error: String(e) });
   }
 }
 
@@ -91,18 +105,36 @@ export function deletedByName(row: TeamTrashRow): string {
   return named ?? t("team.trashByMember");
 }
 
-const take = (row: TeamTrashRow) => {
-  leaving.add(keyOf(row));
-  const at = useTeamTrash.getState().rows.findIndex((r) => keyOf(r) === keyOf(row));
+function actionScope(row: TeamTrashRow, view: string | null): Scope | undefined {
+  const scope = currentScope();
+  const state = useTeamTrash.getState();
+  if (scope && scope.view === view && state.view === view && state.rows.some((r) => sameRow(r, row))) return scope;
+}
+
+const take = (scope: Scope, row: TeamTrashRow) => {
+  const state = useTeamTrash.getState();
+  const key = pendingKey(scope, row);
+  const at = state.rows.findIndex((r) => sameRow(r, row));
+  if (state.view !== scope.view || at < 0 || leaving.has(key)) return;
+  leaving.add(key);
   useTeamTrash.setState((s) => ({ rows: s.rows.filter((r) => keyOf(r) !== keyOf(row)) }));
-  return (e: unknown) => {
-    // The server has no such row (purged meanwhile, by the sweep or elsewhere): it stays out, and the list is read again.
-    if (rawError(e)?.trim() === TEAM_REFUSALS.trashGone) { void loadTeamTrash(); return; }
-    // Failed: back in its place, unless a read put it back already.
-    if (useTeamTrash.getState().rows.some((r) => keyOf(r) === keyOf(row))) return;
-    const rows = [...useTeamTrash.getState().rows];
-    rows.splice(Math.max(0, at), 0, row);
-    useTeamTrash.setState({ rows });
+  const removed = state.rows[at];
+  return (failure?: { error: unknown }): boolean => {
+    leaving.delete(key);
+    if (!inView(scope)) {
+      // Coming back is a new view. Read it afresh if it was hiding this pending action.
+      if (currentScope()?.member === scope.member) void loadTeamTrash();
+      return false;
+    }
+    if (!failure || rawError(failure.error)?.trim() === TEAM_REFUSALS.trashGone) {
+      // A read started before the mutation could still have the row.
+      void loadTeamTrash();
+    } else if (!useTeamTrash.getState().rows.some((r) => keyOf(r) === keyOf(row))) {
+      const rows = [...useTeamTrash.getState().rows];
+      rows.splice(at, 0, removed);
+      useTeamTrash.setState({ rows });
+    }
+    return true;
   };
 };
 
@@ -118,46 +150,50 @@ const RELOAD: Record<TeamTrashKind, () => unknown> = {
 };
 
 /** Back where it was; a profile with its cookies and session. */
-export async function restoreTeamTrash(row: TeamTrashRow): Promise<void> {
-  const now = team();
-  if (!now) return;
-  const putBack = take(row);
+export async function restoreTeamTrash(row: TeamTrashRow, view: string | null): Promise<void> {
+  const scope = actionScope(row, view);
+  if (!scope) return;
+  const settled = take(scope, row);
+  if (!settled) return;
+  let back: TeamRestored;
   try {
-    const back = await teamCall("team_trash_restore", { teamId: now.id, id: row.id, kind: row.kind });
-    leaving.delete(keyOf(row));
-    void RELOAD[row.kind]();
-    const show = back.kind === "profile"
-      ? { label: t("toast.showInList"), run: () => { void useProfile.getState().reload().then(() => useProfileUi.getState().showInList(back.id)); } }
-      : undefined;
-    toast.ok(t("team.trashRestored", { name: back.name }), show ? { action: show } : undefined);
+    back = await teamCall("team_trash_restore", { teamId: scope.teamId, id: row.id, kind: row.kind });
   } catch (e) {
-    leaving.delete(keyOf(row));
-    putBack(e);
-    toast.fail({ title: t("useTrash.restoreFailed", { name: row.name }), detail: trashError(e), subject: row.name });
+    if (settled({ error: e })) toast.fail({ title: t("useTrash.restoreFailed", { name: row.name }), detail: trashError(e), subject: row.name });
+    return;
   }
+  if (!settled()) return;
+  void RELOAD[row.kind]();
+  const show = back.kind === "profile"
+    ? { label: t("toast.showInList"), run: () => {
+        if (inView(scope)) void useProfile.getState().reload().then(() => {
+          if (inView(scope)) useProfileUi.getState().showInList(back.id);
+        });
+      } }
+    : undefined;
+  toast.ok(t("team.trashRestored", { name: back.name }), show ? { action: show } : undefined);
 }
 
 /** Gone for good, after a question; a profile's session with it. */
-export async function purgeTeamTrash(row: TeamTrashRow): Promise<void> {
-  const now = team();
-  if (!now) return;
+export async function purgeTeamTrash(row: TeamTrashRow, view: string | null): Promise<void> {
+  const scope = actionScope(row, view);
+  if (!scope) return;
   const ok = await confirmModal({
     title: t("useTrash.purgeTitle", { name: row.name }),
     message: t("team.trashPurgeConfirmBody"),
     confirmLabel: t("useTrash.purgeConfirm"),
     danger: true,
   });
-  if (ok !== true) return;
-  const putBack = take(row);
+  if (ok !== true || !inView(scope)) return;
+  const settled = take(scope, row);
+  if (!settled) return;
   try {
-    await teamCall("team_trash_purge", { teamId: now.id, id: row.id, kind: row.kind });
-    leaving.delete(keyOf(row));
-    toast.ok(t("team.trashPurged", { name: row.name }));
+    await teamCall("team_trash_purge", { teamId: scope.teamId, id: row.id, kind: row.kind });
   } catch (e) {
-    leaving.delete(keyOf(row));
-    putBack(e);
-    toast.fail({ title: t("useTrash.purgeFailed", { name: row.name }), detail: trashError(e), subject: row.name });
+    if (settled({ error: e })) toast.fail({ title: t("useTrash.purgeFailed", { name: row.name }), detail: trashError(e), subject: row.name });
+    return;
   }
+  if (settled()) toast.ok(t("team.trashPurged", { name: row.name }));
 }
 
 let wired = false;
@@ -165,7 +201,7 @@ let wired = false;
 export function wireTeamTrash(): void {
   if (wired) return;
   wired = true;
-  const key = () => team()?.id ?? "";
+  const key = () => currentScope()?.view ?? "";
   let last = key();
   void loadTeamTrash();
   useSpace.subscribe((s, prev) => {
