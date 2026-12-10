@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openApp, waitForIdle } from "./support/app";
+import { openApp, reloadApp } from "./support/app";
 import { openSearch } from "./support/search";
 
 const row = (page: Page, name: string) => page.locator("[role='row'][data-profile-id]", { hasText: name });
@@ -99,7 +99,7 @@ test("right-click and the More button open the same menu", async ({ page }) => {
   // decoration, declared by aria-keyshortcuts instead (UI-29). The words are
   // the registry's (E3).
   const names = [
-    "Start", "Open in Peek", "Edit", "Rename", "Clone", "Pin", "Move to folder", "Remove from folder", "Edit tags", "Change proxy",
+    "Start", "Open in Peek", "Edit", "Rename", "Clone", "Save as template", "Pin", "Move to folder", "Remove from folder", "Edit tags", "Change proxy",
     "Copy ID", "Export cookies", "Import cookies", "Move to Trash",
   ];
   const items = page.getByRole("menuitem");
@@ -176,10 +176,8 @@ test("the name order reads numbers as numbers", async ({ page }) => {
     m.state.profiles["aed41005"].name = "Shop 2";
     m.save();
   });
-  await page.reload();
-  await waitForIdle(page);
-  const order = await names(page);
-  expect(order.indexOf("Shop 2")).toBeGreaterThanOrEqual(0);
-  expect(order.indexOf("Shop 2")).toBeLessThan(order.indexOf("Shop 10"));
+  await reloadApp(page);
+  const shops = page.locator("[role='row'][data-profile-id] [data-cell='name']").filter({ hasText: /^Shop (2|10)$/ });
+  await expect(shops).toHaveText(["Shop 2", "Shop 10"]);
 });
 
