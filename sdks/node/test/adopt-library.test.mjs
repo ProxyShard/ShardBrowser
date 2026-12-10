@@ -131,3 +131,38 @@ test("a Linux profile moves from Vulkan to GLX, and Cedar to the RX 6800", () =>
   adoptLibraryFields(win, d);
   assert.equal(win.webgl.renderer, vk);
 });
+
+// #229: Chrome 158 reports subgroup-size-control and texture-compression-unaligned on Windows 11.
+test("the same GPU gains the WebGPU features its template gained, Windows 11's only on 11", () => {
+  writeFileSync(join(lib, "win-iris-xe.json"), JSON.stringify({ webgpu: { vendor: "intel", architecture: "gen-12lp",
+    features: ["shader-f16", "subgroups", "texture-component-swizzle", "texture-compression-unaligned", "subgroup-size-control"] } }));
+  const win = (version, features) => {
+    const w = { vendor: "intel", architecture: "gen-12lp" };
+    if (features !== undefined) w.features = features;
+    return { _meta: { gpu_preset_id: "win-iris-xe" }, navigator: { platform: "Windows", platform_version: version },
+             client_hints: { platform_version: version }, webgpu: w };
+  };
+  // Added at the end, in the template's order; what only the profile has stays.
+  const eleven = win("19.0.0", ["subgroups", "shader-f16", "clip-distances"]);
+  adoptLibraryFields(eleven, lib);
+  adoptLibraryFields(eleven, lib);
+  assert.deepEqual(eleven.webgpu.features, ["subgroups", "shader-f16", "clip-distances",
+    "texture-component-swizzle", "texture-compression-unaligned", "subgroup-size-control"]);
+  // Chrome on Windows 10 reports neither: the rest still comes.
+  const ten = win("10.0.0", ["subgroups", "shader-f16"]);
+  adoptLibraryFields(ten, lib);
+  assert.deepEqual(ten.webgpu.features, ["subgroups", "shader-f16", "texture-component-swizzle"]);
+  const bare = win("10.0.0", undefined);
+  adoptLibraryFields(bare, lib);
+  assert.deepEqual(bare.webgpu.features, ["shader-f16", "subgroups", "texture-component-swizzle"]);
+  // Another GPU, a host-own list and an operator's own capture stay as they are.
+  const other = win("19.0.0", ["subgroups"]);
+  other.webgpu.architecture = "xe-lpg";
+  const own = win("19.0.0", ["subgroups"]);
+  own._meta.gpu_preset_id = "my capture";
+  for (const keep of [other, win("19.0.0", []), own]) {
+    const before = JSON.stringify(keep);
+    adoptLibraryFields(keep, lib);
+    assert.equal(JSON.stringify(keep), before);
+  }
+});

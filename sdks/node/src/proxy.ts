@@ -118,8 +118,8 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
 
 /** Which families the proxy carries UDP to (#179): SOCKS5 by UDP_ASSOCIATE,
  *  HTTP by bound UDP, HTTPS by bound UDP inside TLS (`probeTls`). `both = false`
- *  stops at IPv4, which alone decides the launch; through SOCKS5, IPv6 still
- *  counts if it came first. */
+ *  stops at IPv4, which alone decides the launch; through SOCKS5, IPv6 is still
+ *  asked when IPv4 stayed silent, and never before IPv4 is decided (#226). */
 export async function probeUdpReach(p: ParsedProxy, timeoutMs = 6000, both = true): Promise<UdpReach> {
   if (p.scheme === "http") return probeBind(p, bindAsks(STUN_TARGETS[0], STUN_TARGETS_V6[0], both), timeoutMs);
   if (p.scheme === "https") {
@@ -292,66 +292,78 @@ function stunWrap(ip: string, port: number, txn: Buffer): Buffer {
   ]);
 }
 
-/** The txn-id of a relayed STUN Binding Success Response, else null. */
-function stunSuccessTxn(msg: Buffer): Buffer | null {
-  if (msg.length < 4 || msg[0] !== 0 || msg[1] !== 0 || msg[2] !== 0) return null;
-  const atyp = msg[3];
-  const offset = atyp === 0x01 ? 10 : atyp === 0x04 ? 22 : atyp === 0x03 && msg.length > 4 ? 7 + msg[4] : -1;
-  if (offset < 0 || msg.length < offset + 20) return null;
-  const stun = msg.subarray(offset);
-  if (stun[0] !== 0x01 || stun[1] !== 0x01 || !stun.subarray(4, 8).equals(STUN_MAGIC)) return null;
-  return stun.subarray(8, 20);
+/** The txn-ids (hex) of every STUN Binding Success anywhere in a relayed datagram: the cookie and
+ *  our random txn-id decide, not the wrapper, which some relays fill in their own way (RSV, FRAG,
+ *  ATYP or none; #226). */
+export function stunSuccessTxns(msg: Buffer): string[] {
+  const out: string[] = [];
+  for (let i = 0; i + 20 <= msg.length; i++) {
+    if (msg[i] === 0x01 && msg[i + 1] === 0x01 && msg.subarray(i + 4, i + 8).equals(STUN_MAGIC)) {
+      out.push(msg.subarray(i + 8, i + 20).toString("hex"));
+    }
+  }
+  return out;
 }
 
-/** One wrapped STUN request per family, IPv4 first; a family that stays
- *  silent moves on to its next server. Resolves each family's RTT. */
-function stunThroughRelay(
+/** STUN through the relay one family at a time, IPv4 first: a relay that drops the whole
+ *  association over an IPv6 datagram lost the IPv4 answer too when both went out together (#226).
+ *  Each family asks its first server, its next one halfway through its window; an answer counts
+ *  whenever it comes. IPv6 is asked when `both`, or when IPv4 stayed silent (#179). */
+export function stunThroughRelay(
   relayHost: string, relayPort: number, timeoutMs: number, both: boolean, started: number,
+  targets: { v4: ReadonlyArray<readonly [string, number]>; v6: ReadonlyArray<readonly [string, number]> }
+    = { v4: STUN_TARGETS, v6: STUN_TARGETS_V6 },
 ): Promise<{ v4: number | null; v6: number | null }> {
   return new Promise((resolve) => {
     const udp = createSocket(isIPv6(relayHost) ? "udp6" : "udp4");
-    const queues = { v4: [...STUN_TARGETS], v6: [...STUN_TARGETS_V6] };
-    const step = timeoutMs / Math.max(STUN_TARGETS.length, STUN_TARGETS_V6.length);
+    const setup = Date.now() - started;
+    const deadline = Date.now() + timeoutMs;
     const got: { v4: number | null; v6: number | null } = { v4: null, v6: null };
-    const asked = new Map<string, "v4" | "v6">();
-    let roundTimer: NodeJS.Timeout | undefined;
-    let graceTimer: NodeJS.Timeout | undefined;
+    const asked = new Map<string, { fam: "v4" | "v6"; sent: number }>();
+    let phase: "v4" | "v6" = "v4";
+    let timers: NodeJS.Timeout[] = [];
     let finished = false;
-    const done = () => (both ? got.v4 !== null && got.v6 !== null : got.v4 !== null);
     const finish = () => {
       if (finished) return;
       finished = true;
-      clearTimeout(roundTimer);
-      clearTimeout(graceTimer);
+      timers.forEach(clearTimeout);
       clearTimeout(overall);
       try { udp.close(); } catch { /* ignore */ }
       resolve(got);
     };
     const overall = setTimeout(finish, timeoutMs);
-    const round = () => {
-      let sent = false;
-      for (const fam of ["v4", "v6"] as const) {
-        if (got[fam] !== null) continue;
-        const next = queues[fam].shift();
-        if (!next) continue;
-        const txn = randomBytes(12);
-        asked.set(txn.toString("hex"), fam);
-        udp.send(stunWrap(next[0], next[1], txn), relayPort, relayHost, () => { /* a lost send is a silent family */ });
-        sent = true;
-      }
-      if (!sent) return finish();
-      roundTimer = setTimeout(round, step);
+    const ask = (fam: "v4" | "v6", [ip, port]: readonly [string, number]) => {
+      const txn = randomBytes(12);
+      asked.set(txn.toString("hex"), { fam, sent: Date.now() });
+      udp.send(stunWrap(ip, port, txn), relayPort, relayHost, () => { /* a lost send is a silent family */ });
+    };
+    const run = (fam: "v4" | "v6", windowMs: number) => {
+      timers.forEach(clearTimeout);
+      phase = fam;
+      const servers = targets[fam];
+      if (!servers.length || windowMs <= 0) return next();
+      ask(fam, servers[0]);
+      timers = [
+        setTimeout(() => { if (got[fam] === null) servers.slice(1).forEach((s) => ask(fam, s)); }, windowMs / 2),
+        setTimeout(next, windowMs),
+      ];
+    };
+    // IPv4 decided: IPv6 next, or done.
+    const next = () => {
+      if (phase === "v6" || (got.v4 !== null && !both)) return finish();
+      const left = deadline - Date.now();
+      const rtt = got.v4 === null ? null : got.v4 - setup;
+      run("v6", rtt === null ? left : Math.min(left, Math.max(1000, Math.min(2 * rtt, timeoutMs / 2))));
     };
     udp.on("error", finish);
     udp.on("message", (msg) => {
-      const txn = stunSuccessTxn(msg);
-      const fam = txn ? asked.get(txn.toString("hex")) : undefined;
-      if (!fam || got[fam] !== null) return;
-      got[fam] = Date.now() - started;
-      if (done()) return finish();
-      // The other family gets one second more.
-      graceTimer ??= setTimeout(finish, 1000);
+      for (const txn of stunSuccessTxns(msg)) {
+        const a = asked.get(txn);
+        if (!a || got[a.fam] !== null) continue;
+        got[a.fam] = setup + (Date.now() - a.sent);
+        if (a.fam === phase || (got.v4 !== null && !both)) next();
+      }
     });
-    round();
+    run("v4", timeoutMs / 2);
   });
 }

@@ -3,6 +3,259 @@
   "repoUrl": "https://github.com/ProxyShard/ShardBrowser",
   "releases": [
     {
+      "version": "2.1.9",
+      "date": "2026-12-10",
+      "entries": [
+        {
+          "id": "chrome-159",
+          "title": "Chrome 159",
+          "lead": "The browser is now based on Chrome 159.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Profiles report Chrome 159, and the browser includes Google’s latest security fixes. Android profiles keep reporting Chrome 158 until Google releases 159 for Android. Existing profiles open with their cookies, passwords and settings as they were. Profile templates were updated for Chrome 159."
+            }
+          ]
+        },
+        {
+          "id": "macos-version",
+          "title": "macOS version",
+          "lead": "On a Mac, a profile no longer reports an older macOS than the computer runs.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A profile claiming an older macOS than the one installed could be recognized as a fake device. Such profiles now report the computer’s own macOS version, and a profile claiming a newer one keeps it. This applies to existing profiles too. Profiles of other systems are not affected."
+            }
+          ]
+        },
+        {
+          "id": "time-zone-after-sleep",
+          "title": "Time zone after sleep",
+          "lead": "Pages could see the computer’s time zone after it woke from sleep.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "When the computer woke from sleep or its clock was synced, open pages, their workers and new tabs switched to the computer’s time zone. They now keep the profile’s time zone."
+            }
+          ]
+        },
+        {
+          "id": "site-storage-space",
+          "title": "Site storage space",
+          "lead": "The free space a site sees now changes as the site saves data.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "After a site saved data, the space the profile reported to it stayed the same, while other parts of the browser showed it growing. Both now follow the saved data, as in Chrome."
+            }
+          ]
+        },
+        {
+          "id": "webrtc-local-addresses",
+          "title": "WebRTC and local addresses",
+          "lead": "WebRTC connections to local addresses now take as long as in Chrome.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "When a page asked WebRTC to reach servers on the local network or on this computer, the browser gave up at once, which Chrome never does. It now waits as long as Chrome. As before, nothing is sent to those addresses."
+            }
+          ]
+        },
+        {
+          "id": "chromium-brand",
+          "title": "Chromium brand",
+          "lead": "A profile with the Chromium brand listed it twice.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Profiles set to the Chromium brand reported “Chromium” twice in the list of browser brands. They now report it once, as Chromium does."
+            }
+          ]
+        },
+        {
+          "id": "voices-timing",
+          "title": "Voices on a page",
+          "lead": "On Mac profiles, the computer’s voices now appear at the same moment across a page.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Different frames of one page could see the computer’s voices appear at different times. They now appear together, about a second after the first request, as in Chrome."
+            }
+          ]
+        },
+        {
+          "id": "windows-voices-languages",
+          "title": "Windows voices",
+          "lead": "Windows profiles now have voices in every language Windows has them for.",
+          "tag": "new",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Profiles in Arabic, Catalan, Czech, Malay, Norwegian and Tamil had no voices of their own language, and profiles for Taiwan and Hong Kong got the voices of mainland China. They now get the voices Windows has for them. A language Windows has no voices for, such as Ukrainian, still has none, as on a real Windows."
+            }
+          ]
+        },
+        {
+          "id": "android-voices",
+          "title": "Android voices",
+          "lead": "Android profiles now list the voices of a current Android phone.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The voice list of Android profiles came from an older version of Google’s speech engine, with Afrikaans as the default voice. It now matches a phone with today’s engine: 89 voices, adding Indian languages, Welsh, Javanese, Khmer, Nepali, Sinhala and others, with Assamese as the default. The names follow the phone’s language, as before."
+            }
+          ]
+        },
+        {
+          "id": "font-noise-windows",
+          "title": "Font noise on Windows",
+          "lead": "Font noise no longer hides fonts that every copy of the claimed Windows has.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "With font noise on, a Windows profile could lose a font Windows always has, such as Segoe Fluent Icons on Windows 11. Font noise now leaves those fonts in place and varies only the rest."
+            }
+          ]
+        },
+        {
+          "id": "webgpu-features",
+          "title": "WebGPU features",
+          "lead": "WebGPU features now match the profile’s graphics card and Windows version.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Some profiles hid a WebGPU feature their graphics card has, and Windows 10 profiles showed three features only Windows 11 has. Profiles now show what their card and Windows version have. Templates got the features Chrome 158 added, and existing profiles with the same card take them when the launcher updates. The SDKs do the same."
+            }
+          ]
+        },
+        {
+          "id": "windows-taskbar",
+          "title": "Windows taskbar",
+          "lead": "Some Windows templates had no room for the taskbar.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "On these templates the usable screen was as tall as the whole screen, which a Windows desktop never is. New profiles made from them leave room for the taskbar."
+            }
+          ]
+        },
+        {
+          "id": "mac-menu-bar",
+          "title": "Mac menu bar",
+          "lead": "Mac profiles now report the menu bar height of macOS 26.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Mac profiles reported a menu bar a few pixels taller than macOS 26 has. The browser now reports the real height, for new and existing profiles."
+            }
+          ]
+        },
+        {
+          "id": "refresh-rate-120",
+          "title": "120 Hz screens",
+          "lead": "MacBook Pro 14 and 16 profiles now run at 120 Hz, like their screens.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "These profiles drew at 60 frames per second, while a real MacBook Pro 14 or 16 draws at 120. This applies to existing profiles too."
+            }
+          ]
+        },
+        {
+          "id": "built-in-ai-hardware",
+          "title": "Built-in AI",
+          "lead": "Built-in AI now follows the profile’s graphics card and memory.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Whether a page could use Chrome’s built-in AI depended on this computer, not on the profile. It now follows the computer the profile claims, and the first check takes about as long as in Chrome. Nothing is downloaded."
+            }
+          ]
+        },
+        {
+          "id": "another-system",
+          "title": "Profiles of another system",
+          "lead": "Profiles of another system now follow that system in more places.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A Windows profile on a Mac or Linux read file paths such as C:/ the Mac way and used the Mac’s system colors, and the other way round. Both now follow the system the profile claims. Trial features that sites can switch on only for some systems follow it too, so an Android profile no longer gets desktop-only ones."
+            }
+          ]
+        },
+        {
+          "id": "video-encoding-check",
+          "title": "Video encoding check",
+          "lead": "Checking for hardware video encoding now takes a moment, as in Chrome.",
+          "tag": "fix",
+          "scope": "browser",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "From the second check on, the browser answered whether hardware video encoding works at once, while Chrome always takes a moment. It now does the same."
+            }
+          ]
+        },
+        {
+          "id": "proxy-udp-test",
+          "title": "Proxy UDP test",
+          "lead": "The proxy test now finds UDP on more proxies.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Some proxies that carry UDP were shown without it, because the check gave up too early. It now waits for a proper reply, tries IPv6 only after IPv4 and is not stopped by a network error message. The SDKs do the same."
+            }
+          ]
+        },
+        {
+          "id": "automation-fast-failures",
+          "title": "Automation loops",
+          "lead": "A project that keeps failing at once now pauses even with quick steps in between.",
+          "tag": "fix",
+          "scope": "launcher",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "A loop of steps that fail instantly is slowed down so it does not run flat out. Quick steps that worked used to reset that count, so such a loop could still spin. Now only a step that takes real time resets it."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "version": "2.1.8",
       "date": "2026-12-05",
       "entries": [

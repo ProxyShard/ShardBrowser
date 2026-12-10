@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s sdks/python/tests (or pytest)."""
 import importlib.util
+import json
 import sys
 import types
 import unittest
@@ -77,6 +78,38 @@ class PlatformVersionTest(unittest.TestCase):
             rz.randomize_platform_version(cfg)
             self.assertGreaterEqual(int(pv(cfg)[0].split(".")[0]), 26, pv(cfg))
             self.assertFalse(rz.settle_platform_version(cfg))
+
+
+ALL = ["subgroups", "subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max", "shader-f16"]
+
+
+def with_features(version, platform="Windows", features=None):
+    cfg = profile(platform, version, "ANGLE (NVIDIA)")
+    cfg["webgpu"] = {"features": list(ALL if features is None else features)}
+    return cfg
+
+
+class Windows11WebGpuFeaturesTest(unittest.TestCase):
+    """#229: Chrome on Windows 10 reports none of the features its D3D12 runtime lacks."""
+
+    def test_windows_10_reports_none_of_the_windows_11_webgpu_features(self):
+        ten = with_features("10.0.0")
+        self.assertTrue(rz.drop_windows11_webgpu_features(ten))
+        self.assertEqual(ten["webgpu"]["features"], ["subgroups", "shader-f16"])
+        self.assertFalse(rz.drop_windows11_webgpu_features(ten), "once")
+        # Windows 11, an unreadable version (the engine's 11), another OS and a host-own list stay.
+        for keep in (with_features("19.0.0"), with_features("15.0.0"), with_features(""),
+                     with_features("10.0.0", "macOS"), with_features("10.0.0", features=[])):
+            before = json.dumps(keep)
+            self.assertFalse(rz.drop_windows11_webgpu_features(keep))
+            self.assertEqual(json.dumps(keep), before)
+
+    def test_a_new_windows_version_takes_the_features_that_go_with_it(self):
+        for _ in range(200):
+            cfg = with_features("19.0.0")
+            rz.randomize_platform_version(cfg)
+            want = 2 if rz.claims_windows10(cfg) else 5
+            self.assertEqual(len(cfg["webgpu"]["features"]), want, pv(cfg))
 
 
 if __name__ == "__main__":

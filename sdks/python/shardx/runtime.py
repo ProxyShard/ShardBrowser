@@ -27,9 +27,9 @@ from typing import Callable, Optional
 import httpx
 
 PUB_BASE = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev"
-CHROMIUM_VERSION = "158.0.8127.88"
+CHROMIUM_VERSION = "159.0.8154.58"
 # This SDK's own version, compared against the manifest's `min_sdk_version`.
-SDK_VERSION = "2.1.8"
+SDK_VERSION = "2.1.9"
 # Version manifest (GitHub raw) — one tiny GET tells us every archive's current
 # etag, so we never poll R2/S3 (no per-archive HEAD). Updated archives are then
 # pulled from PUB_BASE only when their etag changed.
@@ -184,7 +184,8 @@ def apply_chrome_brand(config: dict) -> None:
 def adopt_library_fields(config: dict, fingerprints_dir: Path) -> None:
     """Copy into a saved profile what its library template gained after it was
     frozen: fonts, fonts_local and webgpu.features where the profile has none,
-    and the adapter's subgroup sizes for the same claimed GPU (the template's win). The template is
+    the WebGPU features the template gained and the adapter's subgroup sizes
+    for the same claimed GPU (the template's win). The template is
     found by `_meta.gpu_preset_id`, else by `name`; a profile with no template
     is left as it is. Mutates `config` in place. SDK equivalent of the
     launcher's `adopt_value`."""
@@ -215,14 +216,47 @@ def adopt_library_fields(config: dict, fingerprints_dir: Path) -> None:
     if not isinstance(w, dict) or not isinstance(sw, dict):
         return
     if "features" not in w and "features" in sw:
-        w["features"] = sw["features"]
+        f = sw["features"]
+        win10 = _claims_windows10(config)
+        w["features"] = [x for x in f if not (win10 and x in _WINDOWS11_WEBGPU_FEATURES)] if isinstance(f, list) else f
+    same_gpu = all(k in w and w[k] == sw.get(k) for k in ("vendor", "architecture"))
+    if same_gpu:
+        _adopt_webgpu_features(config, w, sw)
     # The template's subgroup sizes win for the same claimed GPU, over a stored None or a
     # pre-157 capture (D3D12 max was 128 then); a None in the template changes nothing.
-    same_gpu = all(k in w and w[k] == sw.get(k) for k in ("vendor", "architecture"))
     for k in ("subgroupMinSize", "subgroupMaxSize"):
         v = sw.get(k)
         if same_gpu and isinstance(v, int) and not isinstance(v, bool):
             w[k] = v
+
+
+# Same as randomize.WINDOWS11_WEBGPU_FEATURES: Chrome on Windows 10 reports none
+# of these (#229). Kept here too because this module loads on its own.
+_WINDOWS11_WEBGPU_FEATURES = ("subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max")
+
+
+def _claims_windows10(config: dict) -> bool:
+    """Same as randomize.claims_windows10: a Windows version that reads as 10;
+    an unreadable one counts as 11, as in the engine."""
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    ch = config.get("client_hints") if isinstance(config.get("client_hints"), dict) else {}
+    v = next((x for x in (ch.get("platform_version"), nav.get("platform_version")) if isinstance(x, str) and x), "")
+    head = v.split(".")[0]
+    return nav.get("platform") == "Windows" and bool(re.fullmatch(r"\d+", head, re.ASCII)) and int(head) < 13
+
+
+def _adopt_webgpu_features(config: dict, w: dict, sw: dict) -> None:
+    """WebGPU features the template gained for the same GPU (#229: Chrome 158
+    reports subgroup-size-control and texture-compression-unaligned): added at
+    the end, never removed; a Windows 10 claim does not take Windows 11's. An
+    empty list means "the host's own" and stays."""
+    have, want = w.get("features"), sw.get("features")
+    if not isinstance(have, list) or not have or not isinstance(want, list):
+        return
+    win10 = _claims_windows10(config)
+    for f in want:
+        if isinstance(f, str) and f not in have and not (win10 and f in _WINDOWS11_WEBGPU_FEATURES):
+            have.append(f)
 
 
 def _is_desktop_battery(b) -> bool:

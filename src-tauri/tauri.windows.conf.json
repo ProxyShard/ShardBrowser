@@ -12,5 +12,12 @@
         "decorations": false
       }
     ]
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "./installer-hooks.nsh"
+      }
+    }
   }
 }

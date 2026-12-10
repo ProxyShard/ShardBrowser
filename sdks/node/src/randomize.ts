@@ -112,9 +112,46 @@ function majorOf(version: string): number | null {
   return /^\d+$/.test(head) ? Number(head) : null;
 }
 
+/** WebGPU features Chrome on Windows 10 never reports: its in-box D3D12 has no SM 6.6 and no OPTIONS8 (#229). */
+export const WINDOWS11_WEBGPU_FEATURES: readonly string[] = [
+  "subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max",
+];
+
+/** The version the engine reads: client_hints over navigator, the first non-empty. */
+function currentVersion(cfg: Record<string, unknown>): string {
+  const obj = (k: string) => {
+    const v = cfg[k];
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+  };
+  return [obj("client_hints")?.["platform_version"], obj("navigator")?.["platform_version"]]
+    .find((v): v is string => typeof v === "string" && v !== "") ?? "";
+}
+
+/** A Windows profile whose version reads as 10; an unreadable one counts as 11, as in the engine. */
+export function claimsWindows10(cfg: Record<string, unknown>): boolean {
+  const major = majorOf(currentVersion(cfg));
+  return platformOf(cfg) === "Windows" && major !== null && major < 13;
+}
+
+/**
+ * Mutates in-place: a Windows 10 profile's `webgpu.features` loses
+ * `WINDOWS11_WEBGPU_FEATURES`. Returns whether anything changed. SDK
+ * equivalent of the launcher's function of the same name.
+ */
+export function dropWindows11WebGpuFeatures(cfg: Record<string, unknown>): boolean {
+  const w = cfg["webgpu"] as Record<string, unknown> | undefined;
+  const list = w?.["features"];
+  if (!claimsWindows10(cfg) || !Array.isArray(list)) return false;
+  const kept = list.filter((f) => !(typeof f === "string" && WINDOWS11_WEBGPU_FEATURES.includes(f)));
+  if (kept.length === list.length) return false;
+  list.splice(0, list.length, ...kept);
+  return true;
+}
+
 /**
  * Mutates in-place: pick fresh `navigator.platform_version` (+ mirror to client_hints).
- * A Mac gets only versions its claimed chip can run.
+ * A Mac gets only versions its claimed chip can run; a Windows 10 pick also loses
+ * the WebGPU features only Windows 11 reports.
  */
 export function randomizePlatformVersion(cfg: Record<string, unknown>): void {
   const plat = platformOf(cfg);
@@ -129,6 +166,7 @@ export function randomizePlatformVersion(cfg: Record<string, unknown>): void {
   nav["platform_version"] = v;
   const ch = cfg["client_hints"] as Record<string, unknown> | undefined;
   if (ch && typeof ch === "object") ch["platform_version"] = v;
+  dropWindows11WebGpuFeatures(cfg);
 }
 
 function settledWindows(version: string): string {

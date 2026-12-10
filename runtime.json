@@ -1,25 +1,25 @@
 {
   "archives": {
-    "ShardX-Fingerprints.zip": "0c0a13d8962a648c1b8c3ffc633e14bb",
-    "ShardX-Linux.zip": "807f52608a4fc4ecf2c25b0955c40e43-26",
-    "ShardX-Mac-arm64.zip": "ed894cf94bdfea5d08d95c3a9947edba-20",
+    "ShardX-Fingerprints.zip": "a5a9e0af99109f7004ef2449dba44f03",
+    "ShardX-Linux.zip": "3ae62ca3d812778ce2db636f253c8347-26",
+    "ShardX-Mac-arm64.zip": "e492c48771944145ad08af6f829e7295-20",
     "ShardX-Widevine-Linux.zip": "9b7d2697bc8ede2bd9fe72ccaaa2f15f-3",
     "ShardX-Widevine-Mac-arm64.zip": "c54f3fb0b47c47d8f4663ddd3b1f2cf4",
     "ShardX-Widevine-Win.zip": "8852779330edb7ac2096e0d21dc3afb5",
-    "ShardX-Windows.zip": "6e314f6131ba1bff8beba9369a607ff0-25"
+    "ShardX-Windows.zip": "c69d04a326f24a5786b743c6eeb11e90-25"
   },
-  "chromium_version": "158.0.8127.88",
-  "android_chromium_version": "158.0.8127.42",
+  "chromium_version": "159.0.8154.58",
+  "android_chromium_version": "159.0.8154.58",
   "desktop_chromium_versions": {
-    "macOS": "158.0.8127.108",
-    "Windows": "158.0.8127.108",
-    "Linux": "158.0.8127.107"
+    "macOS": "159.0.8154.59",
+    "Windows": "159.0.8154.59",
+    "Linux": "159.0.8154.58"
   },
   "engine_build": "1",
   "min_launcher_version": "2.0.1",
   "min_sdk_version": "2.1.0",
-  "grease_brand": "Not.A/Brand",
-  "grease_version": "24",
+  "grease_brand": "Not/A)Brand",
+  "grease_version": "8",
   "tls": {
     "signature_algorithms": [
       2308,

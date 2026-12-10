@@ -168,30 +168,84 @@ def _stun_wrap(ip: str, port: int, txn: bytes) -> bytes:
     return head + struct.pack("!H", port) + b"\x00\x01\x00\x00" + _STUN_MAGIC + txn
 
 
-def _stun_success_txn(reply: bytes) -> Optional[bytes]:
-    """The txn-id of a relayed STUN Binding Success Response, else None."""
-    if len(reply) < 4 or reply[:3] != b"\x00\x00\x00":
-        return None
-    atyp = reply[3]
-    if atyp == 0x01:
-        offset = 10
-    elif atyp == 0x04:
-        offset = 22
-    elif atyp == 0x03 and len(reply) > 4:
-        offset = 7 + reply[4]
-    else:
-        return None
-    stun = reply[offset:]
-    if len(stun) < 20 or stun[0:2] != b"\x01\x01" or stun[4:8] != _STUN_MAGIC:
-        return None
-    return stun[8:20]
+def _stun_success_txns(reply: bytes) -> list[bytes]:
+    """The txn-ids of every STUN Binding Success anywhere in a relayed datagram: the cookie and our
+    random txn-id decide, not the wrapper, which some relays fill in their own way (RSV, FRAG, ATYP
+    or none; #226)."""
+    out = []
+    i = reply.find(_STUN_MAGIC, 4)
+    while i != -1:
+        at = i - 4
+        if reply[at:at + 2] == b"\x01\x01" and len(reply) >= at + 20:
+            out.append(bytes(reply[at + 8:at + 20]))
+        i = reply.find(_STUN_MAGIC, i + 1)
+    return out
+
+
+def _stun_through_relay(udp: socket.socket, relay: tuple[str, int], timeout: float, both: bool,
+                        setup: float, targets: Optional[dict[bool, tuple]] = None) -> dict[bool, float]:
+    """STUN through the relay one family at a time, IPv4 first: a relay that drops the whole
+    association over an IPv6 datagram lost the IPv4 answer too when both went out together (#226).
+    Each family asks its first server, its next one halfway through its window; an answer counts
+    whenever it comes. IPv6 is asked with `both`, or when IPv4 stayed silent (#179).
+    Round trips in ms, `setup` (seconds before the first request) included."""
+    targets = targets or {False: _STUN_TARGETS, True: _STUN_TARGETS_V6}
+    deadline = time.monotonic() + timeout
+    got: dict[bool, float] = {}
+    asked: dict[bytes, tuple[bool, float]] = {}
+
+    def ask(v6: bool, ip: str, port: int) -> None:
+        txn = secrets.token_bytes(12)
+        asked[txn] = (v6, time.monotonic())
+        try:
+            udp.sendto(_stun_wrap(ip, port, txn), relay)
+        except OSError:
+            pass  # a lost send is a silent family
+
+    def phase(v6: bool, window: float) -> None:
+        servers = list(targets[v6])
+        if not servers or window <= 0:
+            return
+        now = time.monotonic()
+        end, half = min(now + window, deadline), now + window / 2
+        ask(v6, *servers.pop(0))
+        while v6 not in got and (both or False not in got):
+            now = time.monotonic()
+            if now >= end:
+                return
+            if servers and now >= half:
+                for ip, port in servers:
+                    ask(v6, ip, port)
+                servers = []
+                continue
+            udp.settimeout((half if servers else end) - now)
+            try:
+                reply, _ = udp.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except (ConnectionResetError, ConnectionRefusedError):
+                continue  # Windows: an ICMP "port unreachable" on the next read; what came back stands
+            for txn in _stun_success_txns(reply):
+                hit = asked.get(txn)
+                if hit is not None and hit[0] not in got:
+                    got[hit[0]] = (setup + time.monotonic() - hit[1]) * 1000.0
+
+    phase(False, timeout / 2)
+    if False in got and not both:
+        return got
+    left = deadline - time.monotonic()
+    if False in got:
+        rtt = got[False] / 1000.0 - setup
+        left = min(left, max(1.0, min(2 * rtt, timeout / 2)))
+    phase(True, left)
+    return got
 
 
 def probe_udp_reach(proxy: ParsedProxy, timeout: float = 6.0, both: bool = True) -> UdpReach:
     """Which families the proxy carries UDP to (#179): SOCKS5 by UDP_ASSOCIATE,
     HTTP by bound UDP, HTTPS by bound UDP inside TLS (`probe_tls`). `both=False`
-    stops at IPv4, which alone decides the launch; through SOCKS5, IPv6 still
-    counts if it came first."""
+    stops at IPv4, which alone decides the launch; through SOCKS5, IPv6 is still
+    asked when IPv4 stayed silent, and never before IPv4 is decided (#226)."""
     if proxy.scheme == "http":
         return _probe_bind(proxy, timeout, both)
     if proxy.scheme == "https":
@@ -244,46 +298,10 @@ def _probe_socks5(proxy: ParsedProxy, timeout: float, both: bool) -> UdpReach:
         if relay_ip in ("0.0.0.0", "::"):
             relay_ip = tcp.getpeername()[0]
 
-        # One wrapped STUN Binding Request per family, IPv4 first; a family
-        # that stays silent moves on to its next server.
         fam = socket.AF_INET6 if ":" in relay_ip else socket.AF_INET
         udp = socket.socket(fam, socket.SOCK_DGRAM)
-        queues = {False: list(_STUN_TARGETS), True: list(_STUN_TARGETS_V6)}
-        step = timeout / max(len(q) for q in queues.values())
-        got: dict[bool, float] = {}
-        asked: dict[bytes, bool] = {}
-        done = (lambda: len(got) == 2) if both else (lambda: False in got)
-        grace_end = float("inf")
         try:
-            while not done():
-                sent_any = False
-                for v6, q in queues.items():
-                    if v6 not in got and q:
-                        ip, port = q.pop(0)
-                        txn = secrets.token_bytes(12)
-                        asked[txn] = v6
-                        udp.sendto(_stun_wrap(ip, port, txn), (relay_ip, relay_port))
-                        sent_any = True
-                if not sent_any:
-                    break
-                round_end = min(time.monotonic() + step, grace_end)
-                while not done():
-                    left = round_end - time.monotonic()
-                    if left <= 0:
-                        break
-                    udp.settimeout(left)
-                    try:
-                        reply, _ = udp.recvfrom(2048)
-                    except socket.timeout:
-                        break
-                    v6 = asked.get(_stun_success_txn(reply) or b"")
-                    if v6 is not None and v6 not in got:
-                        got[v6] = (time.monotonic() - started) * 1000.0
-                        # The other family gets one second more.
-                        grace_end = min(grace_end, time.monotonic() + 1.0)
-                        round_end = min(round_end, grace_end)
-                if time.monotonic() >= grace_end:
-                    break
+            got = _stun_through_relay(udp, (relay_ip, relay_port), timeout, both, time.monotonic() - started)
         finally:
             udp.close()
         return UdpReach(v4_ms=got.get(False), v6_ms=got.get(True))

@@ -34,7 +34,7 @@ const MANIFEST_URL: &str =
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const LAUNCHER_RELEASE_REPO: &str = "ProxyShard/ShardBrowser";
 /// Chromium version baked into the current bundle (used for Mac Framework path).
-pub const CHROMIUM_VERSION: &str = "158.0.8127.88";
+pub const CHROMIUM_VERSION: &str = "159.0.8154.58";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ArchiveSpec {
@@ -995,17 +995,21 @@ fn adopt_value(cfg: &mut serde_json::Value, lib: &std::collections::HashMap<Stri
                     w.insert("features".into(), f.clone());
                     changed = true;
                 }
+                if let Some(o) = cfg.as_object_mut() {
+                    crate::platform_version::drop_windows11_webgpu_features(o);
+                }
             }
         }
         changed |= adopt_laptop_battery(cfg, src);
         changed |= adopt_air15_screen(cfg, src);
         changed |= adopt_linux_gl_webgl(cfg, src, successor);
         changed |= adopt_webgl_extensions(cfg, src);
-        // Subgroup sizes the adapter reports: the template's win for the same claimed GPU,
-        // over a stored null or a pre-157 capture (D3D12 max was 128 then); never a null.
         let same_gpu = ["/webgpu/vendor", "/webgpu/architecture"]
             .iter()
             .all(|k| cfg.pointer(k).is_some() && cfg.pointer(k) == src.pointer(k));
+        changed |= same_gpu && adopt_webgpu_features(cfg, src);
+        // Subgroup sizes the adapter reports: the template's win for the same claimed GPU,
+        // over a stored null or a pre-157 capture (D3D12 max was 128 then); never a null.
         for key in ["subgroupMinSize", "subgroupMaxSize"] {
             let path = format!("/webgpu/{key}");
             let take = src.pointer(&path).filter(|v| v.is_u64()).cloned();
@@ -1163,6 +1167,29 @@ fn adopt_webgl_extensions(cfg: &mut serde_json::Value, src: &serde_json::Value) 
                 }
             }
         }
+    }
+    changed
+}
+
+/// WebGPU features the template gained for the same GPU (#229: Chrome 158 reports subgroup-size-control and
+/// texture-compression-unaligned): added at the end, never removed; a Windows 10 claim does not take Windows 11's.
+fn adopt_webgpu_features(cfg: &mut serde_json::Value, src: &serde_json::Value) -> bool {
+    use crate::platform_version::{claims_windows10, WINDOWS11_WEBGPU_FEATURES};
+    let win10 = cfg.as_object().is_some_and(claims_windows10);
+    let Some(want) = src.pointer("/webgpu/features").and_then(|v| v.as_array()).cloned() else { return false };
+    let Some(have) = cfg.pointer_mut("/webgpu/features").and_then(|v| v.as_array_mut()) else { return false };
+    // An empty list means "the host's own"; leave it.
+    if have.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for f in want {
+        let Some(name) = f.as_str() else { continue };
+        if have.contains(&f) || (win10 && WINDOWS11_WEBGPU_FEATURES.contains(&name)) {
+            continue;
+        }
+        have.push(f);
+        changed = true;
     }
     changed
 }
@@ -1353,6 +1380,41 @@ mod adopt_tests {
         assert!(!super::adopt_value(&mut null_src, &lib));
     }
 
+    /// #229: Chrome 158 reports subgroup-size-control and texture-compression-unaligned on Windows 11.
+    #[test]
+    fn adopt_adds_the_features_the_template_gained_for_the_same_gpu() {
+        let mut lib = std::collections::HashMap::new();
+        lib.insert("win-iris-xe".to_string(), json!({"webgpu": {"vendor": "intel", "architecture": "gen-12lp",
+            "features": ["shader-f16", "subgroups", "texture-component-swizzle", "texture-compression-unaligned", "subgroup-size-control"]}}));
+        let win = |version: &str, features: serde_json::Value| json!({"_meta": {"gpu_preset_id": "win-iris-xe"},
+            "navigator": {"platform": "Windows", "platform_version": version}, "client_hints": {"platform_version": version},
+            "webgpu": {"vendor": "intel", "architecture": "gen-12lp", "features": features}});
+        // Added at the end, in the template's order; what only the profile has stays.
+        let mut eleven = win("19.0.0", json!(["subgroups", "shader-f16", "clip-distances"]));
+        assert!(super::adopt_value(&mut eleven, &lib));
+        assert_eq!(eleven["webgpu"]["features"], json!(["subgroups", "shader-f16", "clip-distances",
+            "texture-component-swizzle", "texture-compression-unaligned", "subgroup-size-control"]));
+        assert!(!super::adopt_value(&mut eleven, &lib), "once");
+        // Chrome on Windows 10 reports neither: the rest still comes.
+        let mut ten = win("10.0.0", json!(["subgroups", "shader-f16"]));
+        assert!(super::adopt_value(&mut ten, &lib));
+        assert_eq!(ten["webgpu"]["features"], json!(["subgroups", "shader-f16", "texture-component-swizzle"]));
+        let mut ten_bare = win("10.0.0", json!(null));
+        ten_bare["webgpu"].as_object_mut().unwrap().remove("features");
+        assert!(super::adopt_value(&mut ten_bare, &lib));
+        assert_eq!(ten_bare["webgpu"]["features"], json!(["shader-f16", "subgroups", "texture-component-swizzle"]));
+        // Another GPU, a host-own list and an operator's own capture stay as they are.
+        let mut other = win("19.0.0", json!(["subgroups"]));
+        other["webgpu"]["architecture"] = json!("xe-lpg");
+        let mut own = win("19.0.0", json!(["subgroups"]));
+        own["_meta"]["gpu_preset_id"] = json!("my capture");
+        for mut keep in [other, win("19.0.0", json!([])), own] {
+            let before = keep.clone();
+            assert!(!super::adopt_value(&mut keep, &lib));
+            assert_eq!(keep, before);
+        }
+    }
+
     #[test]
     fn adopt_leaves_a_profile_with_no_library_entry_alone() {
         let lib = std::collections::HashMap::new();
@@ -1534,7 +1596,8 @@ pub fn migrate_unlocked(cfg: &mut serde_json::Value) -> bool {
 /// it once even on a manifest it has already applied. 6: laptop battery, Air 15" screen, WebGL
 /// extensions the template gained. 7: a phone's WebGL in the ANGLE form, its platform_version an
 /// Android release (#131). 9: Linux WebGL in the GLX form Chrome 158 reports, Cedar retired.
-const MIGRATION_REV: u32 = 9;
+/// 10: WebGPU features the template gained for the same GPU, Windows 11's only on 11 (#229).
+const MIGRATION_REV: u32 = 10;
 
 /// What a migration was applied for; the install path and the start share it.
 fn migration_signature(target: &str, m: &RemoteManifest) -> String {

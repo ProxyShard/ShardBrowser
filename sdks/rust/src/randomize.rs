@@ -101,8 +101,43 @@ fn major_of(version: &str) -> Option<u32> {
     version.split('.').next()?.parse().ok()
 }
 
+/// WebGPU features Chrome on Windows 10 never reports: its in-box D3D12 has no SM 6.6 and no
+/// OPTIONS8 (#229).
+pub const WINDOWS11_WEBGPU_FEATURES: &[&str] =
+    &["subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max"];
+
+/// The version the engine reads: client_hints over navigator, the first non-empty.
+fn current_version(cfg: &Value) -> String {
+    ["/client_hints/platform_version", "/navigator/platform_version"]
+        .iter()
+        .filter_map(|p| cfg.pointer(p)?.as_str())
+        .find(|v| !v.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// A Windows profile whose version reads as 10; an unreadable one counts as 11, as in the engine.
+pub fn claims_windows10(cfg: &Value) -> bool {
+    platform_of(cfg) == "Windows" && major_of(&current_version(cfg)).is_some_and(|m| m < 13)
+}
+
+/// A Windows 10 profile's `webgpu.features` without `WINDOWS11_WEBGPU_FEATURES`; whether it
+/// changed. SDK equivalent of the launcher's function of the same name.
+pub fn drop_windows11_webgpu_features(cfg: &mut Value) -> bool {
+    if !claims_windows10(cfg) {
+        return false;
+    }
+    let Some(list) = cfg.pointer_mut("/webgpu/features").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|v| !v.as_str().is_some_and(|s| WINDOWS11_WEBGPU_FEATURES.contains(&s)));
+    list.len() != before
+}
+
 /// Pick a fresh `navigator.platform_version` (+ mirror to client_hints). A Mac gets only
-/// versions its claimed chip can run.
+/// versions its claimed chip can run; a Windows 10 pick also loses the WebGPU features only
+/// Windows 11 reports.
 pub fn randomize_platform_version(cfg: &mut Value) {
     let plat = platform_of(cfg);
     let pool: Vec<&str> = match plat.as_str() {
@@ -121,6 +156,7 @@ pub fn randomize_platform_version(cfg: &mut Value) {
     if let Some(ch) = cfg.get_mut("client_hints").and_then(|c| c.as_object_mut()) {
         ch.insert("platform_version".into(), json!(v));
     }
+    drop_windows11_webgpu_features(cfg);
 }
 
 fn settled_windows(version: &str) -> &str {
@@ -154,13 +190,7 @@ fn settled_macos(version: &str, first_major: u32) -> String {
 /// client_hints alike. Deterministic, so launch applies it every time; Linux is left to the
 /// engine. Whether anything changed. SDK equivalent of the launcher's function of the same name.
 pub fn settle_platform_version(cfg: &mut Value) -> bool {
-    // The engine reads client_hints over navigator.
-    let current = ["/client_hints/platform_version", "/navigator/platform_version"]
-        .iter()
-        .filter_map(|p| cfg.pointer(p)?.as_str())
-        .find(|v| !v.is_empty())
-        .unwrap_or("")
-        .to_string();
+    let current = current_version(cfg);
     let want = match platform_of(cfg).as_str() {
         "Windows" => settled_windows(&current).to_string(),
         "macOS" => settled_macos(&current, mac_first_major(cfg)),
@@ -366,6 +396,42 @@ mod platform_version_tests {
             randomize_platform_version(&mut c);
             assert!(major_of(&pv(&c).0).unwrap() >= 26, "{:?}", pv(&c));
             assert!(!settle_platform_version(&mut c));
+        }
+    }
+
+    fn with_features(version: &str) -> Value {
+        let mut c = profile("Windows", version, "ANGLE (NVIDIA)");
+        c["webgpu"] = json!({ "features": ["subgroups", "subgroup-size-control", "texture-compression-unaligned",
+            "atomic-vec2u-min-max", "shader-f16"] });
+        c
+    }
+
+    /// #229: Chrome on Windows 10 reports none of the features its D3D12 runtime lacks.
+    #[test]
+    fn windows_10_reports_none_of_the_windows_11_webgpu_features() {
+        let mut ten = with_features("10.0.0");
+        assert!(drop_windows11_webgpu_features(&mut ten));
+        assert_eq!(ten["webgpu"]["features"], json!(["subgroups", "shader-f16"]));
+        assert!(!drop_windows11_webgpu_features(&mut ten), "once");
+        // Windows 11, an unreadable version (the engine's 11), another OS and a host-own list stay.
+        let mut mac = with_features("10.0.0");
+        mac["navigator"]["platform"] = json!("macOS");
+        let mut host = with_features("10.0.0");
+        host["webgpu"]["features"] = json!([]);
+        for mut keep in [with_features("19.0.0"), with_features("15.0.0"), with_features(""), mac, host] {
+            let before = keep.clone();
+            assert!(!drop_windows11_webgpu_features(&mut keep));
+            assert_eq!(keep, before);
+        }
+    }
+
+    #[test]
+    fn a_new_windows_version_takes_the_webgpu_features_that_go_with_it() {
+        for _ in 0..200 {
+            let mut c = with_features("19.0.0");
+            randomize_platform_version(&mut c);
+            let n = c["webgpu"]["features"].as_array().unwrap().len();
+            assert_eq!(n, if claims_windows10(&c) { 2 } else { 5 }, "{:?}", pv(&c));
         }
     }
 }

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   randomizePlatformVersion, settlePlatformVersion, MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS,
+  claimsWindows10, dropWindows11WebGpuFeatures,
 } from "../dist/randomize.js";
 
 const M1 = "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)";
@@ -62,5 +63,32 @@ test("every pool value is already settled, and an M5 draws 26 or later", () => {
     randomizePlatformVersion(c);
     assert.ok(Number(pv(c)[0].split(".")[0]) >= 26, pv(c)[0]);
     assert.equal(settlePlatformVersion(c), false);
+  }
+});
+
+// #229: Chrome on Windows 10 reports none of the features its D3D12 runtime lacks.
+const ALL = ["subgroups", "subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max", "shader-f16"];
+const withFeatures = (version, platform = "Windows", features = ALL) =>
+  ({ ...profile(platform, version, "ANGLE (NVIDIA)"), webgpu: { features: [...features] } });
+
+test("Windows 10 reports none of the Windows 11 WebGPU features", () => {
+  const ten = withFeatures("10.0.0");
+  assert.equal(dropWindows11WebGpuFeatures(ten), true);
+  assert.deepEqual(ten.webgpu.features, ["subgroups", "shader-f16"]);
+  assert.equal(dropWindows11WebGpuFeatures(ten), false, "once");
+  // Windows 11, an unreadable version (the engine's 11), another OS and a host-own list stay.
+  for (const keep of [withFeatures("19.0.0"), withFeatures("15.0.0"), withFeatures(""),
+                      withFeatures("10.0.0", "macOS"), withFeatures("10.0.0", "Windows", [])]) {
+    const before = JSON.stringify(keep);
+    assert.equal(dropWindows11WebGpuFeatures(keep), false);
+    assert.equal(JSON.stringify(keep), before);
+  }
+});
+
+test("a new Windows version takes the WebGPU features that go with it", () => {
+  for (let i = 0; i < 200; i++) {
+    const c = withFeatures("19.0.0");
+    randomizePlatformVersion(c);
+    assert.equal(c.webgpu.features.length, claimsWindows10(c) ? 2 : 5, pv(c)[0]);
   }
 });

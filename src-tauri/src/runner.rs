@@ -443,6 +443,8 @@ pub struct CallCtx {
     /// with its name, and the three steps that turn a value into running code
     /// refuse one that came from a module.
     tainted: std::collections::HashSet<String>,
+    /// Fast failures since the last slow step; quick steps that work do not reset it.
+    idle_fails: u32,
 }
 
 /// What `enter` took away, put back by `leave`. A value rather than a guard:
@@ -468,7 +470,21 @@ impl CallCtx {
             actions: 0,
             temps: Vec::new(),
             tainted: std::collections::HashSet::new(),
+            idle_fails: 0,
         }
+    }
+
+    /// Counts a finished step; a pause once fast failures pile up with nothing slow between them.
+    fn pace(&mut self, failed: bool, took: Duration) -> Option<(u32, Duration)> {
+        if took >= INSTANT_FAIL {
+            self.idle_fails = 0;
+            return None;
+        }
+        if !failed {
+            return None;
+        }
+        self.idle_fails += 1;
+        idle_pause(self.idle_fails).map(|pause| (self.idle_fails, pause))
     }
 
     fn enter(&mut self, frame: Frame) -> Result<Saved> {
@@ -1175,6 +1191,7 @@ async fn walk_flow(
         }
 
         let block = &steps[at];
+        let began = Instant::now();
         let outcome = Box::pin(run_block(bound, block, vars, run, ctx)).await;
         let branch = match &outcome {
             Ok(Flow::Next) => block.on_done.clone(),
@@ -1185,6 +1202,10 @@ async fn walk_flow(
                 block.on_fail.clone()
             }
         };
+        if let Some((n, pause)) = ctx.pace(outcome.is_err(), began.elapsed()) {
+            run.log(idle_pause_line(n, pause));
+            sleep_unless_stopped(run, pause).await;
+        }
 
         match branch {
             automation::Branch::Next => {
@@ -2808,7 +2829,7 @@ async fn drive_module_inner(
 
 /// A step that fails faster than this tried nothing (no profile, a missing value).
 const INSTANT_FAIL: Duration = Duration::from_millis(250);
-/// Instant failures in a row before each pause, and before the worker gives up.
+/// Fast failures before each pause; failures in a row with nothing working between them before the worker gives up.
 const FAIL_STREAK_PAUSE: u32 = 20;
 const FAIL_STREAK_STOP: u32 = 100;
 /// The first pause; a test waits milliseconds, not seconds.
@@ -2817,22 +2838,14 @@ const PAUSE_UNIT: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const PAUSE_UNIT: Duration = Duration::from_millis(1);
 
-#[derive(Debug, PartialEq)]
-enum Streak {
-    Fine,
-    Pause(Duration),
-    GiveUp,
+/// Every 20 fast failures with nothing slow between them a pause of 1, 2, 4, then 8 s each time.
+fn idle_pause(n: u32) -> Option<Duration> {
+    (n > 0 && n % FAIL_STREAK_PAUSE == 0)
+        .then(|| PAUSE_UNIT * (1 << (n / FAIL_STREAK_PAUSE - 1).min(3)))
 }
 
-/// Every 20 instant failures in a row a pause of 1, 2, 4 then 8 s; at 100 the worker stops.
-fn fail_streak(n: u32) -> Streak {
-    if n >= FAIL_STREAK_STOP {
-        Streak::GiveUp
-    } else if n > 0 && n % FAIL_STREAK_PAUSE == 0 {
-        Streak::Pause(PAUSE_UNIT * (1 << (n / FAIL_STREAK_PAUSE - 1).min(3)))
-    } else {
-        Streak::Fine
-    }
+fn idle_pause_line(n: u32, pause: Duration) -> String {
+    format!("{n} steps failed at once with nothing slow between them — waiting {} s", pause.as_secs_f64())
 }
 
 /// Passes in a row that ended at once (quick steps in a long loop) before a pause.
@@ -2963,24 +2976,23 @@ async fn run_worker(
                     block.on_fail.clone()
                 }
             };
-            match fail_streak(instant_fails) {
-                Streak::Fine => {}
-                Streak::Pause(pause) => {
-                    run.log(format!("{instant_fails} steps in a row failed at once — waiting {} s before going on", pause.as_secs_f64()));
-                    sleep_unless_stopped(&run, pause).await;
-                }
-                Streak::GiveUp => {
-                    run.log(format!(
-                        "stopped: {instant_fails} steps in a row failed at once, the last at step {}. Check that a profile block comes first and where each step goes when it fails",
-                        at + 1
-                    ));
-                    run.worker(idx, |w| {
-                        w.status = "failed".into();
-                        w.note = "steps keep failing at once".into();
-                    });
-                    end_run = true;
-                    break;
-                }
+            let idle = ctx.pace(outcome.is_err(), began.elapsed());
+            if instant_fails >= FAIL_STREAK_STOP {
+                run.log(format!(
+                    "stopped: {instant_fails} steps in a row failed at once, the last at step {}. Check that a profile block comes first and where each step goes when it fails",
+                    at + 1
+                ));
+                run.worker(idx, |w| {
+                    w.status = "failed".into();
+                    w.note = "steps keep failing at once".into();
+                });
+                end_run = true;
+                break;
+            }
+            // Paced even when quick steps work in between: only a slow step means the graph is doing something.
+            if let Some((n, pause)) = idle {
+                run.log(idle_pause_line(n, pause));
+                sleep_unless_stopped(&run, pause).await;
             }
 
             match branch {
@@ -3761,16 +3773,33 @@ mod tests {
     }
 
     #[test]
-    fn instant_failures_pause_longer_each_time_and_then_give_up() {
-        assert_eq!(fail_streak(0), Streak::Fine);
-        assert_eq!(fail_streak(19), Streak::Fine);
-        assert_eq!(fail_streak(20), Streak::Pause(PAUSE_UNIT));
-        assert_eq!(fail_streak(21), Streak::Fine);
-        assert_eq!(fail_streak(40), Streak::Pause(PAUSE_UNIT * 2));
-        assert_eq!(fail_streak(60), Streak::Pause(PAUSE_UNIT * 4));
-        assert_eq!(fail_streak(80), Streak::Pause(PAUSE_UNIT * 8));
-        assert_eq!(fail_streak(99), Streak::Fine);
-        assert_eq!(fail_streak(100), Streak::GiveUp);
+    fn instant_failures_pause_longer_each_time_up_to_eight() {
+        assert_eq!(idle_pause(0), None);
+        assert_eq!(idle_pause(19), None);
+        assert_eq!(idle_pause(20), Some(PAUSE_UNIT));
+        assert_eq!(idle_pause(21), None);
+        assert_eq!(idle_pause(40), Some(PAUSE_UNIT * 2));
+        assert_eq!(idle_pause(60), Some(PAUSE_UNIT * 4));
+        assert_eq!(idle_pause(80), Some(PAUSE_UNIT * 8));
+        assert_eq!(idle_pause(99), None);
+        assert_eq!(idle_pause(200), Some(PAUSE_UNIT * 8));
+    }
+
+    #[test]
+    fn only_a_slow_step_resets_the_pace() {
+        let mut ctx = CallCtx::new();
+        let quick = Duration::from_millis(1);
+        for _ in 0..19 {
+            assert_eq!(ctx.pace(true, quick), None);
+            assert_eq!(ctx.pace(false, quick), None);
+        }
+        assert_eq!(ctx.pace(true, quick), Some((20, PAUSE_UNIT)));
+        assert_eq!(ctx.pace(false, INSTANT_FAIL), None);
+        assert_eq!(ctx.idle_fails, 0);
+        // A failure that took its time tried something: not a spin either.
+        ctx.pace(true, quick);
+        ctx.pace(true, INSTANT_FAIL);
+        assert_eq!(ctx.idle_fails, 0);
     }
 
     /// The loop found in testing: steps that need a profile, none made, "when it fails: next", run until stopped.
@@ -3803,10 +3832,79 @@ mod tests {
         assert_eq!(s.workers[0].note, "steps keep failing at once");
         // A hundred failures, four pauses and the reason: not hundreds of thousands of lines.
         assert!(s.log_total <= 110, "{} lines", s.log_total);
-        assert_eq!(s.log.iter().filter(|l| l.contains("failed at once — waiting")).count(), 4);
+        assert_eq!(s.log.iter().filter(|l| l.contains("nothing slow between them — waiting")).count(), 4);
         assert!(s.log.last().unwrap().contains("stopped: 100 steps in a row failed at once"), "{:?}", s.log.last());
         // Fifty passes of two steps each.
         assert_eq!(s.workers[0].pass, 50);
+    }
+
+    fn one_worker(run: &Run) {
+        run.state.lock().unwrap().workers.push(WorkerState {
+            profile_id: String::new(),
+            profile_name: "thread 1".into(),
+            pass: 0,
+            step: 0,
+            steps_total: 0,
+            status: "queued".into(),
+            note: String::new(),
+        });
+    }
+
+    /// The loop left after 2.1.7: a quick step that works in every pass reset the count, so nothing paused.
+    #[tokio::test]
+    async fn a_step_that_works_between_fast_failures_does_not_cancel_the_pause() {
+        let _root = crate::store::test_root("runner");
+        let mut steps = vec![
+            block("var.set", json!({ "name": "n", "value": "{{pass}}" })),
+            block("wait", json!({ "seconds": 1 })),
+        ];
+        for (i, b) in steps.iter_mut().enumerate() {
+            b.id = format!("s{i}");
+            b.y = i as f64 * 60.0;
+            b.on_fail = automation::Branch::Next;
+        }
+        let mut p = project("mixed", "Mixed", steps);
+        p.run.loops = 100;
+        p.run.hours = 0.0;
+        let run = Arc::new(a_run(Vec::new()));
+        one_worker(&run);
+        let done = tokio::time::timeout(Duration::from_secs(20), run_worker(run.clone(), 0, None, p, None)).await;
+        assert!(done.is_ok());
+        let s = run.state.lock().unwrap().clone();
+        // Something works every pass, so the run is not given up on, only paced: a pause every 20 failures.
+        assert_eq!(s.workers[0].status, "done");
+        assert_eq!(s.workers[0].pass, 100);
+        assert_eq!(s.log.iter().filter(|l| l.contains("nothing slow between them — waiting")).count(), 5);
+    }
+
+    /// A flow that jumps back to a step that fails at once is paced too, not only the worker's own loop.
+    #[tokio::test]
+    async fn a_flow_that_loops_on_a_fast_failure_is_paced() {
+        let _root = crate::store::test_root("runner");
+        let mut inner = vec![
+            block("var.set", json!({ "name": "n", "value": "x" })),
+            block("wait", json!({ "seconds": 1 })),
+        ];
+        for (i, b) in inner.iter_mut().enumerate() {
+            b.id = format!("f{i}");
+            b.y = i as f64 * 60.0;
+        }
+        inner[1].on_fail = automation::Branch::Goto("f0".into());
+        let callee = project("loopy", "Loopy", inner);
+        let run = a_run(vec![callee.clone()]);
+        let steps: Vec<automation::Block> = callee.blocks.clone();
+        let mut bound = Bound { id: String::new(), temporary: false, mobile: false };
+        let mut vars = HashMap::new();
+        let mut ctx = CallCtx::new();
+        let end = tokio::time::timeout(
+            Duration::from_secs(30),
+            walk_flow(&steps, 0, &mut bound, &mut vars, &run, &mut ctx),
+        )
+        .await;
+        assert!(matches!(end, Ok(WalkEnd::Failed(_))), "the hop limit still ends it");
+        let s = run.state.lock().unwrap().clone();
+        // 10000 hops, half of them failures: a pause every 20.
+        assert_eq!(s.log_total, 5000 + 250);
     }
 
     #[test]

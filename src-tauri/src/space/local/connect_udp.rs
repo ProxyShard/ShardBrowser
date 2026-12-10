@@ -247,9 +247,11 @@ pub(crate) async fn stun_reach<S: AsyncRead + AsyncWrite + Unpin>(
                 None => closed[i] = true,
                 Some(d) if got[i].is_none() && stun_success(&d, &asks[i].2) => {
                     got[i] = Some(started.elapsed().as_millis());
-                    // The other family gets as long again (800 ms at least).
-                    let now = Instant::now();
-                    end = end.min(now + (now - sent).max(Duration::from_millis(800)));
+                    // After IPv4, IPv6 gets as long again (800 ms at least); IPv6 never shortens IPv4's wait (#226).
+                    if !asks[i].1 {
+                        let now = Instant::now();
+                        end = end.min(now + (now - sent).max(Duration::from_millis(800)));
+                    }
                 }
                 Some(_) => {}
             }

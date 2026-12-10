@@ -5738,7 +5738,7 @@ dependencies = [
 
 [[package]]
 name = "shardbrowser-launcher"
-version = "2.1.8"
+version = "2.1.9"
 dependencies = [
  "ab_glyph",
  "aes",
@@ -5810,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "shardbrowser-team-server"
-version = "2.1.8"
+version = "2.1.9"
 dependencies = [
  "aes-gcm",
  "anyhow",

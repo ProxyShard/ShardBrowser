@@ -102,9 +102,46 @@ def _major(version: str) -> Optional[int]:
     return int(head) if re.fullmatch(r"\d+", head, re.ASCII) else None
 
 
+# WebGPU features Chrome on Windows 10 never reports: its in-box D3D12 has no
+# SM 6.6 and no OPTIONS8 (#229).
+WINDOWS11_WEBGPU_FEATURES = ("subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max")
+
+
+def _current_version(config: dict) -> str:
+    """The version the engine reads: client_hints over navigator, the first non-empty."""
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    ch = config.get("client_hints") if isinstance(config.get("client_hints"), dict) else {}
+    return next((v for v in (ch.get("platform_version"), nav.get("platform_version"))
+                 if isinstance(v, str) and v), "")
+
+
+def claims_windows10(config: dict) -> bool:
+    """A Windows profile whose version reads as 10; an unreadable one counts as
+    11, as in the engine."""
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    major = _major(_current_version(config))
+    return nav.get("platform") == "Windows" and major is not None and major < 13
+
+
+def drop_windows11_webgpu_features(config: dict) -> bool:
+    """In-place: a Windows 10 profile's `webgpu.features` loses
+    `WINDOWS11_WEBGPU_FEATURES`. Returns whether anything changed. SDK
+    equivalent of the launcher's function of the same name."""
+    w = config.get("webgpu")
+    feats = w.get("features") if isinstance(w, dict) else None
+    if not claims_windows10(config) or not isinstance(feats, list):
+        return False
+    kept = [f for f in feats if f not in WINDOWS11_WEBGPU_FEATURES]
+    if len(kept) == len(feats):
+        return False
+    w["features"] = kept
+    return True
+
+
 def randomize_platform_version(config: dict) -> None:
     """In-place: pick a fresh `navigator.platform_version` (+ mirror to client_hints).
-    A Mac gets only versions its claimed chip can run."""
+    A Mac gets only versions its claimed chip can run; a Windows 10 pick also
+    loses the WebGPU features only Windows 11 reports."""
     platform = ((config.get("navigator") or {}).get("platform") or "")
     pool = {
         "macOS":   MACOS_PLATFORM_VERSIONS,
@@ -122,6 +159,7 @@ def randomize_platform_version(config: dict) -> None:
     ch = config.get("client_hints")
     if isinstance(ch, dict):
         ch["platform_version"] = v
+    drop_windows11_webgpu_features(config)
 
 
 def _settled_windows(version: str) -> str:
@@ -152,10 +190,7 @@ def settle_platform_version(config: dict) -> bool:
     launch applies it every time. Linux is left to the engine. Returns whether
     anything changed. SDK equivalent of the launcher's function of the same name."""
     nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
-    ch = config.get("client_hints") if isinstance(config.get("client_hints"), dict) else {}
-    # The engine reads client_hints over navigator.
-    current = next((v for v in (ch.get("platform_version"), nav.get("platform_version"))
-                    if isinstance(v, str) and v), "")
+    current = _current_version(config)
     platform = nav.get("platform")
     if platform == "Windows":
         want = _settled_windows(current)

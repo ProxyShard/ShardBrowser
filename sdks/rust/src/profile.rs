@@ -336,8 +336,9 @@ pub(crate) fn config_claims_mobile(config: &Value) -> bool {
 }
 
 /// Copies into a saved profile what its library template gained after it was frozen:
-/// fonts, fonts_local and webgpu.features where the profile has none, and the adapter's
-/// subgroup sizes for the same claimed GPU (the template's win). The template is found by
+/// fonts, fonts_local and webgpu.features where the profile has none, the WebGPU features the
+/// template gained and the adapter's subgroup sizes for the same claimed GPU (the template's
+/// win). The template is found by
 /// `_meta.gpu_preset_id`, else by `name`; a profile with no template is left as it is.
 /// SDK equivalent of the launcher's `adopt_value`.
 pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) {
@@ -373,12 +374,35 @@ pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) 
     let same_gpu = ["/webgpu/vendor", "/webgpu/architecture"]
         .iter()
         .all(|k| config.pointer(k).is_some() && config.pointer(k) == src.pointer(k));
+    let win10 = crate::randomize::claims_windows10(config);
+    let windows11_only =
+        |f: &Value| win10 && f.as_str().is_some_and(|s| crate::randomize::WINDOWS11_WEBGPU_FEATURES.contains(&s));
     let Some(w) = config.get_mut("webgpu").and_then(|v| v.as_object_mut()) else {
         return;
     };
     if !w.contains_key("features") {
         if let Some(f) = src.pointer("/webgpu/features") {
-            w.insert("features".into(), f.clone());
+            let f = match f.as_array() {
+                Some(list) => Value::Array(list.iter().filter(|x| !windows11_only(x)).cloned().collect()),
+                None => f.clone(),
+            };
+            w.insert("features".into(), f);
+        }
+    }
+    // WebGPU features the template gained for the same GPU (#229: Chrome 158 reports
+    // subgroup-size-control and texture-compression-unaligned): added at the end, never
+    // removed; a Windows 10 claim does not take Windows 11's. An empty list is the host's own.
+    if let (true, Some(want), Some(have)) = (
+        same_gpu,
+        src.pointer("/webgpu/features").and_then(|v| v.as_array()),
+        w.get_mut("features").and_then(|v| v.as_array_mut()),
+    ) {
+        if !have.is_empty() {
+            for f in want {
+                if f.is_string() && !have.contains(f) && !windows11_only(f) {
+                    have.push(f.clone());
+                }
+            }
         }
     }
     // The template's subgroup sizes win for the same claimed GPU, over a stored null or a
@@ -838,6 +862,47 @@ mod adopt_tests {
         let mut own = json!({ "name": "my capture", "webgpu": { "vendor": "nvidia", "architecture": "ampere" } });
         adopt_library_fields(&mut own, &d);
         assert_eq!(own["webgpu"], json!({ "vendor": "nvidia", "architecture": "ampere" }));
+    }
+
+    /// #229: Chrome 158 reports subgroup-size-control and texture-compression-unaligned on Windows 11.
+    #[test]
+    fn the_same_gpu_gains_the_webgpu_features_its_template_gained_windows_11_only_on_11() {
+        let d = lib();
+        std::fs::write(d.join("win-iris-xe.json"), json!({ "webgpu": { "vendor": "intel", "architecture": "gen-12lp",
+            "features": ["shader-f16", "subgroups", "texture-component-swizzle", "texture-compression-unaligned",
+                         "subgroup-size-control"] } }).to_string()).unwrap();
+        let win = |version: &str, features: Option<serde_json::Value>| {
+            let mut p = json!({ "_meta": { "gpu_preset_id": "win-iris-xe" },
+                "navigator": { "platform": "Windows", "platform_version": version },
+                "client_hints": { "platform_version": version }, "webgpu": { "vendor": "intel", "architecture": "gen-12lp" } });
+            if let Some(f) = features {
+                p["webgpu"]["features"] = f;
+            }
+            p
+        };
+        // Added at the end, in the template's order; what only the profile has stays.
+        let mut eleven = win("19.0.0", Some(json!(["subgroups", "shader-f16", "clip-distances"])));
+        adopt_library_fields(&mut eleven, &d);
+        adopt_library_fields(&mut eleven, &d);
+        assert_eq!(eleven["webgpu"]["features"], json!(["subgroups", "shader-f16", "clip-distances",
+            "texture-component-swizzle", "texture-compression-unaligned", "subgroup-size-control"]));
+        // Chrome on Windows 10 reports neither: the rest still comes.
+        let mut ten = win("10.0.0", Some(json!(["subgroups", "shader-f16"])));
+        adopt_library_fields(&mut ten, &d);
+        assert_eq!(ten["webgpu"]["features"], json!(["subgroups", "shader-f16", "texture-component-swizzle"]));
+        let mut bare = win("10.0.0", None);
+        adopt_library_fields(&mut bare, &d);
+        assert_eq!(bare["webgpu"]["features"], json!(["shader-f16", "subgroups", "texture-component-swizzle"]));
+        // Another GPU, a host-own list and an operator's own capture stay as they are.
+        let mut other = win("19.0.0", Some(json!(["subgroups"])));
+        other["webgpu"]["architecture"] = json!("xe-lpg");
+        let mut own = win("19.0.0", Some(json!(["subgroups"])));
+        own["_meta"]["gpu_preset_id"] = json!("my capture");
+        for mut keep in [other, win("19.0.0", Some(json!([]))), own] {
+            let before = keep.clone();
+            adopt_library_fields(&mut keep, &d);
+            assert_eq!(keep, before);
+        }
     }
 
     #[test]

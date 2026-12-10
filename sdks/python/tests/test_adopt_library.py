@@ -60,6 +60,49 @@ class AdoptLibraryTest(unittest.TestCase):
         self.assertEqual(own["webgpu"], {"vendor": "nvidia", "architecture": "ampere"})
 
 
+class AdoptWebGpuFeaturesTest(unittest.TestCase):
+    """#229: Chrome 158 reports subgroup-size-control and texture-compression-unaligned on Windows 11."""
+
+    def setUp(self):
+        self.lib = Path(tempfile.mkdtemp(prefix="shardx-lib-"))
+        (self.lib / "win-iris-xe.json").write_text(json.dumps({"webgpu": {"vendor": "intel", "architecture": "gen-12lp",
+            "features": ["shader-f16", "subgroups", "texture-component-swizzle", "texture-compression-unaligned",
+                         "subgroup-size-control"]}}))
+
+    @staticmethod
+    def win(version, features):
+        w = {"vendor": "intel", "architecture": "gen-12lp"}
+        if features is not None:
+            w["features"] = features
+        return {"_meta": {"gpu_preset_id": "win-iris-xe"}, "navigator": {"platform": "Windows", "platform_version": version},
+                "client_hints": {"platform_version": version}, "webgpu": w}
+
+    def test_the_same_gpu_gains_them_at_the_end_once(self):
+        eleven = self.win("19.0.0", ["subgroups", "shader-f16", "clip-distances"])
+        adopt_library_fields(eleven, self.lib)
+        adopt_library_fields(eleven, self.lib)
+        self.assertEqual(eleven["webgpu"]["features"], ["subgroups", "shader-f16", "clip-distances",
+                         "texture-component-swizzle", "texture-compression-unaligned", "subgroup-size-control"])
+
+    def test_windows_10_takes_the_rest_only(self):
+        ten = self.win("10.0.0", ["subgroups", "shader-f16"])
+        adopt_library_fields(ten, self.lib)
+        self.assertEqual(ten["webgpu"]["features"], ["subgroups", "shader-f16", "texture-component-swizzle"])
+        bare = self.win("10.0.0", None)
+        adopt_library_fields(bare, self.lib)
+        self.assertEqual(bare["webgpu"]["features"], ["shader-f16", "subgroups", "texture-component-swizzle"])
+
+    def test_another_gpu_a_host_list_and_an_own_capture_stay(self):
+        other = self.win("19.0.0", ["subgroups"])
+        other["webgpu"]["architecture"] = "xe-lpg"
+        own = self.win("19.0.0", ["subgroups"])
+        own["_meta"]["gpu_preset_id"] = "my capture"
+        for keep in (other, self.win("19.0.0", []), own):
+            before = json.dumps(keep)
+            adopt_library_fields(keep, self.lib)
+            self.assertEqual(json.dumps(keep), before)
+
+
 class AdoptLaptopTest(unittest.TestCase):
     R = "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)"
 

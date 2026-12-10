@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { isAndroidRelease } from "./randomize.js";
+import { claimsWindows10, isAndroidRelease, WINDOWS11_WEBGPU_FEATURES } from "./randomize.js";
 import { RETIRED_TEMPLATES, type Runtime } from "./runtime.js";
 
 const NOISE_VECTORS = ["canvas", "webgl", "audio", "client_rects", "sensors", "fonts"] as const;
@@ -239,7 +239,8 @@ export function applyChromeBrand(config: Record<string, unknown>): void {
 /**
  * Copy into a saved profile what its library template gained after it was
  * frozen: fonts, fonts_local and webgpu.features where the profile has none,
- * and the adapter's subgroup sizes for the same claimed GPU (the template's win). The template is
+ * the WebGPU features the template gained and the adapter's subgroup sizes for
+ * the same claimed GPU (the template's win). The template is
  * found by `_meta.gpu_preset_id`, else by `name`; a profile with no template
  * is left as it is. Mutates `config` in place. SDK equivalent of the
  * launcher's `adopt_value`.
@@ -269,10 +270,24 @@ export function adoptLibraryFields(config: Record<string, unknown>, fingerprints
   const w = config["webgpu"] as Record<string, unknown> | undefined;
   const sw = src["webgpu"] as Record<string, unknown> | undefined;
   if (!w || typeof w !== "object" || !sw || typeof sw !== "object") return;
-  if (w["features"] === undefined && sw["features"] !== undefined) w["features"] = sw["features"];
+  const win10 = claimsWindows10(config);
+  const windows11Only = (f: unknown) => win10 && typeof f === "string" && WINDOWS11_WEBGPU_FEATURES.includes(f);
+  if (w["features"] === undefined && sw["features"] !== undefined) {
+    const f = sw["features"];
+    w["features"] = Array.isArray(f) ? f.filter((x) => !windows11Only(x)) : f;
+  }
+  const sameGpu = ["vendor", "architecture"].every((k) => w[k] !== undefined && w[k] === sw[k]);
+  // WebGPU features the template gained for the same GPU (#229: Chrome 158 reports
+  // subgroup-size-control and texture-compression-unaligned): added at the end, never
+  // removed; a Windows 10 claim does not take Windows 11's. An empty list is the host's own.
+  const have = w["features"], want = sw["features"];
+  if (sameGpu && Array.isArray(have) && have.length > 0 && Array.isArray(want)) {
+    for (const f of want) {
+      if (typeof f === "string" && !have.includes(f) && !windows11Only(f)) have.push(f);
+    }
+  }
   // The template's subgroup sizes win for the same claimed GPU, over a stored null or a
   // pre-157 capture (D3D12 max was 128 then); a null in the template changes nothing.
-  const sameGpu = ["vendor", "architecture"].every((k) => w[k] !== undefined && w[k] === sw[k]);
   for (const k of ["subgroupMinSize", "subgroupMaxSize"]) {
     if (sameGpu && Number.isInteger(sw[k])) w[k] = sw[k];
   }
