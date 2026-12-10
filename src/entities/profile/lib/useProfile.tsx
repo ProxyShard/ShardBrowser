@@ -185,6 +185,19 @@ const folderInTrash = (e: unknown) => reason(e).includes(TEAM_REFUSALS.folderInT
 // The store's bus listeners are registered once, by the first `init`.
 let wired = false;
 
+// Reads finish out of order. Remember the last successful read of each list
+// so a late reply cannot replace fresher rows, even if another read fails.
+let listRead = 0;
+let profilesRead = 0;
+let proxiesRead = 0;
+let spaceMovedAt = 0;
+
+function takeProxies(read: number, current: ProxyEntry[], rows: ProxyEntry[]): ProxyEntry[] {
+  if (read <= spaceMovedAt || read <= proxiesRead) return current;
+  proxiesRead = read;
+  return shareRows(current, livingProxies(rows), sameJson);
+}
+
 /// Profile data and every call to the backend. List and editor state (search,
 /// Folder, selection, the open editor) live in `useProfileUi`.
 export type ProfileStore = {
@@ -709,6 +722,7 @@ export const useProfile = create<ProfileStore>((set, get) => ({
 
   init: async () => {
     if (get().status === "loading" || get().status === "ready") return;
+    const read = ++listRead;
     set({ status: "loading" });
     // Whether a password may be set, for the rows' menus.
     loadProfilePasswords();
@@ -722,7 +736,12 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       // A proxy saved from a profile's select has already been read back here.
       storeBus.on("proxies", (from) => {
         if (from === "profiles") return;
-        void proxyList().then((proxies) => set({ proxies: shareRows(get().proxies, livingProxies(proxies), sameJson) })).catch(() => {});
+        const read = ++listRead;
+        void proxyList().then((rows) => {
+          const current = get().proxies;
+          const proxies = takeProxies(read, current, rows);
+          if (proxies !== current) set({ proxies });
+        }).catch(() => {});
       });
       // Its own changes are already on screen: only another store's reloads (PERF-13).
       storeBus.on("profiles", (from) => { if (from !== "profiles") void get().reload(); });
@@ -736,23 +755,43 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       const [profiles, proxies, fingerprints] = await Promise.all([
         profileList(), proxyList(), fingerprintList(), useTags.getState().load(), loadFolders(),
       ]);
-      set({ profiles, proxies: livingProxies(proxies), fingerprints, status: "ready" });
+      if (read <= spaceMovedAt) return;
+      const current = get();
+      const initial: Partial<ProfileStore> = {
+        proxies: takeProxies(read, current.proxies, proxies), fingerprints, status: "ready", error: null,
+      };
+      // A live refresh may already have loaded the profile rows during setup.
+      if (read > profilesRead) {
+        profilesRead = read;
+        initial.profiles = profiles;
+      }
+      set(initial);
     } catch (e) {
+      if (read <= spaceMovedAt) return;
       set({ status: "error", error: String(e) });
       reportLoadError("profiles", t("useProfile.loadFailed"), e);
     }
   },
 
   reload: async () => {
+    const read = ++listRead;
     try {
       const [profiles, proxies] = await Promise.all([profileList(), proxyList()]);
+      if (read <= spaceMovedAt) return;
       // Pending edits, rows on their way in and rows on their way to the
       // Trash stay as the user sees them; a row that did not change keeps its
       // object, so its memoized row does not render again (PERF-13).
-      const nextProfiles = shareRows(get().profiles, localView(profiles, leaving), sameMeta);
-      const nextProxies = shareRows(get().proxies, livingProxies(proxies), sameJson);
-      if (nextProfiles !== get().profiles || nextProxies !== get().proxies) set({ profiles: nextProfiles, proxies: nextProxies });
-    } catch (e) { toast.fail({ title: t("useProfile.refreshFailed"), detail: e }); }
+      const current = get();
+      let nextProfiles = current.profiles;
+      if (read > profilesRead) {
+        profilesRead = read;
+        nextProfiles = shareRows(current.profiles, localView(profiles, leaving), sameMeta);
+      }
+      const nextProxies = takeProxies(read, current.proxies, proxies);
+      if (nextProfiles !== current.profiles || nextProxies !== current.proxies) set({ profiles: nextProfiles, proxies: nextProxies });
+    } catch (e) {
+      if (read > spaceMovedAt && read > profilesRead) toast.fail({ title: t("useProfile.refreshFailed"), detail: e });
+    }
   },
 
   // 2s poll for real child status. Uptime is anchored to the moment the engine
@@ -1807,6 +1846,7 @@ onRegistry((folderRegistry) => useProfile.setState({ folderRegistry }));
 
 // Another space: its list is read afresh, and nothing of the old one shows meanwhile.
 onSpaceMoved(() => {
+  spaceMovedAt = listRead;
   const was = useProfile.getState().status;
   useProfile.setState({
     status: "idle", error: null, profiles: [], proxies: [], folderRegistry: [],

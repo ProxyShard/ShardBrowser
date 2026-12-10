@@ -158,6 +158,45 @@ test("a team entered while its server is down says nothing was read yet", async 
   await expect(page.locator("[role='row'][data-profile-id='tp-ads-1']")).toBeVisible();
 });
 
+test("a late profile refresh does not bring back a profile deleted by a teammate", async ({ page }) => {
+  await inTeam(page);
+
+  type WithHeldReply = M & { __releaseProfileList: () => void };
+  const oldIds = await page.evaluate(async () => {
+    const w = window as unknown as WithHeldReply;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const held = new Promise<void>((resolve) => { w.__releaseProfileList = resolve; });
+    let capture!: (ids: string[]) => void;
+    const captured = new Promise<string[]>((resolve) => { capture = resolve; });
+    ipc.invoke = async (cmd, args) => {
+      if (cmd !== "profile_list") return invoke(cmd, args);
+      ipc.invoke = invoke;
+      const rows = await invoke(cmd, args) as { id: string }[];
+      capture(rows.map((r) => r.id));
+      await held;
+      return rows;
+    };
+    w.__shardxMock.emit("store-changed", "profiles");
+    return captured;
+  });
+  expect(oldIds).toContain(ETSY_MAIN);
+
+  await page.evaluate(async (id) => {
+    const { __TAURI_INTERNALS__: ipc, __shardxMock: mock } = window as unknown as M;
+    await ipc.invoke("profile_delete", { id, epoch: mock.epoch });
+    mock.emit("store-changed", "profiles");
+  }, ETSY_MAIN);
+  await expect(row(page, ETSY_MAIN)).toHaveCount(0);
+
+  await page.evaluate(async () => {
+    (window as unknown as WithHeldReply).__releaseProfileList();
+    // Deliver the held IPC result and let the resulting render finish.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(row(page, ETSY_MAIN)).toHaveCount(0);
+});
+
 test("tags and folders changed elsewhere are read again", async ({ page }) => {
   await openApp(page, { section: "profiles" });
   await expect(row(page, SANDBOX)).toBeVisible();
