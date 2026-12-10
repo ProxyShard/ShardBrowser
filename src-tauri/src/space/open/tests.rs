@@ -384,15 +384,22 @@ async fn quitting_sends_the_open_team_profiles_back_and_wipes_them_first() {
     assert!(!any_open());
 }
 
-/// A copy a dead launcher left: marker, browser data, and a browser still up.
+/// A saved marker and browser data left by a dead launcher.
 #[cfg(unix)]
-fn left_behind(t: &Team, id: &str, base: Option<u64>) -> u32 {
+fn orphaned_copy(t: &Team, id: &str, base: Option<u64>) -> PathBuf {
     let dir = t.copy(id);
     let store = dir.join("udd/Default/Local Storage/leveldb");
     fs::create_dir_all(&store).unwrap();
     fs::write(store.join("000003.log"), id.as_bytes()).unwrap();
     let m = Marker { home: Home::team(&t.team_id), id: id.to_string(), name: id.to_string(), base, nonce: format!("n-{id}"), own: None, browser: None };
     fs::write(dir.join(MARKER), serde_json::to_vec(&m).unwrap()).unwrap();
+    dir
+}
+
+/// A copy a dead launcher left with a browser still up.
+#[cfg(unix)]
+fn left_behind(t: &Team, id: &str, base: Option<u64>) -> u32 {
+    let dir = orphaned_copy(t, id, base);
     let pid = stray_sleep();
     let host = crate::reset::this_host().unwrap();
     std::os::unix::fs::symlink(format!("{host}-{pid}"), dir.join("udd/SingletonLock")).unwrap();
@@ -926,19 +933,18 @@ async fn a_copy_being_reaped_is_left_to_its_reaper_and_an_old_reaper_leaves_a_ne
 async fn a_reaper_stops_sending_at_its_limit_and_keeps_the_copy_for_the_next_start() {
     let t = Team::new(&everything()).await;
     let id = t.profile().await;
-    let pid = left_behind(&t, &id, Some(0));
+    // The upload budget starts after browser shutdown.
+    let copy = orphaned_copy(&t, &id, Some(0));
     TeamClient::for_team(&t.team_id).unwrap().call(Method::POST, &Team::lease_path(&id), None).await.unwrap();
     // A server that takes the connection and never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     team::set_server(&t.team_id, &format!("http://{}", silent.local_addr().unwrap()));
-    let copy = t.copy(&id);
     let s = Session::adopt(read_marker(&copy).unwrap(), copy.clone(), take_reaping(&copy).unwrap());
     let started = Instant::now();
     let outcome = s.close_orphan(Some(Duration::from_secs(1))).await;
     let took = started.elapsed();
     assert_eq!(outcome, Outcome::Unsent("the team server did not take it in time".into()));
     assert!(took < Duration::from_secs(1) + Duration::from_secs(3), "{took:?}");
-    assert!(!alive(pid));
     assert!(read_marker(&copy).is_some_and(|m| m.base == Some(0)), "kept, marked as it was");
     assert!(copy.join("udd/Default/Local Storage/leveldb/000003.log").exists());
     assert!(!t.is_open(&id));

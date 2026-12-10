@@ -63,6 +63,8 @@ test("a team profile on a proxy the member can't see reads Hidden proxy, and sta
   const etsy = row(page, "tp-shop-1");
   await expect(etsy.locator("[data-cell='proxy']")).toHaveText("Hidden proxy");
   await expect(etsy.locator("[data-cell='status']")).not.toContainText("Proxy missing");
+  // Wait until the launcher reads the new Create grant before opening the menu.
+  await expect(page.getByRole("button", { name: "New profile", exact: true })).toBeEnabled();
   // Its copy would be bound to a proxy this member may not see: refused before anything shows.
   await etsy.click({ button: "right" });
   await expect(item(page, /^Clone/)).toHaveAttribute("aria-disabled", "true");
