@@ -589,6 +589,11 @@ export const handlers: Record<string, Handler> = {
   profile_list: (_a, { state }) => state.order.map((id) => metaOf(state.profiles[id])),
   // A protected profile's answer is a stub: its name and the open part of `_meta` (#127).
   profile_get: ({ id }, { state }) => { const p = profile(state, id); return p._meta.lock ? stubOf(p) : p; },
+  // A team editing conflict reads the server's current settings.
+  profile_get_for_edit: ({ id }, { state }) => {
+    if (!teamInUse(state)) throw "this profile refresh requires a team space";
+    return profile(state, id);
+  },
   profile_save: ({ payload, password }, ctx) => {
     // `window.__shardxMockSaveFails = true` makes saves fail as a full disk would.
     if ((window as { __shardxMockSaveFails?: boolean }).__shardxMockSaveFails) throw "No space left on device (os error 28)";

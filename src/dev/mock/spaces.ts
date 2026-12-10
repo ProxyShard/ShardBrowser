@@ -178,11 +178,14 @@ export function mirror(state: MockState): void {
   });
 }
 
-/** The refusal a write gets before anything is written (space::window_ticket, then the team's reach). */
+/** The refusal an edition-bound request gets before it runs. */
 export function refusal(state: MockState, cmd: string, args: Record<string, unknown>): string | null {
-  if (!EPOCH_WRITES.has(cmd)) return null;
+  const editRead = cmd === "profile_get_for_edit";
+  if (!EPOCH_WRITES.has(cmd) && !editRead) return null;
   const asked = args.epoch;
+  if (editRead && typeof asked !== "number") return SPACE_REFUSALS.noEpoch;
   if (typeof asked === "number" && asked !== epoch) return SPACE_REFUSALS.spaceChanged;
+  if (editRead) return null;
   const team = teamInUse(state);
   if (!team) return null;
   if (typeof asked !== "number") return SPACE_REFUSALS.noEpoch;

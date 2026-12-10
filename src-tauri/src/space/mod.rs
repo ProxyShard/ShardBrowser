@@ -408,10 +408,16 @@ pub mod profile {
     /// The settings to change and save whole: a team's as its server has them now.
     pub async fn fetch_for_edit(t: &Ticket, id: &str) -> Result<StoredProfile> {
         match t.team() {
-            Some(team) => Ok(write::read_for_edit(team, id).await?),
+            Some(team) => Ok(write::read_for_edit(team, id, None).await?),
             None if !local::exists(id) => Err(missing_here(id)),
             None => local::load_raw(id),
         }
+    }
+
+    /// Current settings for an edit conflict, in the workspace that opened it.
+    pub async fn fetch_current_for_edit(t: &Ticket, id: &str) -> Result<StoredProfile> {
+        let team = t.team().ok_or(CmdError::NotOffered("this profile refresh requires a team space"))?;
+        Ok(write::read_for_edit(team, id, Some(t)).await?)
     }
 
     /// A new profile's door, asked before anything made for it (a proxy) is stored.

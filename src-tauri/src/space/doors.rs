@@ -128,6 +128,7 @@ const RULES: &[(&str, Need)] = &[
     // Profiles.
     ("profile_list", SEE_P),
     ("profile_get", SEE_P),
+    ("profile_get_for_edit", SEE_P),
     // A password-protected profile is this machine's own: no team profile has one (#127).
     ("profile_protect", Off),
     ("profile_unprotect", Off),
