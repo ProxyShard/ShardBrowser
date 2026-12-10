@@ -223,6 +223,81 @@ fn a_cookie(domain: &str, name: &str, value: &str) -> cookies::Cookie {
     serde_json::from_value(json!({ "domain": domain, "name": name, "value": value, "expires": 4_000_000_000.0 })).unwrap()
 }
 
+#[tokio::test]
+async fn a_team_session_with_a_pack_error_is_kept_and_sent_on_retry() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let store = opened.udd.join("Default/Local Storage/leveldb");
+    fs::create_dir_all(&store).unwrap();
+    let data = store.join("000003.log");
+    fs::write(&data, b"kept after packing failed").unwrap();
+    let copy = t.copy(&id);
+    let archive = copy.join(ARCHIVE);
+    fs::create_dir(&archive).unwrap();
+
+    let outcome = opened.hand.finish().await;
+    assert!(matches!(outcome, Outcome::Unsent(ref why) if why.contains(ARCHIVE)), "{outcome:?}");
+    assert_eq!(fs::read(&data).unwrap(), b"kept after packing failed");
+    assert_eq!(read_marker(&copy).unwrap().base, Some(0));
+    assert_eq!(t.session_rev(&id).await, 0);
+    assert_eq!(t.row(&id).await["open_on"]["device_id"], team::device_id());
+
+    fs::remove_dir(&archive).unwrap();
+    sweep();
+    until("the retry finished", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Saved(1));
+    t.assert_nothing_here(&id);
+    assert!(t.row(&id).await["open_on"].is_null());
+
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    assert_eq!(fs::read(&data).unwrap(), b"kept after packing failed");
+    assert_eq!(opened.hand.finish().await, Outcome::Saved(2));
+}
+
+#[tokio::test]
+async fn a_discard_during_close_wipes_a_team_session_with_a_pack_error() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    let session = find(&Home::team(&t.team_id), &id).unwrap();
+    fs::create_dir(session.archive()).unwrap();
+    let renewing = session.renewing.lock().await;
+
+    let (outcome, ()) = tokio::join!(opened.hand.finish(), async {
+        until("waiting for renewal to stop", Duration::from_secs(10), || session.state().stopped).await;
+        session.ask(End::Discard);
+        drop(renewing);
+    });
+    assert_eq!(outcome, Outcome::Discarded);
+    t.assert_nothing_here(&id);
+    assert_eq!(t.session_rev(&id).await, 0);
+}
+
+#[tokio::test]
+async fn a_revoked_team_session_with_a_pack_error_is_wiped_on_recovery() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    let (start, _) = passes(&t.team_id, &id, false).await.unwrap();
+    let opened = open_team(&t.team_id, &start, false).await.unwrap();
+    fs::create_dir(t.copy(&id).join(ARCHIVE)).unwrap();
+    assert!(matches!(opened.hand.finish().await, Outcome::Unsent(_)));
+
+    // The member was withdrawn after the session left the open list.
+    assert!(team::revoke(&t.team_id, |_, _| true).unwrap().is_some());
+    sweep();
+    until("the withdrawn copy wiped", Duration::from_secs(20), || outcomes(&id).len() == 2).await;
+    assert_eq!(outcomes(&id)[1], Outcome::Discarded);
+    t.assert_nothing_here(&id);
+    assert_eq!(t.session_rev(&id).await, 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_closed_profile_is_sent_back_and_nothing_of_it_stays() {

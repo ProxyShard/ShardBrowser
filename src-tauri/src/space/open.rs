@@ -110,8 +110,7 @@ pub enum Outcome {
     /// Saved from another device meanwhile: the server's copy stays, this one goes.
     Stale,
     NotSaved(String),
-    /// Not sent in time, the server out of reach: the copy is kept here, and
-    /// the next start sends it.
+    /// Not sent: the copy is kept here, and the next start sends it.
     Unsent(String),
     Discarded,
     Kept,
@@ -920,9 +919,22 @@ impl Session {
             End::Keep => Outcome::Kept,
             End::Discard => Outcome::Discarded,
         };
-        // Kept: the lease stays, so nobody opens the older session meanwhile.
-        let keep = end == End::Keep || matches!(outcome, Outcome::Unsent(_));
         self.stop_watch().await;
+        // A close request or membership change may have arrived while packing,
+        // uploading or waiting for a renewal to finish.
+        let outcome = match outcome {
+            Outcome::NotSaved(_) | Outcome::Unsent(_) | Outcome::Kept => {
+                let requested = self.state().end;
+                match requested.max(self.stored_team_end()) {
+                    Some(End::Discard) => Outcome::Discarded,
+                    Some(End::Keep) => Outcome::Kept,
+                    _ => outcome,
+                }
+            }
+            outcome => outcome,
+        };
+        // Kept: the lease stays, so nobody opens the older session meanwhile.
+        let keep = matches!(outcome, Outcome::Kept | Outcome::Unsent(_));
         match (keep, by) {
             (true, _) => {}
             (_, None) => self.give_back().await,
@@ -961,11 +973,17 @@ impl Session {
             return Outcome::NotSaved("it had not finished opening".into());
         };
         let (udd, zip) = (self.udd(), self.archive());
-        let packed = tokio::task::spawn_blocking(move || pack::pack(&udd, &zip, BUDGET)).await;
+        let packed = tokio::task::spawn_blocking(move || pack::pack(&udd, &zip, BUDGET))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
         let packed = match packed {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => return Outcome::NotSaved(format!("{e:#}")),
-            Err(e) => return Outcome::NotSaved(e.to_string()),
+            Ok(p) => p,
+            Err(e) => {
+                // A partial archive is disposable. The team session it came from is not.
+                let _ = fs::remove_file(self.archive());
+                return self.unsent(format!("{e:#}"));
+            }
         };
         eprintln!("[launcher] {}: session packed, {} KB", self.id, packed.size / 1024);
         if !packed.left_out.is_empty() {
@@ -975,10 +993,6 @@ impl Session {
                 packed.left_out.len()
             ));
         }
-        // Asked meanwhile not to send it: it is not sent.
-        if self.state().end == Some(End::Discard) {
-            return Outcome::Discarded;
-        }
         const LATE: &str = "the team server did not take it in time";
         if by.is_some_and(|by| tokio::time::Instant::now() >= by) {
             return self.unsent(LATE.into());
@@ -986,9 +1000,11 @@ impl Session {
         let mut wait = RESEND_FIRST;
         let mut warned = false;
         let outcome = loop {
-            // Asked not to send it, or another device has it now.
-            if self.state().end == Some(End::Discard) {
-                break Outcome::Discarded;
+            // A revocation discards it. A replaced invite keeps it for the new token.
+            match self.state().end {
+                Some(End::Discard) => break Outcome::Discarded,
+                Some(End::Keep) => break Outcome::Kept,
+                _ => {}
             }
             let sent = self.send_once(base);
             let got = match by {
@@ -1391,9 +1407,8 @@ impl Session {
     async fn close_orphan(self: Arc<Self>, limit: Option<Duration>) -> Outcome {
         let spawned = self.state().browser;
         crate::process::end_browser(&self.udd(), spawned).await;
-        // Kept for the team's new invite: neither sent nor wiped until it is pasted.
-        if self.waits_for_invite() {
-            self.ask(End::Keep);
+        if let Some(end) = self.stored_team_end() {
+            self.ask(end);
             return self.finish_by(None).await;
         }
         let by = limit.map(|l| tokio::time::Instant::now() + l);
@@ -1422,9 +1437,17 @@ impl Session {
 }
 
 impl Session {
-    /// Its team re-issued the token: the copy waits for the new invite.
-    fn waits_for_invite(&self) -> bool {
-        !self.home.mine && crate::team::link(&self.home.team).ok().flatten().is_some_and(|l| l.needs_invite && !l.revoked)
+    /// What a saved membership change means for a team copy.
+    fn stored_team_end(&self) -> Option<End> {
+        if self.home.mine {
+            return None;
+        }
+        match crate::team::link(&self.home.team) {
+            Ok(Some(link)) if link.revoked => Some(End::Discard),
+            Ok(Some(link)) if link.needs_invite => Some(End::Keep),
+            Ok(None) => Some(End::Discard),
+            _ => None,
+        }
     }
 }
 
