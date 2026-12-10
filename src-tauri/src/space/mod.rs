@@ -218,8 +218,8 @@ pub async fn join(server: &str, token: &str) -> Result<crate::team::SpaceState> 
 
 /// After the space moved: only the team in use is held, and it is read now.
 pub async fn settle() {
+    cache::retain_active();
     let team = team_now();
-    cache::keep_only(team.as_deref());
     let tell = live::default_tell();
     if let Some(team) = &team {
         cache::reload(team, tell.clone()).await;
