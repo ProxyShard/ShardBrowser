@@ -14,7 +14,8 @@ import { LoadError, LoadingRows } from "../../shared/ui/ListStates";
 import { useListLayout, type ListColumnDef } from "../../shared/ui/listHeader";
 import { rowActionIcons } from "../../shared/ui/rowActionIcons";
 import { useArrivedIds } from "../../shared/hooks/useArrivedIds";
-import { activeTeam, useSpace, type TeamLink } from "../../entities/space";
+import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
+import { activeTeam, memberAccess, readAccess, useAccess, useSpace, type TeamLink } from "../../entities/space";
 import { leaveList, useProfile, useProfileUi } from "../../entities/profile";
 import {
   RightsGrid, TEAM_ACTIONS, TeamFolderGlyph, actionName, summarize, teamError, useTeamAdmin,
@@ -192,7 +193,30 @@ export function TeamPage() {
       </>
     );
   }
-  return <TeamView key={team.id} team={team} />;
+  return team.admin ? <TeamView key={team.id} team={team} /> : <MemberTeamView key={team.id} team={team} />;
+}
+
+function MemberTeamView({ team }: { team: TeamLink }) {
+  const t = useT();
+  const access = useAccess((s) => memberAccess(s.read, team));
+  return (
+    <>
+      <PageHeader
+        title={team.name}
+        help={{ title: t("pageHelp.team.title"), body: t("pageHelp.team.memberBody") }}
+        after={<ServerFact server={team.server} />}
+      />
+      <PageBody scrollKey={`team:${team.id}`}>
+        {access && access.error !== null ? (
+          <LoadError what={t("team.accessWhat")} error={access.error} onRetry={() => void readAccess()} />
+        ) : access?.grants ? (
+          <AccessSection grants={access.grants} />
+        ) : (
+          <LoadingRows rows={4} rowHeight={36} />
+        )}
+      </PageBody>
+    </>
+  );
 }
 
 /** A list row by its id, where the keyboard goes when what held it is gone. */
@@ -203,10 +227,22 @@ function TeamView({ team }: { team: TeamLink }) {
   const t = useT();
   const load = useTeamAdmin((s) => s.load);
   const status = useTeamAdmin((s) => (s.teamId === team.id ? s.status : "loading"));
-  const error = useTeamAdmin((s) => s.error);
+  const error = useTeamAdmin((s) => (s.teamId === team.id ? s.error : null));
   const overview = useTeamAdmin((s) => (s.teamId === team.id ? s.overview : null));
-  const access = useTeamAdmin((s) => (s.teamId === team.id ? s.access : null));
-  useEffect(() => { void load(team.id, team.admin); }, [load, team.id, team.admin]);
+  useEffect(() => { void load(team.id); }, [load, team.id]);
+  const reach = useSpace((s) => s.state?.team_status?.state);
+  const previousReach = useRef(reach);
+  useEffect(() => {
+    const was = previousReach.current;
+    previousReach.current = reach;
+    if (reach === "ready" && (was === "offline" || was === "refused")) void load(team.id);
+  }, [load, reach, team.id]);
+
+  const refresh = () => {
+    const now = activeTeam(useSpace.getState().state);
+    if (now?.id === team.id && now.admin) void load(now.id);
+  };
+  useStoreChanged(refresh, ["folders"]);
 
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const life = useDialogLife(dialog != null);
@@ -233,16 +269,15 @@ function TeamView({ team }: { team: TeamLink }) {
     }));
   };
   const name = overview?.team.name ?? team.name;
-  const retry = () => void load(team.id, team.admin);
 
   // Add member asked for from the palette: opened once the page has the team.
   const askAdd = useTeamAsk((s) => s.addMember);
   useEffect(() => {
-    if (!askAdd || !team.admin || !overview) return;
+    if (!askAdd || !overview) return;
     useTeamAsk.getState().askAddMember(false);
     after.current = () => null;
     setDialog({ kind: "add" });
-  }, [askAdd, team.admin, overview]);
+  }, [askAdd, overview]);
 
   const memberBack = (m: TeamMember) => () => rowIn("members", m.id);
   const folderBack = useRef<string | null>(null);
@@ -251,9 +286,9 @@ function TeamView({ team }: { team: TeamLink }) {
     <>
       <PageHeader
         title={name}
-        help={{ title: t("pageHelp.team.title"), body: team.admin ? t("pageHelp.team.body") : t("pageHelp.team.memberBody") }}
+        help={{ title: t("pageHelp.team.title"), body: t("pageHelp.team.body") }}
         after={<ServerFact server={team.server} />}
-        actions={team.admin && overview ? (
+        actions={overview ? (
           <>
             <Button variant="primary" mode="filled" size="xsmall" leftIcon={<AddIcon className="size-3.5" />} onClick={() => open({ kind: "add" })}>
               {t("team.addMember")}
@@ -263,12 +298,9 @@ function TeamView({ team }: { team: TeamLink }) {
         ) : undefined}
       />
       <PageBody scrollKey={`team:${team.id}`}>
-        {status === "error" ? (
-          <LoadError what={team.admin ? t("team.overviewWhat") : t("team.accessWhat")} error={error} onRetry={retry} />
-        ) : status !== "ready" ? (
-          <LoadingRows rows={4} rowHeight={36} />
-        ) : team.admin && overview ? (
+        {overview ? (
           <div className="flex flex-col gap-6">
+            {error !== null && <LoadError what={t("team.overviewWhat")} error={error} onRetry={refresh} />}
             {overview.members.length === 0 && <FirstSteps />}
             <MembersSection
               members={overview.members}
@@ -285,8 +317,10 @@ function TeamView({ team }: { team: TeamLink }) {
               }}
             />
           </div>
+        ) : status === "error" ? (
+          <LoadError what={t("team.overviewWhat")} error={error} onRetry={refresh} />
         ) : (
-          <AccessSection grants={access ?? []} />
+          <LoadingRows rows={4} rowHeight={36} />
         )}
       </PageBody>
 
