@@ -3,7 +3,7 @@
 import type { MockState, StoredProfile } from "./fixtures";
 import type { Ctx } from "./handlers";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
-import type { SpaceState, TeamStatus } from "../../entities/space/model/types";
+import type { SpaceState, TeamLink, TeamStatus, TeamStatusEvent, TeamWorkspace } from "../../entities/space/model/types";
 import { EPOCH_WRITES, SPACE_REFUSALS } from "../../shared/api/epochWrites";
 import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
 import { TEAM_WARNINGS } from "../../shared/api/backendWarnings";
@@ -29,8 +29,9 @@ const secsOf = (stamp: string | null): number | null => {
   return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : null;
 };
 
-/** Up by one each time the space in use changes (team.rs SPACE_EPOCH). */
+/** Up by one each time the active workspace changes (team.rs SPACE_EPOCH). */
 let epoch = 1;
+let admission: TeamWorkspace | undefined;
 /** Each team's reach, as its last read of the lists found it. */
 const reach: Record<string, TeamStatus> = {};
 
@@ -48,6 +49,23 @@ export function spaceInUse(state: MockState): Space {
 export function teamInUse(state: MockState): string | null {
   const sp = spaceInUse(state);
   return sp.kind === "team" ? sp.team_id : null;
+}
+
+function teamLink(state: MockState, link: NonNullable<MockState["teams"]>[number]): TeamLink {
+  const me = state.teamServers?.[link.id]?.me;
+  return { member_id: link.admin ? "admin" : me ?? "", perm_key: "mock-perm-key", ...link };
+}
+
+function activeWorkspace(state: MockState): TeamWorkspace | undefined {
+  const team = (state.teams ?? []).find((link) => link.id === teamInUse(state));
+  if (!team) return;
+  const { id, member_id, perm_key } = teamLink(state, team);
+  return { team_id: id, member_id, perm_key, epoch };
+}
+
+function tellReach(state: MockState, status: TeamStatus, emit: Ctx["emit"]): void {
+  const workspace = activeWorkspace(state);
+  if (workspace) emit("team-status", { workspace, status: { ...status } } satisfies TeamStatusEvent);
 }
 
 /** A team's reach; on first asking, what entering it found. `__shardxMockTeamStatus`, set
@@ -117,9 +135,11 @@ const takeOwn = (state: MockState): SpaceData => Object.fromEntries(OWN.map((k) 
 export function settle(state: MockState, emit?: Ctx["emit"]): boolean {
   const want = keyOf(spaceInUse(state));
   const have = state.dataOf ?? "personal";
-  if (want === have) return false;
-  const kept = (state.spaceData ??= {});
-  kept[have] = takeOwn(state);
+  const nextAdmission = activeWorkspace(state);
+  const sameTeamChanged = admission && nextAdmission && admission.team_id === nextAdmission.team_id
+    && (admission.member_id !== nextAdmission.member_id || admission.perm_key !== nextAdmission.perm_key);
+  admission = nextAdmission;
+  if (want === have && !sameTeamChanged) return false;
   // As cache.rs keep(): entering a team reads its lists, and the status that moved is told.
   const was = reach[want];
   delete reach[want];
@@ -127,14 +147,18 @@ export function settle(state: MockState, emit?: Ctx["emit"]): boolean {
   // A server that never answered gave nothing to show: its cache is empty.
   const never = !!now && now.state !== "ready" && now.synced_at === undefined;
   if (never) unread.add(want);
-  const next = kept[want] ?? (want === "personal" || never ? emptyData() : teamSeed(state, want));
-  delete kept[want];
-  Object.assign(state, next);
-  if (!next.folders) delete state.folders;
-  if (!next.tags) delete state.tags;
-  state.dataOf = want;
+  if (want !== have) {
+    const kept = (state.spaceData ??= {});
+    kept[have] = takeOwn(state);
+    const next = kept[want] ?? (want === "personal" || never ? emptyData() : teamSeed(state, want));
+    delete kept[want];
+    Object.assign(state, next);
+    if (!next.folders) delete state.folders;
+    if (!next.tags) delete state.tags;
+    state.dataOf = want;
+  }
   epoch++;
-  if (now && emit && (was?.state !== now.state || was?.error !== now.error)) emit("team-status", { ...now });
+  if (now && emit && (was?.state !== now.state || was?.error !== now.error)) tellReach(state, now, emit);
   return true;
 }
 
@@ -195,10 +219,7 @@ export function refusal(state: MockState, cmd: string, args: Record<string, unkn
 export function spaceStateOf(state: MockState): SpaceState {
   settle(state);
   const space = spaceInUse(state);
-  const teams = (state.teams ?? []).map((t) => {
-    const me = state.teamServers?.[t.id]?.me;
-    return { member_id: t.admin ? "admin" : me ?? "", perm_key: "mock-perm-key", ...t };
-  });
+  const teams = (state.teams ?? []).map((t) => teamLink(state, t));
   return {
     space, teams, device_name: "Mock-MacBook", epoch,
     ...(space.kind === "team" ? { team_status: { ...statusOf(space.team_id) } } : {}),
@@ -231,7 +252,7 @@ export function setTeamStatus(state: MockState, next: Partial<TeamStatus>, emit:
     ...(next.synced_at !== undefined ? { synced_at: next.synced_at } : {}),
   };
   reach[team] = now;
-  if (was.state !== now.state || was.error !== now.error) emit("team-status", { ...now });
+  if (was.state !== now.state || was.error !== now.error) tellReach(state, now, emit);
   // Its first answer: the lists it never gave come now, and every page reads them.
   if (ready && unread.delete(team)) {
     Object.assign(state, teamSeed(state, team));
