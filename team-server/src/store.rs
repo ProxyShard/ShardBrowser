@@ -36,6 +36,8 @@ pub struct Store {
     /// When each member's `last_seen_at` was last written, and under which
     /// token, so a busy launcher writes it once a minute rather than on every request.
     seen: Mutex<std::collections::HashMap<String, (String, u64)>>,
+    #[cfg(test)]
+    after_detail_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// How often a member's `last_seen_at` is written at most.
@@ -144,6 +146,13 @@ impl Writer<'_> {
     }
 }
 
+/// The authenticated member and the token hash used for this read.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    pub member_id: &'a str,
+    pub token_hash: &'a str,
+}
+
 /// What a profile write carries. No card keeps the one stored.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileFields<'a> {
@@ -199,6 +208,8 @@ pub enum Refusal {
     SwitchedOff,
     /// The writer was removed before the write ran.
     Removed,
+    /// The reader's token was re-issued before the detail read.
+    TokenReplaced,
     /// A session or package move from a device that holds no live lease on it.
     NoLease,
     /// The session moved past the revision the upload was based on.
@@ -517,6 +528,31 @@ fn standing_in(db: &Connection, member_id: &str) -> Result<Standing> {
         None => Ok(Standing::default()),
         Some(a) => Ok(Standing { known: true, active: a != 0, grants: grants_in(db, member_id)? }),
     }
+}
+
+fn token_replaced_in(db: &Connection, token_hash: &str) -> Result<bool> {
+    Ok(db
+        .query_row("SELECT 1 FROM replaced_tokens WHERE token_hash = ?1", params![token_hash], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Check the credential and grants in the same database view as the detail.
+fn reader_standing(db: &Connection, reader: Reader<'_>) -> Result<std::result::Result<Standing, Refusal>> {
+    if reader.member_id == ADMIN_ID {
+        return Ok(Ok(standing_in(db, ADMIN_ID)?));
+    }
+    let active: Option<bool> = db.query_row(
+        "SELECT active FROM members WHERE id = ?1 AND token_hash = ?2",
+        params![reader.member_id, reader.token_hash],
+        |r| r.get(0),
+    ).optional()?;
+    Ok(match active {
+        Some(true) => Ok(Standing { known: true, active: true, grants: grants_in(db, reader.member_id)? }),
+        Some(false) => Err(Refusal::SwitchedOff),
+        None if token_replaced_in(db, reader.token_hash)? => Err(Refusal::TokenReplaced),
+        None => Err(Refusal::Removed),
+    })
 }
 
 /// How a rule's scope is kept in the grants table.
@@ -1132,6 +1168,8 @@ impl Store {
             hold_count: AtomicU64::new(0),
             regranted: Mutex::default(),
             seen: Mutex::default(),
+            #[cfg(test)]
+            after_detail_read: Mutex::default(),
         }
     }
 
@@ -1144,6 +1182,20 @@ impl Store {
     #[cfg(test)]
     pub fn holds(&self) -> u64 {
         self.hold_count.swap(0, Ordering::Relaxed)
+    }
+
+    /// Let a test commit a change after the snapshot has been captured.
+    #[cfg(test)]
+    pub fn after_detail_read(&self, run: impl FnOnce() + Send + 'static) {
+        assert!(self.after_detail_read.lock().unwrap().replace(Box::new(run)).is_none());
+    }
+
+    #[cfg(test)]
+    fn run_after_detail_read(&self) {
+        let run = self.after_detail_read.lock().unwrap().take();
+        if let Some(run) = run {
+            run();
+        }
     }
 
     #[cfg(test)]
@@ -1453,11 +1505,7 @@ impl Store {
 
     /// Whether this hash was a member's token before the admin re-issued it.
     pub fn token_replaced(&self, token_hash: &str) -> Result<bool> {
-        let db = self.lock();
-        Ok(db
-            .query_row("SELECT 1 FROM replaced_tokens WHERE token_hash = ?1", params![token_hash], |_| Ok(()))
-            .optional()?
-            .is_some())
+        token_replaced_in(&self.lock(), token_hash)
     }
 
     pub fn member(&self, id: &str) -> Result<Option<Member>> {
@@ -1685,6 +1733,7 @@ impl Store {
     }
 
     /// The profile's data, opened. None when there is no such profile.
+    #[cfg(test)]
     pub fn profile_data(&self, id: &str) -> Result<Option<Vec<u8>>> {
         let sealed: Option<Vec<u8>> = {
             let db = self.lock();
@@ -1913,6 +1962,7 @@ impl Store {
     }
 
     /// One profile as listed, with the space it is in.
+    #[cfg(test)]
     pub fn listed_one(&self, id: &str) -> Result<Option<(Listed, String)>> {
         let row = {
             let db = self.lock();
@@ -1928,6 +1978,62 @@ impl Store {
             Ok((self.listed(r)?, space))
         })
         .transpose()
+    }
+
+    /// Capture the profile's row, card, session metadata and settings together.
+    pub fn profile_detail(
+        &self,
+        space: &str,
+        id: &str,
+        reader: Reader<'_>,
+        authorize: impl FnOnce(&Standing, &TeamProfile) -> std::result::Result<(), Refusal>,
+    ) -> Result<std::result::Result<(Listed, Vec<u8>), Refusal>> {
+        match self.read_profile(space, id, reader, authorize)? {
+            Ok((row, data)) => Ok(Ok((self.listed(row)?, data))),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// The settings used to choose the items a Start brings with it.
+    pub fn profile_settings(
+        &self,
+        space: &str,
+        id: &str,
+        reader: Reader<'_>,
+        authorize: impl FnOnce(&Standing, &TeamProfile) -> std::result::Result<(), Refusal>,
+    ) -> Result<std::result::Result<(TeamProfile, Vec<u8>), Refusal>> {
+        Ok(self.read_profile(space, id, reader, authorize)?.map(|(row, data)| (row.0, data)))
+    }
+
+    fn read_profile(
+        &self,
+        space: &str,
+        id: &str,
+        reader: Reader<'_>,
+        authorize: impl FnOnce(&Standing, &TeamProfile) -> std::result::Result<(), Refusal>,
+    ) -> Result<std::result::Result<(ListedRow, Vec<u8>), Refusal>> {
+        let (row, sealed) = {
+            let mut db = self.lock();
+            let tx = db.transaction()?;
+            let standing = match reader_standing(&tx, reader)? {
+                Ok(standing) => standing,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let snapshot = tx.query_row(
+                &format!("SELECT {LISTED_COLUMNS}, p.sealed FROM {LISTED_FROM} WHERE p.space = ?1 AND p.id = ?2"),
+                params![space, id],
+                |r| Ok((listed_row(r)?, r.get::<_, Vec<u8>>(13)?)),
+            ).optional()?;
+            let Some((row, sealed)) = snapshot else { return Ok(Err(Refusal::Missing)) };
+            if let Err(refusal) = authorize(&standing, &row.0) {
+                return Ok(Err(refusal));
+            }
+            (row, sealed)
+        };
+        #[cfg(test)]
+        self.run_after_detail_read();
+        let data = self.vault.open(&format!("profile:{id}"), &sealed)?;
+        Ok(Ok((row, data)))
     }
 
     fn listed(&self, (profile, card, session, _): ListedRow) -> Result<Listed> {
@@ -1985,6 +2091,7 @@ impl Store {
         profile_with_space(&self.lock(), id)
     }
 
+    #[cfg(test)]
     pub fn proxy_meta(&self, id: &str) -> Result<Option<(TeamProxy, String)>> {
         proxy_with_space(&self.lock(), id)
     }
@@ -2722,7 +2829,41 @@ impl Store {
         Ok(rows)
     }
 
+    /// Capture a proxy's metadata and login from the same authorized version.
+    pub fn proxy_detail(
+        &self,
+        space: &str,
+        id: &str,
+        reader: Reader<'_>,
+        authorize: impl FnOnce(&Standing, &TeamProxy) -> std::result::Result<(), Refusal>,
+    ) -> Result<std::result::Result<(TeamProxy, Vec<u8>), Refusal>> {
+        let (row, sealed) = {
+            let mut db = self.lock();
+            let tx = db.transaction()?;
+            let standing = match reader_standing(&tx, reader)? {
+                Ok(standing) => standing,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let snapshot = tx.query_row(
+                "SELECT id, name, kind, country, revision, updated_at, updated_by, sealed
+                 FROM proxies WHERE space = ?1 AND id = ?2",
+                params![space, id],
+                |r| Ok((proxy_row(r)?, r.get::<_, Vec<u8>>(7)?)),
+            ).optional()?;
+            let Some((row, sealed)) = snapshot else { return Ok(Err(Refusal::Missing)) };
+            if let Err(refusal) = authorize(&standing, &row) {
+                return Ok(Err(refusal));
+            }
+            (row, sealed)
+        };
+        #[cfg(test)]
+        self.run_after_detail_read();
+        let data = self.vault.open(&format!("proxy:{id}"), &sealed)?;
+        Ok(Ok((row, data)))
+    }
+
     /// The proxy's data, opened. None when there is no such proxy.
+    #[cfg(test)]
     pub fn proxy_data(&self, id: &str) -> Result<Option<Vec<u8>>> {
         let sealed: Option<Vec<u8>> = {
             let db = self.lock();
@@ -3384,6 +3525,19 @@ mod tests {
         assert!(freed.is_empty());
         assert!(!s.members().unwrap()[0].active);
         assert!(s.set_member_active("nobody", false).is_err());
+    }
+
+    #[test]
+    fn reading_profile_settings_for_start_does_not_need_the_card() {
+        let s = Store::open_memory().unwrap();
+        let saved = s.put_profile("p1", "Shop", "Ads", b"settings", ADMIN_ID).unwrap();
+        s.lock().execute("UPDATE profiles SET card = ?1 WHERE id = 'p1'", params![b"incomplete card".as_slice()]).unwrap();
+
+        let reader = Reader { member_id: ADMIN_ID, token_hash: "" };
+        let (row, settings) = s.profile_settings(TEAM, "p1", reader, |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!(row, saved);
+        assert_eq!(settings, b"settings");
+        assert!(s.profile_detail(TEAM, "p1", reader, |_, _| Ok(())).is_err());
     }
 
     #[test]
