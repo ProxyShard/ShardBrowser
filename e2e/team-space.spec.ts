@@ -182,6 +182,46 @@ test("tags and folders changed elsewhere are read again", async ({ page }) => {
   await expect(kept).toBeVisible();
 });
 
+test("a deleted team tag stays removable from an open profile draft", async ({ page }) => {
+  await inTeam(page);
+  await page.evaluate(() => {
+    const mock = (window as unknown as M).__shardxMock;
+    mock.state.tags = {
+      tags: [
+        { id: "t-review", name: "Review", color: "orange" },
+        { id: "t-handoff", name: "Handoff", color: "violet" },
+      ],
+      by_profile: {},
+    };
+    mock.emit("store-changed", "tags");
+  });
+  await row(page, ETSY_MAIN).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  const form = page.getByRole("dialog", { name: "Edit Etsy main", exact: true });
+  const field = form.locator("[data-property='tags']");
+  await field.getByRole("button").click();
+  const picker = page.getByRole("dialog", { name: "Tags", exact: true });
+  await picker.getByRole("option", { name: "Review", exact: true }).click();
+  await picker.getByRole("option", { name: "Handoff", exact: true }).click();
+
+  await page.evaluate(() => {
+    const mock = (window as unknown as M).__shardxMock;
+    mock.state.tags!.tags = mock.state.tags!.tags.filter((tag) => tag.id !== "t-review");
+    mock.emit("store-changed", "tags");
+  });
+  const unavailable = picker.getByRole("option", { name: "Unavailable tag", exact: true, selected: true });
+  await expect(unavailable).toBeVisible();
+  await expect(field).toContainText("Unavailable tag");
+  await unavailable.click();
+  await expect(field).not.toContainText("Unavailable tag");
+  await expect(picker.getByRole("option", { name: "Handoff", exact: true, selected: true })).toBeVisible();
+  await form.getByRole("textbox", { name: "Name" }).click();
+  await form.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(form).toHaveCount(0);
+  await expect.poll(() => page.evaluate((id) =>
+    (window as unknown as M).__shardxMock.state.tags?.by_profile[id], ETSY_MAIN)).toEqual(["t-handoff"]);
+});
+
 test("a switch shows nothing of the space left, not even for a moment, on any page", async ({ page }) => {
   // A read of the old space is held 4 s on purpose, past the switch.
   test.slow();
