@@ -203,8 +203,14 @@ export function teamDoor(state: MockState, cmd: string, args: Record<string, unk
       if (typeof p === "string") return p;
       return onProfile(args.id, "edit") ?? (p._meta.folder === String(args.folder ?? "") ? null : inFolder(String(args.folder ?? "")));
     }
-    case "profile_delete":
+    case "profile_delete": {
+      if (typeof args.expectedFolder === "string") {
+        const p = profile(args.id);
+        if (typeof p === "string" || p._meta.folder !== args.expectedFolder) return null;
+        return onProfile(args.id, "delete") ?? lease(args.id);
+      }
       return onProfile(args.id, "delete");
+    }
     case "profile_set_pin": case "folder_import": case "tag_import":
       return NOT_IN_TEAM;
     case "profile_create_from_template":

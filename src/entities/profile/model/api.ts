@@ -6,7 +6,8 @@ export const profileGet = (id: string) => invoke<any>("profile_get", { id });
 /** `password` saves a protected profile whole: its fingerprint and proxy are sealed again. */
 export const profileSave = (payload: any, password?: string) =>
   invoke<ProfileMeta>("profile_save", password === undefined ? { payload } : { payload, password });
-export const profileDelete = (id: string) => invoke("profile_delete", { id });
+export const profileDelete = (id: string, expectedFolder?: string) => invoke<boolean | null>("profile_delete",
+  expectedFolder === undefined ? { id } : { id, expectedFolder });
 export const profileClone = (id: string) => invoke<ProfileMeta>("profile_clone", { id });
 export const profileSetPin = (id: string, pinned: boolean) => invoke("profile_set_pin", { id, pinned });
 export const profileSetFolder = (id: string, folder: string) => invoke("profile_set_folder", { id, folder });
@@ -69,7 +70,8 @@ export const helperDismiss = (profile: string) => invoke<void>("helper_dismiss",
 /** The kept entry and the look follow the name. */
 export const folderRename = (oldName: string, newName: string) => invoke<number>("folder_rename", { old: oldName, new: newName });
 /** The kept entry and the look go with the folder. */
-export const folderDelete = (folder: string, deleteProfiles: boolean) => invoke<number>("folder_delete", { folder, deleteProfiles });
+export const folderDelete = (folder: string, deleteProfiles: boolean, emptyOnly?: boolean) => invoke<number>("folder_delete",
+  emptyOnly === undefined ? { folder, deleteProfiles } : { folder, deleteProfiles, emptyOnly });
 
 /** A folder's color (a palette id) and icon, as the backend keeps them (folders.rs). */
 export type StoredFolderMeta = { color: string | null; icon: string };

@@ -9,6 +9,7 @@ import { clip, copySecret } from "../../../shared/lib/clipboard";
 import { clipboardTooBig, FileTooBig, MB, pickTextFile } from "../../../shared/lib/pickFile";
 import { storeBus } from "../../../shared/lib/storeBus";
 import { onSpaceMoved, spaceEpoch, withEpoch } from "../../../shared/api/invoke";
+import { SPACE_REFUSALS } from "../../../shared/api/epochWrites";
 import { TEAM_REFUSALS } from "../../../shared/api/teamRefusals";
 import { explainError, rawError } from "../../../shared/lib/errors";
 import { markArrived as markArrivedIn } from "../../../shared/lib/arrival";
@@ -505,16 +506,19 @@ const newRowIndex = (get: Get_) => get().profiles.filter((p) => p.pinned).length
 /** Moves profiles to the Trash the way Move to Trash does: hidden at once, a
  *  running one stopped first (the Trash archives its folder), one by one past
  *  failures (shown). No toast: the caller says what happened. */
-async function moveToTrash(set: Set_, get: Get_, ids: string[]): Promise<{ moved: string[]; names: Map<string, string> }> {
+async function moveToTrash(
+  set: Set_, get: Get_, ids: string[], scope?: { folder: string; epoch: number | undefined },
+): Promise<{ moved: string[]; names: Map<string, string>; skipped: number }> {
   const team = inTeam();
   const names = new Map(get().profiles.map((p) => [p.id, p.name]));
   const todo = ids.filter((id) => !leaving.has(id));
-  if (todo.length === 0) return { moved: [], names };
+  if (todo.length === 0) return { moved: [], names, skipped: 0 };
   const going = new Set(todo);
   get().profiles.forEach((p, at) => { if (going.has(p.id)) rememberTrashed(p.id, { meta: p, at }); });
   for (const id of todo) leaving.add(id);
   set({ profiles: get().profiles.filter((p) => !leaving.has(p.id)), startFailed: without(get().startFailed, todo) });
   const moved: string[] = [];
+  let skipped = 0;
   // A row still being created leaves under its real id (`settle` moves it in `leaving`).
   const resolved: string[] = [];
   try {
@@ -522,6 +526,7 @@ async function moveToTrash(set: Set_, get: Get_, ids: string[]): Promise<{ moved
       const real = await resolveId(id);
       // Its create failed: nothing to move.
       if (!real) { trashedRows.delete(id); return; }
+      if (scope && scope.epoch !== spaceEpoch()) throw SPACE_REFUSALS.spaceChanged;
       resolved.push(real);
       if (real !== id) {
         names.set(real, names.get(id) ?? "");
@@ -535,10 +540,15 @@ async function moveToTrash(set: Set_, get: Get_, ids: string[]): Promise<{ moved
         markStopped(set, get, real);
         await processKill(real);
       }
-      await profileDelete(real);
-      moved.push(real);
+      const removed = scope
+        ? await withEpoch(scope.epoch, () => profileDelete(real, scope.folder))
+        : await profileDelete(real);
+      if (removed === false) {
+        trashedRows.delete(real);
+        skipped++;
+      } else moved.push(real);
     });
-    if (failed.length > 0) {
+    if (failed.length > 0 && (!scope || scope.epoch === spaceEpoch())) {
       toast.fail({
         title: todo.length === 1
           ? (team ? t("useProfile.teamDeleteFailed", { name: names.get(failed[0]) ?? "" }) : t("useProfile.trashFailed", { name: names.get(failed[0]) ?? "" }))
@@ -550,10 +560,11 @@ async function moveToTrash(set: Set_, get: Get_, ids: string[]): Promise<{ moved
     for (const id of todo) leaving.delete(id);
     for (const id of resolved) leaving.delete(id);
   }
+  if (scope && scope.epoch !== spaceEpoch()) return { moved, names, skipped };
   // The Trash's copy no longer holds everything it has.
   if (moved.length > 0) storeBus.emit("trash", "profiles");
   await get().reload();
-  return { moved, names };
+  return { moved, names, skipped };
 }
 
 /** O9a: before profiles without a proxy start while proxies exist, ask once.
@@ -1179,6 +1190,7 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     if (adminOnly) { toast.fail({ title: t("useProfile.deleteFolderFailed", { f }), detail: adminOnly }); return; }
     // A team's deleted profiles go to its server's Trash, not this computer's.
     const team = inTeam();
+    const epoch = spaceEpoch();
     const inFolder = get().profiles.filter((p) => p.folder === f).map((p) => p.id);
     const count = inFolder.length;
     const choice = await confirmModal({
@@ -1200,9 +1212,13 @@ export const useProfile = create<ProfileStore>((set, get) => ({
               { label: t("useProfile.deleteEmptyFolderConfirm"), value: "keep", danger: true },
             ],
     });
+    if (team && epoch !== spaceEpoch()) return;
     if (choice === "keep") {
       try {
-        const n = await folderDelete(f, false);
+        const n = team
+          ? await withEpoch(epoch, () => folderDelete(f, false, count === 0 ? true : undefined))
+          : await folderDelete(f, false);
+        if (team && epoch !== spaceEpoch()) return;
         // The Folder lives in two places: profile tags (cleared by
         // folder_delete) and the registry of empty Folders.
         get().forgetFolder(f);
@@ -1222,16 +1238,21 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     }
     if (choice !== "trash") return;
     if (team) {
-      const gone = await moveToTrash(set, get, allowed(get, inFolder, (p, many) => profileRefusal(p, "delete", many), (name) => t("useProfile.teamDeleteFailed", { name })));
-      if (gone.moved.length < inFolder.length) return;
+      // The person confirmed these profiles. A teammate may have moved one since.
+      const current = new Set(get().profiles.filter((p) => p.folder === f).map((p) => p.id));
+      const confirmed = inFolder.filter((id) => current.has(id));
+      const targets = allowed(get, confirmed, (p, many) => profileRefusal(p, "delete", many), (name) => t("useProfile.teamDeleteFailed", { name }));
+      const gone = await moveToTrash(set, get, targets, { folder: f, epoch });
+      if (epoch !== spaceEpoch() || gone.moved.length + gone.skipped < confirmed.length) return;
       try {
-        await folderDelete(f, false);
+        await withEpoch(epoch, () => folderDelete(f, false, true));
+        if (epoch !== spaceEpoch()) return;
         get().forgetFolder(f);
         useFolderMeta.getState().dropMeta(f);
-        toast.ok(t("useProfile.folderDeletedWithTeamProfiles", { f, n: gone.moved.length }));
+        toast.ok(gone.moved.length ? t("useProfile.folderDeletedWithTeamProfiles", { f, n: gone.moved.length }) : t("useProfile.folderDeleted", { f }));
       } catch (e) {
         // Its deleted profiles wait in the team's trash for 30 days: the folder stays, empty, till then.
-        if (folderInTrash(e)) toast.ok(t("useProfile.teamProfilesDeletedFolderStays", { f, n: gone.moved.length }));
+        if (folderInTrash(e) && gone.moved.length) toast.ok(t("useProfile.teamProfilesDeletedFolderStays", { f, n: gone.moved.length }));
         else toast.fail({ title: t("useProfile.deleteFolderFailed", { f }), detail: e });
       }
       await get().reload();
@@ -1292,12 +1313,14 @@ export const useProfile = create<ProfileStore>((set, get) => ({
   renameFolder: async (from, to) => {
     const next = to.trim();
     if (!next || next === from) return false;
+    const epoch = spaceEpoch();
     const adminOnly = adminRefusal();
     if (adminOnly) { toast.fail({ title: t("useProfile.renameFolderFailed", { f: from }), detail: adminOnly }); return false; }
     const taken = get().folderRegistry.includes(next) || get().profiles.some((p) => p.folder === next);
     if (taken) { toast.err(t("useProfile.folderNameTaken", { f: next })); return false; }
     try {
       await folderRename(from, next);
+      if (epoch !== spaceEpoch()) return true;
       // The registry of empty Folders and the look follow the name (the
       // backend moved both); a Folder renamed here is kept even when empty.
       const registry = get().folderRegistry.map((x) => (x === from ? next : x));

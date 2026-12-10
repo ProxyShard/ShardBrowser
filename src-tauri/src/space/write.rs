@@ -222,14 +222,13 @@ pub async fn clone_profile(door: Door, t: &Ticket, team: &str, id: &str) -> Resu
 pub async fn remove_profile(door: Door, t: &Ticket, team: &str, id: &str) -> Result<(), CmdError> {
     let row = row_of(team, id)?;
     doors::clear(door, team, &Ask { profile: Some((id, &row.folder)), ..Default::default() })?;
-    drop_profile(t, team, &row).await
+    drop_profile(t, team, &client(team)?, &row).await
 }
 
-async fn drop_profile(t: &Ticket, team: &str, row: &ProfileRow) -> Result<(), CmdError> {
+async fn drop_profile(t: &Ticket, team: &str, c: &TeamClient, row: &ProfileRow) -> Result<(), CmdError> {
     let del = perm::team_write::<Delete>(team, On::Profile { id: row.id.clone(), folder: row.folder.clone() })?;
-    let c = client(team)?;
     t.commit().await?;
-    remote::delete_profile(&c, &del, row.revision)
+    remote::delete_profile(c, &del, row.revision)
         .await
         .map_err(|e| CmdError::from_team(e, &doing(need("delete", "profile"), "profile", &row.id, Some(row.revision))))?;
     cache::dropped_profile(team, &row.id);
@@ -246,22 +245,85 @@ async fn rewrite(
 ) -> Result<(), CmdError> {
     let c = client(team)?;
     let now = fresh(&c, id).await?;
-    let edit = perm::team_write::<Edit>(team, On::Profile { id: id.to_string(), folder: now.row.folder.clone() })?;
+    let mut card = now.row.card.clone();
+    change(&mut card);
+    write_card(t, team, &c, &now, dest, card).await
+}
+
+async fn write_card(
+    t: &Ticket,
+    team: &str,
+    c: &TeamClient,
+    now: &ProfileWithData,
+    dest: Option<&str>,
+    card: team_model::Card,
+) -> Result<(), CmdError> {
+    let id = &now.row.id;
+    let edit = perm::team_write::<Edit>(team, On::Profile { id: id.clone(), folder: now.row.folder.clone() })?;
     let to = match dest.filter(|d| *d != now.row.folder) {
         Some(d) => Some(perm::team_write::<Create>(team, On::Folder(d.to_string()))?),
         None => None,
     };
-    let mut card = now.row.card.clone();
-    change(&mut card);
     let created_at = remote::made_at(&now.row, &now.data);
     let fields = ProfileFields { name: &now.row.name, data: &now.data, card: Some(&card), created_at };
     let base = now.row.revision;
     t.commit().await?;
-    let w = remote::edit_profile(&c, &edit, to.as_ref(), &fields, base)
+    let w = remote::edit_profile(c, &edit, to.as_ref(), &fields, base)
         .await
         .map_err(|e| CmdError::from_team(e, &doing(need("edit", "profile"), "profile", id, Some(base))))?;
     cache::wrote_profile(team, remote::row_after(&w, Some(card), Some(&now.row)), Some(&now.data));
     Ok(())
+}
+
+/// Trash this profile only while it belongs to the folder that was confirmed.
+pub async fn remove_profile_from_folder(door: Door, t: &Ticket, team: &str, id: &str, folder: &str) -> Result<bool, CmdError> {
+    t.still()?;
+    let c = client(team)?;
+    remove_from_folder(door, t, team, &c, id, folder).await
+}
+
+async fn remove_from_folder(door: Door, t: &Ticket, team: &str, c: &TeamClient, id: &str, folder: &str) -> Result<bool, CmdError> {
+    let path = if id.contains(',') || id.trim() != id {
+        // The server's comma-separated filter cannot express these legacy ids.
+        "/profiles".to_owned()
+    } else {
+        let id_param: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        format!("/profiles?ids={id_param}")
+    };
+    let mut retries = 2;
+    loop {
+        t.still()?;
+        // Listing metadata also works for a member with See and Delete but no right to read settings.
+        let rows: Vec<ProfileRow> = c.get(&path).await
+            .map_err(|e| CmdError::from_team(e, &doing(need("delete", "profile"), "profile", id, None)))?;
+        t.still()?;
+        let Some(row) = rows.into_iter().find(|row| row.id == id && row.folder == folder) else { return Ok(false) };
+        let ask = Ask { profile: Some((id, &row.folder)), deletes_profiles: true, ..Default::default() };
+        doors::clear(door, team, &ask)?;
+        match drop_profile(t, team, c, &row).await {
+            Err(CmdError::Missing(_)) => return Ok(false),
+            Err(CmdError::Stale { .. }) if retries > 0 => retries -= 1,
+            result => return result.map(|()| true),
+        }
+    }
+}
+
+async fn move_from_folder(t: &Ticket, team: &str, c: &TeamClient, id: &str, folder: &str, dest: &str) -> Result<bool, CmdError> {
+    let mut retries = 2;
+    loop {
+        t.still()?;
+        let got = fresh(c, id).await;
+        t.still()?;
+        let now = match got {
+            Ok(now) if now.row.folder == folder && folder != dest => now,
+            Ok(_) | Err(CmdError::Missing(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match write_card(t, team, c, &now, Some(dest), now.row.card.clone()).await {
+            Err(CmdError::Stale { .. }) if retries > 0 => retries -= 1,
+            result => return result.map(|()| true),
+        }
+    }
 }
 
 pub async fn set_folder(door: Door, t: &Ticket, team: &str, id: &str, folder: &str) -> Result<(), CmdError> {
@@ -313,54 +375,79 @@ fn folder_err(e: TeamError, name: &str) -> CmdError {
 
 /// The folder's profiles go with the new name.
 pub async fn rename_folder(door: Door, t: &Ticket, team: &str, old: &str, new: &str) -> Result<usize, CmdError> {
+    t.still()?;
     doors::clear(door, team, &Ask::default())?;
     let new = new.trim();
     let rows = cache::rows_in_folder(team, old);
     let c = client(team)?;
     t.commit().await?;
-    match c.call(Method::PATCH, &admin_path(old)?, Some(&json!({ "name": new }))).await {
-        Ok(_) => {
+    match c.json::<super::admin::TeamFolder>(Method::PATCH, &admin_path(old)?, Some(&json!({ "name": new }))).await {
+        Ok(folder) => {
             cache::renamed_folder(team, old, new);
             // The server moved each profile, at a new revision.
             cache::refetch(team, "folder").await;
+            Ok(folder.profiles as usize)
         }
         // A folder only its profiles name: they move one by one.
         Err(e) if e.code() == Some(&Code::NotFound) => {
+            let mut moved = 0;
             for row in &rows {
-                rewrite(t, team, &row.id, Some(new), |_| {}).await?;
+                if move_from_folder(t, team, &c, &row.id, old, new).await? {
+                    moved += 1;
+                }
             }
+            if moved != rows.len() {
+                cache::refetch(team, "folder").await;
+            }
+            if moved == 0 { Err(folder_err(e, old)) } else { Ok(moved) }
         }
-        Err(e) => return Err(folder_err(e, old)),
+        Err(e) => Err(folder_err(e, old)),
     }
-    Ok(rows.len())
 }
 
 /// The folder goes once its profiles are in the trash, or in no folder.
 pub async fn delete_folder(door: Door, t: &Ticket, team: &str, name: &str, delete_profiles: bool) -> Result<usize, CmdError> {
+    t.still()?;
     doors::clear(door, team, &Ask::default())?;
     // Each profile goes from the revision it is at now.
     cache::refetch(team, "profile").await;
     let rows = cache::rows_in_folder(team, name);
+    let c = client(team)?;
+    let mut moved = 0;
     for row in &rows {
-        let ask = Ask { profile: Some((&row.id, &row.folder)), deletes_profiles: delete_profiles, ..Default::default() };
-        doors::clear(door, team, &ask)?;
-        if delete_profiles {
-            drop_profile(t, team, row).await?;
+        let changed = if delete_profiles {
+            remove_from_folder(door, t, team, &c, &row.id, name).await?
         } else {
-            rewrite(t, team, &row.id, Some(""), |_| {}).await?;
+            move_from_folder(t, team, &c, &row.id, name, "").await?
+        };
+        if changed {
+            moved += 1;
         }
     }
+    if moved != rows.len() {
+        cache::refetch(team, "profile").await;
+    }
+    match delete_empty_folder(door, t, team, name).await {
+        // Trashed profiles still use this folder's rights until they leave the Trash.
+        Err(CmdError::Refused { code, message, .. }) if delete_profiles && moved > 0
+            && code == Code::Conflict.as_str() && message == "the folder's deleted profiles wait in the trash" => {}
+        result => result?,
+    }
+    Ok(moved)
+}
+
+/// Remove a folder only if the server still finds it empty.
+pub async fn delete_empty_folder(door: Door, t: &Ticket, team: &str, name: &str) -> Result<(), CmdError> {
+    t.still()?;
+    doors::clear(door, team, &Ask::default())?;
     let c = client(team)?;
     t.commit().await?;
     match c.call(Method::DELETE, &admin_path(name)?, None).await {
         Ok(_) => cache::dropped_folder(team, name),
         Err(e) if e.code() == Some(&Code::NotFound) => cache::dropped_folder(team, name),
-        // Profiles deleted from it wait in the team's trash, judged by its rules:
-        // the folder stays, empty, until they leave it.
-        Err(e) if e.code() == Some(&Code::Conflict) && delete_profiles && !rows.is_empty() => {}
         Err(e) => return Err(folder_err(e, name)),
     }
-    Ok(rows.len())
+    Ok(())
 }
 
 /// Kept while empty; one already there is fine.

@@ -8,7 +8,7 @@ import {
 } from "./fixtures";
 import { newId, sleep } from "./store";
 import { joinTeamServer, teamHandlers } from "./teamServer";
-import { teamCreateRefusal, teamStartRefusal } from "./teamRights";
+import { rightsOf, teamCreateRefusal, teamStartRefusal } from "./teamRights";
 import { syncHandlers, syncLease, syncTouched } from "./syncServer";
 import { alreadyInLibrary, extProfileClosed, extUpdateHandlers, importSame } from "./extUpdates";
 import { teamNew, teamSave } from "./teamProjects";
@@ -636,17 +636,22 @@ export const handlers: Record<string, Handler> = {
     if (prev) syncTouched(state, [id], { [id]: prev });
     return metaOf(state.profiles[id]);
   },
-  profile_delete: ({ id }, ctx) => {
+  profile_delete: ({ id, expectedFolder }, ctx) => {
     const { state } = ctx;
+    const guarded = typeof expectedFolder === "string";
+    const team = teamInUse(state);
+    if (guarded && !team) throw "this folder check requires a team space";
+    const current = state.profiles[id];
+    if (guarded && (!current || current._meta.folder !== expectedFolder || !rightsOf(state, current).see)) return false;
     const p = profile(state, id);
     stopProcess(state, id);
-    if (teamInUse(state)) {
+    if (team) {
       // Into the team's trash on its server: its folder cannot go while it waits there.
       intoTeamTrash(ctx, "profile", id, p.name, p, { folder: p._meta.folder, revision: p._meta.rev });
       delete state.profiles[id];
       state.order = state.order.filter((x) => x !== id);
       ctx.save();
-      return null;
+      return guarded ? true : null;
     }
     (state.trashed ??= {})[id] = structuredClone(p);
     // As the backend (trash.rs RETENTION_DAYS): seven days.
@@ -824,14 +829,17 @@ export const handlers: Record<string, Handler> = {
     ctx.save();
     return n;
   },
-  folder_delete: ({ folder, deleteProfiles }, ctx) => {
-    const ids = ctx.state.order.filter((id) => ctx.state.profiles[id]._meta.folder === folder);
+  folder_delete: ({ folder, deleteProfiles, emptyOnly }, ctx) => {
+    if (emptyOnly === true && !teamInUse(ctx.state)) throw "this folder check requires a team space";
+    const ids = ctx.state.order.filter((id) => ctx.state.profiles[id]?._meta.folder === folder);
+    if (emptyOnly === true && ids.length > 0) throw "the folder is not empty";
     for (const id of ids) { if (deleteProfiles) handlers.profile_delete({ id }, ctx); else ctx.state.profiles[id]._meta.folder = ""; }
     const server = teamServerInUse(ctx.state);
     if (server) {
       // As write.rs delete_folder: the server keeps it while profiles deleted from it wait in
       // the team's trash; only a delete that took its profiles along lets that pass.
       if ((server.trash ?? []).some((p) => p.folder === folder)) {
+        if (emptyOnly === true) throw TEAM_REFUSALS.folderInTrash;
         ctx.save();
         if (!(deleteProfiles && ids.length)) throw TEAM_REFUSALS.folderInTrash;
         return ids.length;

@@ -77,13 +77,29 @@ test("a team profile on a proxy the member can't see reads Hidden proxy, and sta
   await expect(toast(page, "won’t start")).toHaveCount(0);
 });
 
-test("a team folder deleted with its profiles stays while they wait in the team's trash, and says so", async ({ page }) => {
+async function askToDeleteAds(page: Page) {
   await openApp(page, { section: "profiles" });
   await joinTeam(page, ADMIN_INVITE);
   await expect(row(page, "tp-ads-1")).toBeVisible();
   await page.locator("aside [data-folder='Ads']").click({ button: "right" });
   await page.getByRole("menuitem", { name: "Delete folder" }).click();
-  await page.getByRole("alertdialog", { name: "Delete folder “Ads”?" }).getByRole("button", { name: "Delete profiles too" }).click();
+  return page.getByRole("alertdialog", { name: "Delete folder “Ads”?" });
+}
+
+function folderAndTrash(page: Page, profileId: string) {
+  return page.evaluate((id) => {
+    const { state } = (window as unknown as M).__shardxMock;
+    const trash = (state.teamServers[state.space.team_id].trash ?? []) as { id: string; kind: string }[];
+    return {
+      folder: state.profiles[id]?._meta.folder ?? null,
+      archived: trash.filter((entry) => entry.kind === "profile").map((entry) => entry.id).sort(),
+    };
+  }, profileId);
+}
+
+test("a team folder deleted with its profiles stays while they wait in the team's trash, and says so", async ({ page }) => {
+  const ask = await askToDeleteAds(page);
+  await ask.getByRole("button", { name: "Delete profiles too" }).click();
   await expect(toast(page, "Deleted 3 profiles from “Ads”. The folder stays while the team keeps them in its trash.")).toBeVisible();
   await expect(toast(page, "Couldn’t delete")).toHaveCount(0);
   for (const id of ["tp-ads-1", "tp-ads-2", "tp-ads-3"]) await expect(row(page, id)).toHaveCount(0);
@@ -93,6 +109,50 @@ test("a team folder deleted with its profiles stays while they wait in the team'
   await page.getByRole("menuitem", { name: "Delete folder" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: /Delete folder/ }).last().click();
   await expect(toast(page, "Couldn’t delete")).toContainText("Profiles deleted from it are kept in the team’s trash, so the team server keeps the folder too.");
+});
+
+test("deleting a team's folder contents leaves a profile moved out while the confirmation was open", async ({ page }) => {
+  const ask = await askToDeleteAds(page);
+  await expect(ask).toContainText("It holds 3 profiles");
+  await page.evaluate(() => {
+    const mock = (window as unknown as M).__shardxMock;
+    const profile = mock.state.profiles["tp-ads-1"];
+    profile._meta.folder = "Shops";
+    profile._meta.rev++;
+    mock.emit("store-changed", "profiles");
+  });
+  await expect(row(page, "tp-ads-1").locator("[data-cell='folder']")).toHaveText("Shops");
+  await ask.getByRole("button", { name: "Delete profiles too" }).click();
+
+  await expect.poll(() => folderAndTrash(page, "tp-ads-1")).toEqual({ folder: "Shops", archived: ["tp-ads-2", "tp-ads-3"] });
+  await expect(row(page, "tp-ads-1").locator("[data-cell='folder']")).toHaveText("Shops");
+});
+
+test("a profile arriving during team folder cleanup stays in that folder", async ({ page }) => {
+  const ask = await askToDeleteAds(page);
+  await expect(ask).toContainText("It holds 3 profiles");
+  type WithCleanup = M & { __adsCleanupFinished?: boolean };
+  await page.evaluate(() => {
+    const w = window as unknown as WithCleanup;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    ipc.invoke = (cmd, args) => {
+      if (cmd === "folder_delete" && args?.folder === "Ads") {
+        // The new arrival is on the server just before it receives the folder cleanup.
+        const profile = w.__shardxMock.state.profiles["tp-shop-1"];
+        profile._meta.folder = "Ads";
+        profile._meta.rev++;
+        ipc.invoke = invoke;
+        return invoke(cmd, args).finally(() => { w.__adsCleanupFinished = true; });
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await ask.getByRole("button", { name: "Delete profiles too" }).click();
+
+  await page.waitForFunction(() => (window as unknown as WithCleanup).__adsCleanupFinished);
+  expect(await folderAndTrash(page, "tp-shop-1")).toEqual({ folder: "Ads", archived: ["tp-ads-1", "tp-ads-2", "tp-ads-3"] });
+  await expect(row(page, "tp-shop-1").locator("[data-cell='folder']")).toHaveText("Ads");
 });
 
 test("Create without Edit makes the profile in one write, on its proxy, with nothing left half done", async ({ page }) => {
@@ -173,12 +233,14 @@ test("New folder, Import and Add proxies say why they are off for a member", asy
 test("without Create in the team, nothing offers a new proxy or a new tag", async ({ page }) => {
   await asMember(page, [...allow(TEAM, "see"), ...allow(SHOPS, "edit", "start")]);
   const etsy = row(page, "tp-shop-1");
-  await etsy.click({ button: "right" });
-  await item(page, /^Change proxy/).click();
-  await expect(page.getByRole("button", { name: "Add a new proxy" })).toHaveCount(0);
+  await etsy.locator("[data-cell='status']").click();
+  await page.keyboard.press("p");
+  const proxies = page.getByRole("dialog", { name: /Proxy/ });
+  await expect(proxies).toBeVisible();
+  await expect(proxies.getByRole("button", { name: "Add a new proxy" })).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await etsy.click({ button: "right" });
-  await item(page, /^Edit tags/).click();
+  await expect(proxies).toHaveCount(0);
+  await page.keyboard.press("t");
   const find = page.getByRole("combobox", { name: "Find or create a tag…" }).or(page.getByPlaceholder("Find a tag…"));
   await expect(page.getByPlaceholder("Find a tag…")).toBeVisible();
   await expect(page.getByText("No tags yet. Making one needs “Create” in this team.")).toBeVisible();

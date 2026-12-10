@@ -2465,6 +2465,99 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_folder_scoped_profile_delete_spares_a_profile_that_moves_out() {
+            let t = Team::new(&[allow(Scope::Team, Action::See), allow(Scope::Team, Action::Delete)]).await;
+            for id in ["p-before", "p-during", "p-stays"] {
+                t.profile(id, "Ads", id, json!({})).await;
+            }
+            t.enter().await;
+            let epoch = Some(crate::team::space_epoch());
+            t.profile("p-before", "Shops", "p-before", json!({})).await;
+            assert_eq!(crate::profile_delete("p-before".into(), epoch, Some("Ads".into())).await.unwrap(), Some(false));
+
+            // This time the move lands after the source check, just before the delete.
+            crate::space::hold::arm();
+            let delete = tokio::spawn(crate::profile_delete("p-during".into(), epoch, Some("Ads".into())));
+            crate::space::hold::wait_reached().await;
+            t.profile("p-during", "Shops", "p-during", json!({})).await;
+            crate::space::hold::release();
+            assert_eq!(delete.await.unwrap().unwrap(), Some(false));
+            for id in ["p-before", "p-during"] {
+                assert_eq!(t.on_server(id).await["folder"], "Shops");
+            }
+
+            // The source check reads only metadata, so See and Delete suffice.
+            assert_eq!(crate::profile_delete("p-stays".into(), epoch, Some("Ads".into())).await.unwrap(), Some(true));
+            let trash = t.admin_call(Method::GET, "/trash", None).await;
+            assert_eq!(trash.as_array().unwrap().len(), 1);
+            assert_eq!(trash[0]["id"], "p-stays");
+            drop(t.srv);
+        }
+
+        #[tokio::test]
+        async fn deleting_a_team_folder_and_keeping_profiles_spares_concurrent_moves() {
+            let t = Team::as_admin().await;
+            t.profile("p-first", "Ads", "A First", json!({})).await;
+            t.profile("p-moved", "Ads", "B Second", json!({})).await;
+            t.enter().await;
+            let epoch = Some(crate::team::space_epoch());
+
+            // Move the second profile after the operation listed the old members of the folder.
+            crate::space::hold::arm();
+            let delete = tokio::spawn(crate::folder_delete("Ads".into(), false, epoch, None));
+            crate::space::hold::wait_reached().await;
+            t.profile("p-moved", "Shops", "B Second", json!({})).await;
+            crate::space::hold::release();
+            assert_eq!(delete.await.unwrap().unwrap(), 1);
+            assert_eq!(t.on_server("p-first").await["folder"], "");
+            assert_eq!(t.on_server("p-moved").await["folder"], "Shops");
+            let folders = t.admin_call(Method::GET, "/folders", None).await;
+            assert!(!folders.as_array().unwrap().iter().any(|f| f["name"] == "Ads"), "{folders}");
+            drop(t.srv);
+        }
+
+        #[tokio::test]
+        async fn a_rename_fallback_does_not_move_profiles_from_another_admins_new_folder() {
+            let t = Team::as_admin().await;
+            t.profile("p-1", "Ads", "Shop", json!({})).await;
+            t.enter().await;
+            let epoch = Some(crate::team::space_epoch());
+
+            crate::space::hold::arm();
+            let rename = tokio::spawn(crate::folder_rename("Ads".into(), "Clients".into(), epoch));
+            crate::space::hold::wait_reached().await;
+            t.admin_call(Method::PATCH, "/admin/folders/Ads", Some(json!({ "name": "Shops" }))).await;
+            crate::space::hold::release();
+            assert_eq!(rename.await.unwrap().unwrap_err(), "no folder Ads in this team");
+            assert_eq!(t.on_server("p-1").await["folder"], "Shops");
+            let folders = t.admin_call(Method::GET, "/folders", None).await;
+            assert!(!folders.as_array().unwrap().iter().any(|f| f["name"] == "Clients"), "{folders}");
+            drop(t.srv);
+        }
+
+        #[tokio::test]
+        async fn a_new_arrival_keeps_a_team_folder_from_being_deleted() {
+            let t = Team::as_admin().await;
+            t.profile("p-first", "Ads", "A First", json!({})).await;
+            t.profile("p-arrived", "Shops", "B Second", json!({})).await;
+            t.enter().await;
+            let epoch = Some(crate::team::space_epoch());
+
+            crate::space::hold::arm();
+            let delete = tokio::spawn(crate::folder_delete("Ads".into(), true, epoch, None));
+            crate::space::hold::wait_reached().await;
+            t.profile("p-arrived", "Ads", "B Second", json!({})).await;
+            crate::space::hold::release();
+            assert_eq!(delete.await.unwrap().unwrap_err(), "the folder is not empty");
+            assert_eq!(crate::folder_delete("Ads".into(), false, epoch, Some(true)).await.unwrap_err(), "the folder is not empty");
+            assert_eq!(t.on_server("p-arrived").await["folder"], "Ads");
+            let trash = t.admin_call(Method::GET, "/trash", None).await;
+            assert_eq!(trash.as_array().unwrap().len(), 1);
+            assert_eq!(trash[0]["id"], "p-first");
+            drop(t.srv);
+        }
+
+        #[tokio::test]
         async fn a_save_racing_a_space_switch_is_refused_as_space_changed() {
             let t = Team::new(&[allow(folder("Ads"), Action::See), allow(folder("Ads"), Action::Edit)]).await;
             t.folder("Ads").await;
@@ -2521,13 +2614,13 @@ mod tests {
             t.enter().await;
             let listed = |all: Value| all.as_array().unwrap().iter().any(|p| p["id"] == "p-1");
 
-            assert_eq!(crate::profile_delete("p-1".into(), None).await, Err(crate::space::NO_EPOCH.to_string()));
+            assert_eq!(crate::profile_delete("p-1".into(), None, None).await, Err(crate::space::NO_EPOCH.to_string()));
             let stale = Some(crate::team::space_epoch() - 1);
-            let refused = crate::profile_delete("p-1".into(), stale).await;
+            let refused = crate::profile_delete("p-1".into(), stale, None).await;
             assert_eq!(refused, Err(crate::space::error::SPACE_CHANGED.to_string()));
             assert!(listed(t.admin_call(Method::GET, "/profiles", None).await), "nothing was deleted");
 
-            crate::profile_delete("p-1".into(), Some(crate::team::space_epoch())).await.unwrap();
+            crate::profile_delete("p-1".into(), Some(crate::team::space_epoch()), None).await.unwrap();
             assert!(!listed(t.admin_call(Method::GET, "/profiles", None).await));
             drop(t.srv);
         }

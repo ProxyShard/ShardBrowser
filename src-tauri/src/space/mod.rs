@@ -591,6 +591,12 @@ pub mod profile {
         }
     }
 
+    /// Into the team Trash only while the profile is still in the selected folder.
+    pub async fn remove_from_folder(door: Door, t: &Ticket, id: &str, folder: &str) -> Result<bool> {
+        let team = t.team().ok_or(CmdError::NotOffered("this folder check requires a team space"))?;
+        Ok(write::remove_profile_from_folder(door, t, team, id, folder).await?)
+    }
+
     /// Removes the profile and its browser data at once, past the trash.
     // Only a run's step does this.
     #[cfg_attr(not(feature = "automation"), allow(dead_code))]
@@ -660,6 +666,12 @@ pub mod profile {
             eprintln!("[launcher] folder {name} deleted, its kept entry and look not: {e:#}");
         }
         Ok(n)
+    }
+
+    /// Remove the team folder after its selected profiles were handled separately.
+    pub async fn delete_empty_team_folder(door: Door, t: &Ticket, name: &str) -> Result<()> {
+        let team = t.team().ok_or(CmdError::NotOffered("this folder check requires a team space"))?;
+        Ok(write::delete_empty_folder(door, t, team, name).await?)
     }
 
     // This machine's own profiles, which only it starts: never a team's.
