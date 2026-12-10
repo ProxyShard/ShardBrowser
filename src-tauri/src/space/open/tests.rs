@@ -856,10 +856,11 @@ async fn a_killed_launcher_leaves_no_browser_and_no_copy_behind() {
     assert!(copy.join(MARKER).is_file() && alive(reaper) && alive(browser));
     assert_eq!(t.row(&id).await["open_on"]["device_id"], team::device_id());
 
-    // The reaper's own command line: which launcher, which copy, and no token.
+    // The reaper's own command line names the launcher and its opening, with no token.
+    let nonce = nonce_at(&copy).unwrap();
     let ps = std::process::Command::new("ps").args(["-ww", "-o", "command=", "-p", &reaper.to_string()]).output().unwrap();
     let line = String::from_utf8_lossy(&ps.stdout).trim().to_string();
-    assert!(line.ends_with(&format!(" --reap {launcher_pid} {}", copy.display())), "{line}");
+    assert!(line.ends_with(&format!(" --reap {launcher_pid} {nonce} {}", copy.display())), "{line}");
     assert!(!line.contains(&t.vera.token), "{line}");
 
     // SAFETY: a signal to our own child.
