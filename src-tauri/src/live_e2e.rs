@@ -212,6 +212,10 @@ mod device {
             // ---- profiles ----
             "profiles" => crate::profile_list().await.map(val),
             "profile_get" => crate::profile_get(s(&a, "id")).await,
+            "profile_get_for_edit" => {
+                let epoch = a["epoch"].as_u64().ok_or("harness: profile_get_for_edit needs an epoch")?;
+                crate::profile_get_for_edit(s(&a, "id"), epoch).await
+            }
             "create_profile" => {
                 let mut m = crate::library_profile(FP_ID, None)?;
                 m.insert("name".into(), Value::String(s(&a, "name")));
