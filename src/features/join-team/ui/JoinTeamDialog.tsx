@@ -32,14 +32,14 @@ export function JoinTeamDialog({ open, onClose }: { open: boolean; onClose: () =
     setBusy(true);
     setErr(null);
     try {
-      const server = withScheme(invite.server);
       // Cancel at the unsaved-changes question keeps this open, nothing joined.
-      if (!(await join(server, invite.token.trim()))) return;
+      const joined = await join(withScheme(invite.server), invite.token.trim());
+      if (!joined) return;
       if (forSync) {
-        // Only its server was wanted, for personal sync: back to the personal space, the team picked there.
-        const team = useSpace.getState().state?.teams.find((x) => x.server === server);
-        useJoinTeam.setState({ joinedForSync: team?.id ?? null });
-        await useSpace.getState().choose(PERSONAL);
+        const returned = await useSpace.getState().choose(PERSONAL);
+        if (returned && joined.space.kind === "team") {
+          useJoinTeam.setState({ joinedForSync: joined.space.team_id });
+        }
       }
       onClose();
     } catch (e) {
