@@ -3652,6 +3652,7 @@
   "sync.errTokenOwn": "The server no longer knows this token. If you reset the server or its data folder, connect again with its new admin token.",
   "sync.errUnreadable": "Some data on this computer couldn’t be read, so nothing was sent or deleted. Restart ShardBrowser; if it keeps happening, check the data folder.",
   "sync.errVanished": "None of the synced profiles is on this computer any more, so nothing was deleted from the server. Check that the data folder is where it was.",
+  "sync.errTrash": "A synced profile couldn’t be moved to this computer’s Trash. The local copy is still here. Check the data folder and free disk space, then try syncing again.",
   "sync.guideHttpNote": "Plain http on an IP address is fine over the internet too: the launcher encrypts the connection itself.",
   "sync.guideWhere": "Run it on a computer that stays on and that all your computers can reach: a small VPS or a home server.",
   "sync.syncFirst": "Sync first",
