@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  editsSettled, isPlaceholder, isProtected, onFormSaved, peekForm, resolveId, selectVisible, useProfile,
+  editsSettled, isPlaceholder, isProtected, onFormSaved, peekForm, readsSettings, resolveId, selectVisible, useProfile,
   type ProfileForm,
 } from "../../entities/profile";
+import { inTeam, useSpace } from "../../entities/space";
+import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { whenIdle } from "../../shared/lib/idle";
 
 /// The form Peek reads for the parts of a profile its list row does not
@@ -13,12 +15,15 @@ import { whenIdle } from "../../shared/lib/idle";
 /// A protected profile's is never read: it opens only with its password (#127).
 export function usePeekForm(given: string | null) {
   const loadForm = useProfile((s) => s.loadForm);
-  const locked = useProfile((s) => !!given && isProtected(s.profiles.find((p) => p.id === given)));
-  const id = locked ? null : given;
-  // Keyed by the profile asked for: a read that lands after Peek moved on
-  // never shows on the next one.
-  const [read, setRead] = useState<{ id: string; form: ProfileForm } | null>(null);
-  const [failed, setFailed] = useState<{ id: string; error: string } | null>(null);
+  const epoch = useSpace((s) => s.state?.epoch);
+  const id = useProfile((s) => {
+    if (!given) return null;
+    const profile = s.profiles.find((p) => p.id === given);
+    return profile && (isProtected(profile) || !readsSettings(profile)) ? null : given;
+  });
+  // A reply from a profile or workspace we left must never replace this form.
+  const [read, setRead] = useState<{ id: string; epoch: number | undefined; form: ProfileForm } | null>(null);
+  const [failed, setFailed] = useState<{ id: string; epoch: number | undefined; error: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [saves, setSaves] = useState(0);
 
@@ -27,19 +32,36 @@ export function usePeekForm(given: string | null) {
     return onFormSaved((form) => { if (form.id === id) setSaves((n) => n + 1); });
   }, [id]);
 
+  // A teammate can change settings without changing any fields the list shows.
+  useStoreChanged(() => {
+    if (id && !isPlaceholder(id) && inTeam() && useSpace.getState().state?.epoch === epoch) {
+      setAttempt((n) => n + 1);
+    }
+  }, ["profiles"]);
+
   // A row still being created, or coming back from the Trash, is read once
   // it has its real id; an edit the list still has on its way lands first.
   useEffect(() => {
     if (!id || isPlaceholder(id)) return;
     let alive = true;
-    resolveId(id)
-      .then((real) => (real ? editsSettled(real).then(() => loadForm(real)) : null))
-      .then(
-        (form) => { if (alive && form) { setRead({ id, form }); setFailed(null); } },
-        (e) => { if (alive) setFailed({ id, error: String(e) }); },
-      );
+    const current = () => alive && useSpace.getState().state?.epoch === epoch;
+    async function readForm(requested: string) {
+      try {
+        const real = await resolveId(requested);
+        if (!real || !current()) return;
+        await editsSettled(real);
+        if (!current()) return;
+        const form = await loadForm(real);
+        if (!current()) return;
+        setRead({ id: requested, epoch, form });
+        setFailed(null);
+      } catch (e) {
+        if (current()) setFailed({ id: requested, epoch, error: String(e) });
+      }
+    }
+    void readForm(id);
     return () => { alive = false; };
-  }, [id, loadForm, attempt, saves]);
+  }, [id, epoch, loadForm, attempt, saves]);
 
   // The rows above and below are where the arrows go next: their forms load
   // while the browser is idle, so the next move shows no skeleton (PERF-14).
@@ -58,7 +80,7 @@ export function usePeekForm(given: string | null) {
 
   // The first render on another profile already has its cached form, so no
   // frame shows the fingerprint without one.
-  const form = id && !isPlaceholder(id) ? (read?.id === id ? read.form : peekForm(id) ?? null) : null;
-  const loadError = failed?.id === id && !form ? failed.error : null;
+  const form = id && !isPlaceholder(id) ? (read?.id === id && read.epoch === epoch ? read.form : peekForm(id) ?? null) : null;
+  const loadError = failed?.id === id && failed.epoch === epoch && !form ? failed.error : null;
   return { form, loadError, retry };
 }

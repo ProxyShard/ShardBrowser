@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { appModule, openApp, openEditForm, waitForIdle } from "./support/app";
 import { pickOption } from "./support/select";
+import { ADMIN_INVITE, joinTeam } from "./support/team";
 
 // PERF-14: Peek follows the arrows from a cache; no frame shows it without
 // its form. Etsy craft shop, FB Ads acc-02 and TikTok creator are neighbors.
@@ -98,6 +99,69 @@ test("a profile changed elsewhere shows its new values after the cached ones", a
   });
   await page.keyboard.press("ArrowUp");
   await expect(peek(page).locator("[data-peek-section='fingerprint'] [data-property='timezone']")).toContainText("Europe/Paris");
+});
+
+test("an open team profile Peek shows a teammate's changes to its details", async ({ page }) => {
+  await openApp(page);
+  await joinTeam(page, ADMIN_INVITE);
+  await openOn(page, "tp-shop-1");
+  const timezone = peek(page).locator("[data-peek-section='fingerprint'] [data-property='timezone']");
+  await expect(timezone).toContainText("Auto (from proxy)");
+
+  type Mock = { __shardxMock: {
+    calls: Record<string, number>;
+    emit: (event: string, topic: string) => void;
+    state: { profiles: Record<string, { timezone: string; _meta: { rev: number } }> };
+  } };
+  const before = await page.evaluate(() => {
+    const mock = (window as unknown as Mock).__shardxMock;
+    const count = mock.calls.profile_list;
+    const profile = mock.state.profiles["tp-shop-1"];
+    profile.timezone = "Europe/Paris";
+    profile._meta.rev++;
+    mock.emit("store-changed", "profiles");
+    return count;
+  });
+  await expect.poll(() => page.evaluate(() => (window as unknown as Mock).__shardxMock.calls.profile_list)).toBeGreaterThan(before);
+  await expect(timezone).toContainText("Europe/Paris");
+  await expect(peek(page)).toHaveAttribute("aria-label", "Peek: Etsy main");
+
+  type WithHeldReply = Mock & {
+    __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+    releasePeekReply: () => void;
+  };
+  const heldTimezone = await page.evaluate(async () => {
+    const w = window as unknown as WithHeldReply;
+    const ipc = w.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const held = new Promise<void>((resolve) => { w.releasePeekReply = resolve; });
+    let capture!: (value: string) => void;
+    const captured = new Promise<string>((resolve) => { capture = resolve; });
+    ipc.invoke = async (cmd, args) => {
+      if (cmd !== "profile_get" || args?.id !== "tp-shop-1") return invoke(cmd, args);
+      ipc.invoke = invoke;
+      const form = await invoke(cmd, args) as { timezone: string };
+      capture(form.timezone);
+      await held;
+      return form;
+    };
+    const profile = w.__shardxMock.state.profiles["tp-shop-1"];
+    profile.timezone = "Europe/London";
+    profile._meta.rev++;
+    w.__shardxMock.emit("store-changed", "profiles");
+    return captured;
+  });
+  expect(heldTimezone).toBe("Europe/London");
+  await expect(timezone).toContainText("Europe/Paris");
+
+  await page.locator("[data-profile-id='tp-ads-1'] [data-cell='name']").click();
+  await expect(peek(page)).toHaveAttribute("aria-label", "Peek: FB Ads 01");
+  await expect(timezone).toContainText("Auto (from proxy)");
+  await page.evaluate(async () => {
+    (window as unknown as WithHeldReply).releasePeekReply();
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(timezone).toContainText("Auto (from proxy)");
 });
 
 // PC-061: what a save wrote is what Peek shows when it comes back. The form
