@@ -52,13 +52,12 @@
   },
   "dependencies": {
     "adm-zip": "^0.6.1",
-    "patchright": "^1.64.3",
-    "socks-proxy-agent": "^8.0.4",
-    "undici": "^6.19.0"
+    "patchright": "^1.66.0",
+    "socks-proxy-agent": "^10.1.0",
+    "undici": "^8.14.1"
   },
   "devDependencies": {
-    "@types/adm-zip": "^0.5.7",
-    "@types/node": "^20",
-    "typescript": "^5.4"
+    "@types/node": "^26",
+    "typescript": "^7.0"
   }
 }

@@ -1,17 +1,17 @@
 // Top-level façade — bundles the runtime, fingerprint library, and
 // browser launcher. Mirrors the Python `ShardX` class.
-import { chromium, type Browser as PatchrightBrowser } from "patchright";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { chromium, type Browser as PatchrightBrowser } from 'patchright';
 
-import { Runtime, removeProfileDir, type ProgressCb } from "./runtime.js";
-import { FingerprintLibrary, Profile } from "./profile.js";
-import { Browser, type LaunchOptions, type BrowserSession } from "./browser.js";
-import { randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion } from "./randomize.js";
-import { parseProxy, probeProxy, proxyViaTls } from "./proxy.js";
-import { checksProxyRoots } from "./engineCaps.js";
-import { geoCheckVia, type GeoInfo } from "./geo.js";
+import { Browser, type BrowserSession, type LaunchOptions } from './browser.js';
+import { checksProxyRoots } from './engineCaps.js';
+import { geoCheckVia, type GeoInfo, type GeoProvider } from './geo.js';
+import { FingerprintLibrary, Profile } from './profile.js';
+import { parseProxy, probeProxy, proxyViaTls } from './proxy.js';
+import { randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion } from './randomize.js';
+import { Runtime, removeProfileDir, type ProgressCb } from './runtime.js';
 
 export interface ShardXOptions {
   /** Where the engine, Widevine, and bundled fingerprint library live
@@ -32,7 +32,7 @@ export interface ProxyCheckResult {
   /** The udp* fields are of the way the launch would go: inside TLS when `wouldUseTls`. */
   udpMs: number | null;
   /** What the relay carried (#179); QUIC takes either, WebRTC needs IPv4. */
-  udpFamilies: ("ipv4" | "ipv6")[];
+  udpFamilies: ('ipv4' | 'ipv6')[];
   /** Why no UDP came back; absent when it did. */
   udpError?: string;
   /** HTTP proxy: the UDP tunnel's outside ip:port (Proxy-Public-Address). */
@@ -40,14 +40,14 @@ export interface ProxyCheckResult {
   /** HTTP proxy: TLS on its port passed (handshake, certificate, HTTP inside). */
   tls: boolean;
   /** Whose root the proxy's chain led to. */
-  tlsTrust?: "shardx" | "public";
+  tlsTrust?: 'shardx' | 'public';
   /** Why TLS is not usable. */
   tlsError?: string;
   geo: GeoInfo;
   /** A launch with the same `proxyTls` sends https:// to the engine. */
   wouldUseTls: boolean;
   wouldEnableQuic: boolean;
-  wouldSetWebrtc: "auto" | "tcp_only";
+  wouldSetWebrtc: 'auto' | 'tcp_only';
 }
 
 export class ShardX {
@@ -65,14 +65,18 @@ export class ShardX {
    *  Auto-installs the fingerprint library on first call. */
   async listProfiles(opts: { platform?: string } = {}): Promise<string[]> {
     await this.runtime.install();
-    return opts.platform ? Array.from(this.library.filter({ platform: opts.platform })) : this.library.ids();
+    return opts.platform
+      ? Array.from(this.library.filter({ platform: opts.platform }))
+      : this.library.ids();
   }
 
   /** Pick a random profile from the library.  Auto-installs on first call. */
   async randomProfile(opts: { platform?: string } = {}): Promise<Profile> {
     const ids = await this.listProfiles(opts);
     if (ids.length === 0) {
-      throw new Error(`No bundled profiles found${opts.platform ? ` for platform=${opts.platform}` : ""}. Did you call ensureInstalled()?`);
+      throw new Error(
+        `No bundled profiles found${opts.platform ? ` for platform=${opts.platform}` : ''}. Did you call ensureInstalled()?`,
+      );
     }
     return this.library.load(ids[Math.floor(Math.random() * ids.length)]);
   }
@@ -100,11 +104,12 @@ export class ShardX {
     opts: { platform?: string; refreshRate?: number } = {},
   ): Promise<Profile> {
     await this.runtime.install();
-    const src = template == null
-      ? await this.randomProfile({ platform: opts.platform })
-      : this.library.load(template);
-    const id = randomUUID().replace(/-/g, "");
-    const profile = new Profile(src.config, id);   // ctor deep-clones
+    const src =
+      template == null
+        ? await this.randomProfile({ platform: opts.platform })
+        : this.library.load(template);
+    const id = randomUUID().replace(/-/g, '');
+    const profile = new Profile(src.config, id); // ctor deep-clones
     // Seed hardware by the new id so the pick is stable across reopens.
     randomizeHardware(profile.config, id);
     randomizePlatformVersion(profile.config);
@@ -131,7 +136,7 @@ export class ShardX {
   openProfile(id: string): Profile {
     const path = this.profileJsonPath(id);
     if (!existsSync(path)) throw new Error(`saved profile '${id}' not found`);
-    return new Profile(JSON.parse(readFileSync(path, "utf8")), id);
+    return new Profile(JSON.parse(readFileSync(path, 'utf8')), id);
   }
 
   /** Ids of every saved profile, sorted. */
@@ -139,20 +144,21 @@ export class ShardX {
     const root = this.runtime.profilesRoot;
     if (!existsSync(root)) return [];
     return readdirSync(root, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && existsSync(join(root, e.name, "profile.json")))
-      .map((e) => e.name)
+      .filter(e => e.isDirectory() && existsSync(join(root, e.name, 'profile.json')))
+      .map(e => e.name)
       .sort();
   }
 
   /** Delete a saved profile and all its state (cookies, cache, …). Waits a few seconds
    *  for a browser still closing on it; throws if it stays. */
   deleteProfile(id: string): void {
-    if (!id || id === "." || id === ".." || /[\\/]/.test(id)) throw new Error(`invalid profile id '${id}'`);
+    if (!id || id === '.' || id === '..' || /[\\/]/.test(id))
+      throw new Error(`invalid profile id '${id}'`);
     removeProfileDir(join(this.runtime.profilesRoot, id));
   }
 
   private profileJsonPath(id: string): string {
-    return join(this.runtime.profilesRoot, id, "profile.json");
+    return join(this.runtime.profilesRoot, id, 'profile.json');
   }
 
   /**
@@ -168,15 +174,18 @@ export class ShardX {
    *   fingerprint will drift.
    * All other options forwarded to `Browser.launch` (proxy, cdp, headless, webrtc, screenMode, …).
    */
-  async launch(profile: Profile | Record<string, unknown>, opts: ShardXLaunchOptions = {}): Promise<BrowserSession> {
+  async launch(
+    profile: Profile | Record<string, unknown>,
+    opts: ShardXLaunchOptions = {},
+  ): Promise<BrowserSession> {
     if (!(profile instanceof Profile)) {
-      if (profile && typeof profile === "object") {
+      if (profile && typeof profile === 'object') {
         profile = new Profile(profile);
       } else {
         throw new TypeError(
-          "launch() takes a Profile (or config object). To launch a library " +
-          "template or a random one, call createProfile(...) first, then launch " +
-          "the returned profile.",
+          'launch() takes a Profile (or config object). To launch a library ' +
+            'template or a random one, call createProfile(...) first, then launch ' +
+            'the returned profile.',
         );
       }
     }
@@ -207,7 +216,10 @@ export class ShardX {
    *   await close();
    * }
    */
-  async session(profile: Profile | Record<string, unknown>, opts: ShardXLaunchOptions = {}): Promise<{
+  async session(
+    profile: Profile | Record<string, unknown>,
+    opts: ShardXLaunchOptions = {},
+  ): Promise<{
     browser: PatchrightBrowser;
     session: BrowserSession;
     close: () => Promise<void>;
@@ -215,7 +227,7 @@ export class ShardX {
     const sess = await this.launch(profile, { ...opts, cdp: true });
     if (!sess.cdpUrl) {
       await sess.stop();
-      throw new Error("CDP endpoint unavailable — engine failed to expose remote-debugging port");
+      throw new Error('CDP endpoint unavailable — engine failed to expose remote-debugging port');
     }
     let browser: PatchrightBrowser;
     try {
@@ -229,7 +241,11 @@ export class ShardX {
       browser,
       session: sess,
       async close() {
-        try { await browser.close(); } catch { /* ignore */ }
+        try {
+          await browser.close();
+        } catch {
+          /* ignore */
+        }
         await sess.stop();
       },
     };
@@ -241,14 +257,24 @@ export class ShardX {
    * SOCKS5 is asked by UDP_ASSOCIATE, an HTTP proxy by bound UDP, with and
    * without TLS side by side (`opts.proxyTls` as in a launch).
    */
-  async checkProxy(proxyUrl: string, opts: { proxyTls?: boolean } = {}): Promise<ProxyCheckResult> {
+  async checkProxy(
+    proxyUrl: string,
+    opts: { proxyTls?: boolean; geoCheckProvider?: GeoProvider } = {},
+  ): Promise<ProxyCheckResult> {
     const parsed = parseProxy(proxyUrl);
     const stickyPath = this.runtime.proxyTlsStickyPath;
     // TLS only for an engine that checks the ShardX proxy roots (an installed one; none counts as older).
     const engineTls = checksProxyRoots(this.runtime.binaryPath);
-    const { udp: reach, tls, check } = await probeProxy(parsed, opts.proxyTls, 6000, { stickyPath, both: true, engineTls });
+    const {
+      udp: reach,
+      tls,
+      check,
+    } = await probeProxy(parsed, opts.proxyTls, 6000, { stickyPath, both: true, engineTls });
     // The geo request goes the way the launch would: over TLS to the proxy when it would.
-    const geo = await geoCheckVia(tls ? proxyViaTls(parsed, stickyPath) : parsed);
+    const geo = await geoCheckVia(
+      tls ? proxyViaTls(parsed, stickyPath) : parsed,
+      opts.geoCheckProvider,
+    );
     return {
       udpMs: reach.ms,
       udpFamilies: reach.families,
@@ -260,36 +286,55 @@ export class ShardX {
       geo,
       wouldUseTls: tls,
       wouldEnableQuic: reach.quic,
-      wouldSetWebrtc: reach.webrtc ? "auto" : "tcp_only",
+      wouldSetWebrtc: reach.webrtc ? 'auto' : 'tcp_only',
     };
   }
 }
 
-export { Runtime, defaultCacheDir, PUB_BASE, CHROMIUM_VERSION, hostSpec } from "./runtime.js";
-export type { ProgressCb, HostSpec, Archive } from "./runtime.js";
-export { Profile, FingerprintLibrary, userDataDir, applyEngineVersion } from "./profile.js";
-export { Browser, BrowserSession } from "./browser.js";
-export type { LaunchOptions, WebRtcMode, ScreenMode } from "./browser.js";
-export { parseProxy, probeProxy, probeTls, probeUdp, probeUdpReach, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach } from "./proxy.js";
-export type { ParsedProxy, TlsReach, UdpReach } from "./proxy.js";
-export { checksProxyRoots, PROXY_TLS_MARKER } from "./engineCaps.js";
+export { hasAutoFields, resolveAutoFields } from './autoResolve.js';
+export { Browser, BrowserSession } from './browser.js';
+export type { LaunchOptions, ScreenMode, WebRtcMode } from './browser.js';
+export { PROXY_TLS_MARKER, checksProxyRoots } from './engineCaps.js';
+export { geoCheckVia } from './geo.js';
+export type { GeoInfo, GeoProvider } from './geo.js';
+export { hostLogicalCores, hostRamBucketGb, hostRamGb, hostScreenSize } from './host.js';
+export type { Size } from './host.js';
+export { Motion } from './motion.js';
+export type { MouseButton, OrientationResult, ScreenAngle } from './motion.js';
+export { FingerprintLibrary, Profile, applyEngineVersion, userDataDir } from './profile.js';
 export {
-  EMBEDDED_ROOTS, PROXY_TLS_ROOTS_ENV, ProxyTlsError, connectProxyTls, readProxyTlsSticky, secureProxySocket,
-} from "./proxyTls.js";
-export type { ProxyTlsOptions, ProxyTlsSticky, ProxyTlsTrust } from "./proxyTls.js";
+  parseProxy,
+  probeProxy,
+  probeTls,
+  probeUdp,
+  probeUdpReach,
+  proxyTlsArgs,
+  proxyToArg,
+  proxyViaTls,
+  udpReach,
+} from './proxy.js';
+export type { ParsedProxy, TlsReach, UdpReach } from './proxy.js';
 export {
-  randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, settlePlatformVersion,
-  MAC_HW_CONFIGS, X86_CORES,
-  MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS,
-} from "./randomize.js";
+  EMBEDDED_ROOTS,
+  PROXY_TLS_ROOTS_ENV,
+  ProxyTlsError,
+  connectProxyTls,
+  readProxyTlsSticky,
+  secureProxySocket,
+} from './proxyTls.js';
+export type { ProxyTlsOptions, ProxyTlsSticky, ProxyTlsTrust } from './proxyTls.js';
 export {
-  hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize,
-} from "./host.js";
-export type { Size } from "./host.js";
-export { applyScreenStrategy, defaultScreenModeFor } from "./screen.js";
-export type { ScreenStrategy } from "./screen.js";
-export { geoCheckVia } from "./geo.js";
-export type { GeoInfo, GeoProvider } from "./geo.js";
-export { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
-export { Motion } from "./motion.js";
-export type { MouseButton, ScreenAngle, OrientationResult } from "./motion.js";
+  LINUX_PLATFORM_VERSIONS,
+  MACOS_PLATFORM_VERSIONS,
+  MAC_HW_CONFIGS,
+  WINDOWS_PLATFORM_VERSIONS,
+  X86_CORES,
+  randomizeDeviceClaims,
+  randomizeHardware,
+  randomizePlatformVersion,
+  settlePlatformVersion,
+} from './randomize.js';
+export { CHROMIUM_VERSION, PUB_BASE, Runtime, defaultCacheDir, hostSpec } from './runtime.js';
+export type { Archive, HostSpec, ProgressCb } from './runtime.js';
+export { applyScreenStrategy, defaultScreenModeFor } from './screen.js';
+export type { ScreenStrategy } from './screen.js';
