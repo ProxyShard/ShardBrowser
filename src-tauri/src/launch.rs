@@ -1081,7 +1081,7 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     }
     let LaunchInput { profile_id, udd, exit, cdp: enable_cdp, ext_ids, .. } = input;
     let remote = exit.session();
-    // A team's profile has no launch count of its own here.
+    // A team's profile has its runs kept by the team's server.
     let touch = !matches!(exit, ExitHook::Remote(_));
 
     let mut cmd = tokio::process::Command::new(bin);

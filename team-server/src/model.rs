@@ -27,6 +27,10 @@ pub struct TeamProfile {
     pub updated_by: String,
     /// When it was made, unix seconds; None for a row from before the server kept it.
     pub created_at: Option<u64>,
+    /// When a launcher last said its browser started, unix seconds; None until one does.
+    pub last_launched_at: Option<u64>,
+    /// How long its browser ran in all, over the runs that ended.
+    pub total_runtime_ms: u64,
 }
 
 /// A member of the team. The token itself is never stored — only its hash, so

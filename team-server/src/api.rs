@@ -37,6 +37,11 @@
 //! (past 0, at most a day ahead), else is dated now; an existing one keeps the
 //! date it has, and only one with none takes the writer's. Moves and the trash keep it.
 //!
+//! It carries its runs too: `last_launched_at` (unix seconds, null for never)
+//! and `total_runtime_ms`. A lease alone is no run. The device holding it says so:
+//! `POST /profiles/:id/lease?launched=true` once the browser started, and
+//! `DELETE /profiles/:id/lease?ran_ms=<n>` once it closed. Neither moves the revision.
+//!
 //! A profile's `card` (`proxy_id`, `color`, `notes`, `tags`) travels beside its
 //! sealed `data` on PUT and shows in every row; absent on PUT keeps the stored
 //! one. Its `proxy_id` is the proxy binding: a new one must be in the profile's
@@ -1500,6 +1505,7 @@ async fn give_back(
     c: &Caller,
     space: &str,
     id: &str,
+    ran_ms: Option<u64>,
 ) -> Result<StatusCode, ApiError> {
     let p = match st.store.profile_meta(id)? {
         Some((p, sp)) if sp == space => p,
@@ -1511,7 +1517,7 @@ async fn give_back(
     let Some(device_id) = c.device.id.as_deref() else {
         return Err(if hidden { ApiError::missing() } else { ApiError::no_device() });
     };
-    if st.store.lease_release(id, &c.member.id, device_id)? {
+    if st.store.lease_release(id, &c.member.id, device_id, ran_ms)? {
         tell_lease(st, c, space, id, &p.folder).await;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -1527,10 +1533,24 @@ async fn give_back(
     }
 }
 
+/// `?launched=true`: the profile's browser has started on this device.
+#[derive(Deserialize, Default)]
+struct Launched {
+    #[serde(default)]
+    launched: bool,
+}
+
+/// `?ran_ms=<n>`: the browser that closed ran this long.
+#[derive(Deserialize, Default)]
+struct Ran {
+    ran_ms: Option<u64>,
+}
+
 async fn lease_take(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<Launched>,
 ) -> Result<Json<Lease>, ApiError> {
     let c = require_member(&st, &headers)?;
     let p = visible_profile(&st, &c, &id)?;
@@ -1538,19 +1558,24 @@ async fn lease_take(
         return Err(ApiError::forbidden());
     }
     // Again under the lock: it may have moved, or the right gone, since.
-    take_lease(&st, &c, TEAM, &id, |s, p| {
+    let taken = take_lease(&st, &c, TEAM, &id, |s, p| {
         see_then(live(s)?, Action::Start, &Target::profile(&id, &p.folder))
     })
-    .await
+    .await?;
+    if q.launched {
+        st.store.launched(&id, &c.member.id, &taken.device_id)?;
+    }
+    Ok(taken)
 }
 
 async fn lease_give_back(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<Ran>,
 ) -> Result<StatusCode, ApiError> {
     let c = require_member(&st, &headers)?;
-    give_back(&st, &c, TEAM, &id).await
+    give_back(&st, &c, TEAM, &id, q.ran_ms).await
 }
 
 /// `?takeover=true`: one of the member's own devices takes the profile from another.
@@ -1592,7 +1617,7 @@ async fn my_lease_give_back(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let c = require_member(&st, &headers)?;
-    give_back(&st, &c, &c.mine(), &id).await
+    give_back(&st, &c, &c.mine(), &id, None).await
 }
 
 // ---- sessions and other large blobs ----
@@ -4311,6 +4336,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_keeps_its_last_launch_and_run_time_once_closed() {
+        let st = state();
+        st.store.put_profile("p1", "Shop", "Ads", b"v1", "setup").unwrap();
+        let (_, vera) = member(&st, "Vera", vec![allow(Scope::Team, Action::See), allow(Scope::Team, Action::Start)]).await;
+        let mac = |b: Builder| on(b, "vera-mac", "Mac");
+        // As an older launcher asks: opened and closed, no run told.
+        assert_eq!(answer(&st, mac(ask("POST", "/profiles/p1/lease", &vera)), None).await.0, StatusCode::OK);
+        assert_eq!(answer(&st, mac(ask("DELETE", "/profiles/p1/lease", &vera)), None).await.0, StatusCode::NO_CONTENT);
+        let (_, row) = answer(&st, ask("GET", "/profiles/p1", &vera), None).await;
+        assert_eq!((&row["last_launched_at"], &row["total_runtime_ms"]), (&Value::Null, &json!(0)));
+
+        assert_eq!(answer(&st, mac(ask("POST", "/profiles/p1/lease", &vera)), None).await.0, StatusCode::OK);
+        let (code, lease) = answer(&st, mac(ask("POST", "/profiles/p1/lease?launched=true", &vera)), None).await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, _) = answer(&st, mac(ask("DELETE", "/profiles/p1/lease?ran_ms=700", &vera)), None).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let (_, one) = answer(&st, ask("GET", "/profiles/p1", &vera), None).await;
+        let (_, list) = answer(&st, ask("GET", "/profiles", &vera), None).await;
+        for row in [&one, &list[0]] {
+            assert!(row["open_on"].is_null());
+            assert!(row["last_launched_at"].as_u64() >= lease["acquired_at"].as_u64(), "{row}");
+            assert_eq!((&row["total_runtime_ms"], &row["revision"]), (&json!(700), &json!(1)));
+        }
+    }
+
+    #[tokio::test]
     async fn a_write_from_a_device_without_the_lease_is_refused_with_the_lease() {
         let st = state();
         st.store.put_profile("p1", "Shop", "Ads", b"v1", "setup").unwrap();
@@ -5870,7 +5921,7 @@ mod tests {
         assert!(st.store.session_sealed("p1").unwrap().is_none(), "nothing of hers was kept");
 
         // Switched off: refused too, with the code that says why.
-        st.store.lease_release("p1", &vera_id, "mac").unwrap();
+        st.store.lease_release("p1", &vera_id, "mac", None).unwrap();
         assert_eq!(answer(&st, on(ask("POST", "/profiles/p1/lease", &off), "mac", "Mac"), None).await.0, StatusCode::OK);
         let h = with_device(&off);
         let c = require_member(&st, &h).unwrap();

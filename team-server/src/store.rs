@@ -389,7 +389,8 @@ fn live_lease(db: &Connection, id: &str) -> Result<Option<Lease>> {
 }
 
 /// What [`profile_row`] reads, in its order.
-const PROFILE_COLUMNS: &str = "id, name, folder, revision, updated_at, updated_by, created_at";
+const PROFILE_COLUMNS: &str =
+    "id, name, folder, revision, updated_at, updated_by, created_at, last_launched_at, total_runtime_ms";
 
 fn profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamProfile> {
     Ok(TeamProfile {
@@ -400,6 +401,8 @@ fn profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamProfile> {
         updated_at: r.get::<_, i64>(4)? as u64,
         updated_by: r.get(5)?,
         created_at: r.get::<_, Option<i64>>(6)?.map(|t| t as u64),
+        last_launched_at: r.get::<_, Option<i64>>(7)?.map(|t| t as u64),
+        total_runtime_ms: r.get::<_, i64>(8)? as u64,
     })
 }
 
@@ -426,7 +429,7 @@ fn profile_with_space(db: &Connection, id: &str) -> Result<Option<(TeamProfile, 
         .query_row(
             &format!("SELECT {PROFILE_COLUMNS}, space FROM profiles WHERE id = ?1"),
             params![id],
-            |r| Ok((profile_row(r)?, r.get::<_, String>(7)?)),
+            |r| Ok((profile_row(r)?, r.get::<_, String>(9)?)),
         )
         .optional()?)
 }
@@ -971,14 +974,14 @@ pub struct Listed {
 }
 
 const LISTED_COLUMNS: &str = "p.id, p.name, p.folder, p.revision, p.updated_at, p.updated_by,
-     p.created_at, p.card, b.rev, b.size, b.updated_at, b.updated_by, p.space";
+     p.created_at, p.last_launched_at, p.total_runtime_ms, p.card, b.rev, b.size, b.updated_at, b.updated_by, p.space";
 const LISTED_FROM: &str =
     "profiles p LEFT JOIN blobs b ON b.kind = 'session' AND b.space = '' AND b.id = p.id";
 
 type ListedRow = (TeamProfile, Option<Vec<u8>>, Option<BlobMeta>, String);
 
 fn listed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListedRow> {
-    Ok((profile_row(r)?, r.get(7)?, blob_meta_at(r, 8)?, r.get(12)?))
+    Ok((profile_row(r)?, r.get(9)?, blob_meta_at(r, 10)?, r.get(14)?))
 }
 
 /// What a session read finds beside the bytes.
@@ -1324,6 +1327,11 @@ impl Store {
         // When a profile was made; null for one an older server kept, never guessed.
         add_column(&tx, "profiles", "created_at", "INTEGER")?;
         add_column(&tx, "trash", "created_at", "INTEGER")?;
+        // A profile's runs, as launchers tell them: never guessed from a lease.
+        for table in ["profiles", "trash"] {
+            add_column(&tx, table, "last_launched_at", "INTEGER")?;
+            add_column(&tx, table, "total_runtime_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        }
         // Null until the member first uses their invite.
         add_column(&tx, "members", "last_seen_at", "INTEGER")?;
         // Hashes of re-issued tokens, so their holder hears "replaced", not "removed".
@@ -2124,13 +2132,39 @@ impl Store {
         Ok(db.execute("UPDATE leases SET expires_at = MAX(expires_at, ?1)", params![until])?)
     }
 
-    /// Close: only the device that holds the lease can give it up.
-    pub fn lease_release(&self, id: &str, member_id: &str, device_id: &str) -> Result<bool> {
+    /// Its browser started on the device holding the lease. No new revision:
+    /// a run changes nothing an editor wrote.
+    pub fn launched(&self, id: &str, member_id: &str, device_id: &str) -> Result<bool> {
         let db = self.lock();
+        let t = lease_now() as i64;
         Ok(db.execute(
+            "UPDATE profiles SET last_launched_at = ?4
+             WHERE id = ?1 AND EXISTS (SELECT 1 FROM leases
+                WHERE item_id = ?1 AND member_id = ?2 AND device_id = ?3 AND expires_at > ?4)",
+            params![id, member_id, device_id, t],
+        )? > 0)
+    }
+
+    /// Close: only the device that holds the lease can give it up. `ran_ms` is
+    /// how long its browser ran, never counted for more than since it started.
+    pub fn lease_release(&self, id: &str, member_id: &str, device_id: &str, ran_ms: Option<u64>) -> Result<bool> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let released = tx.execute(
             "DELETE FROM leases WHERE item_id = ?1 AND member_id = ?2 AND device_id = ?3",
             params![id, member_id, device_id],
-        )? > 0)
+        )? > 0;
+        if let Some(ran) = ran_ms.filter(|_| released) {
+            // A second over: the start is kept in whole seconds.
+            tx.execute(
+                "UPDATE profiles
+                 SET total_runtime_ms = total_runtime_ms + MAX(0, MIN(?2, (?3 - last_launched_at + 1) * 1000))
+                 WHERE id = ?1 AND last_launched_at IS NOT NULL",
+                params![id, ran.min(i64::MAX as u64) as i64, lease_now() as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(released)
     }
 
     /// Test setup: a write with no card, judged by `authorize` on the row alone.
@@ -2466,9 +2500,10 @@ impl Store {
             // The session stays under the id the trash keeps, for a restore.
             tx.execute(
                 "INSERT INTO trash(id, kind, name, folder, revision, updated_at, updated_by,
-                                   deleted_at, deleted_by, sealed, card, created_at)
+                                   deleted_at, deleted_by, sealed, card, created_at,
+                                   last_launched_at, total_runtime_ms)
                  SELECT id, 'profile', name, folder, revision, updated_at, updated_by, ?2, ?3, sealed, card,
-                        created_at
+                        created_at, last_launched_at, total_runtime_ms
                  FROM profiles WHERE id = ?1",
                 params![id, now() as i64, writer.member_id],
             )?;
@@ -2563,8 +2598,9 @@ impl Store {
                 }
                 tx.execute(
                     "INSERT INTO profiles(id, space, name, folder, revision, updated_at, updated_by, sealed, card,
-                                          created_at)
-                     SELECT id, ?2, name, folder, revision + 1, ?3, ?4, sealed, card, created_at
+                                          created_at, last_launched_at, total_runtime_ms)
+                     SELECT id, ?2, name, folder, revision + 1, ?3, ?4, sealed, card, created_at,
+                            last_launched_at, total_runtime_ms
                      FROM trash WHERE id = ?1",
                     params![id, TEAM, ts as i64, writer.member_id],
                 )?;
@@ -3487,9 +3523,47 @@ mod tests {
         assert_eq!(renewed.acquired_at, first.unwrap().acquired_at);
 
         // Only the holder can close it.
-        assert!(!s.lease_release("p1", "m1", "desktop").unwrap());
-        assert!(s.lease_release("p1", "m1", "laptop").unwrap());
+        assert!(!s.lease_release("p1", "m1", "desktop", None).unwrap());
+        assert!(s.lease_release("p1", "m1", "laptop", None).unwrap());
         assert!(s.lease_acquire("p1", "m1", "desktop", "Vera's PC", 90).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_run_is_kept_when_the_profile_closes_and_through_the_trash() {
+        let s = Store::open_memory().unwrap();
+        s.put_profile("p1", "Shop", "", b"x", "m1").unwrap();
+        let runs = |s: &Store| {
+            let p = s.listed_one("p1").unwrap().unwrap().0.profile;
+            (p.last_launched_at, p.total_runtime_ms, p.revision)
+        };
+        // A lease alone is no launch: cookies are read under one too.
+        assert!(!s.launched("p1", "m1", "laptop").unwrap(), "nobody has it open");
+        s.lease_acquire("p1", "m1", "laptop", "Vera's MacBook", 90).unwrap().unwrap();
+        assert!(!s.launched("p1", "m1", "desktop").unwrap(), "open on the laptop");
+        assert!(s.lease_release("p1", "m1", "laptop", Some(5_000)).unwrap());
+        assert_eq!(runs(&s), (None, 0, 1), "its browser never started");
+
+        s.lease_acquire("p1", "m1", "laptop", "Vera's MacBook", 90).unwrap().unwrap();
+        assert!(s.launched("p1", "m1", "laptop").unwrap());
+        let at = lease_now() as i64 - 60;
+        s.lock().execute("UPDATE profiles SET last_launched_at = ?1", params![at]).unwrap();
+        assert!(!s.lease_release("p1", "m1", "desktop", Some(1_000)).unwrap());
+        assert!(s.lease_release("p1", "m1", "laptop", Some(42_000)).unwrap());
+        assert!(!s.lease_release("p1", "m1", "laptop", Some(42_000)).unwrap(), "counted once");
+        assert_eq!(runs(&s), (Some(at as u64), 42_000, 1), "kept, and no new revision");
+        // An edit leaves it as it was.
+        s.put_profile("p1", "Shop 2", "", b"y", "m1").unwrap();
+        assert_eq!(runs(&s), (Some(at as u64), 42_000, 2));
+
+        // No run is longer than the time since it started.
+        s.lease_acquire("p1", "m1", "laptop", "Vera's MacBook", 90).unwrap().unwrap();
+        s.lease_release("p1", "m1", "laptop", Some(u64::MAX)).unwrap();
+        let total = runs(&s).1;
+        assert!((102_000..=110_000).contains(&total), "{total}");
+
+        s.delete_profile_checked(TEAM, "p1", w("m1", "a"), None, |_, _| Ok(())).unwrap().unwrap();
+        s.restore_from_trash("p1", w("m1", "a"), |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!(runs(&s), (Some(at as u64), total, 3));
     }
 
     /// Started again after a long stop: the leases held then are renewable
@@ -3560,7 +3634,7 @@ mod tests {
         s.put_profile_checked(TEAM, "p1", "Shop", "", b"v2-from-desktop", w("m1", "desktop"), Some(1), anyone)
             .unwrap()
             .unwrap();
-        s.lease_release("p1", "m1", "desktop").unwrap();
+        s.lease_release("p1", "m1", "desktop", None).unwrap();
 
         // The laptop wakes and tries to save what it had, based on revision 1.
         let r = s
@@ -4305,7 +4379,7 @@ mod tests {
         assert!(take("mac").unwrap().fresh);
         assert!(!take("mac").unwrap().fresh, "a renewal is not an open");
         assert!(matches!(take("pc"), Err(Refusal::Leased(_))));
-        s.lease_release("p1", "m1", "mac").unwrap();
+        s.lease_release("p1", "m1", "mac", None).unwrap();
         assert!(take("pc").unwrap().fresh);
         let live = s.live_leases().unwrap();
         assert_eq!(live.len(), 1);
@@ -4468,7 +4542,7 @@ mod tests {
         let upload = |space: &str, id: &str| {
             s.lease_acquire(id, "m1", "laptop", "Mac", 90).unwrap().unwrap();
             s.session_write(space, id, me, 0, b"jar".to_vec(), on_lease).unwrap().unwrap();
-            s.lease_release(id, "m1", "laptop").unwrap();
+            s.lease_release(id, "m1", "laptop", None).unwrap();
         };
         s.put_profile_checked(TEAM, "p1", "Shop", "", b"x", me, None, anyone).unwrap().unwrap();
         upload(TEAM, "p1");
@@ -4478,7 +4552,7 @@ mod tests {
         s.restore_from_trash("p1", me, |_, _| Ok(())).unwrap().unwrap();
         s.lease_acquire("p1", "m1", "laptop", "Mac", 90).unwrap().unwrap();
         assert_eq!(s.session_read(TEAM, "p1", me, |_, _| Ok(()), |_| Ok(Vec::new())).unwrap().unwrap(), b"jar");
-        s.lease_release("p1", "m1", "laptop").unwrap();
+        s.lease_release("p1", "m1", "laptop", None).unwrap();
 
         // Purged by hand, or out of days: the session goes with it.
         s.delete_profile_checked(TEAM, "p1", me, None, |_, _| Ok(())).unwrap().unwrap();
@@ -4792,7 +4866,7 @@ mod tests {
         assert_eq!(s.chunk_count(), 1, "the live session's is kept");
 
         // Purged: the session goes from the lists at once, its chunks with the collector.
-        s.lease_release("p1", "m1", "a").unwrap();
+        s.lease_release("p1", "m1", "a", None).unwrap();
         s.delete_profile_checked(TEAM, "p1", me, None, |_, _| Ok(())).unwrap().unwrap();
         s.purge_from_trash("p1", "m1", |_, _| Ok(())).unwrap().unwrap();
         assert!(s.session_sealed("p1").unwrap().is_none());
@@ -5108,6 +5182,8 @@ mod tests {
         let s = Store::open(&path, Vault::for_tests()).unwrap();
         // Not guessed from when it was last written.
         assert_eq!(s.listed_in(TEAM, None).unwrap()[0].profile.created_at, None);
+        let old = &s.listed_in(TEAM, None).unwrap()[0].profile;
+        assert_eq!((old.last_launched_at, old.total_runtime_ms), (None, 0));
         let Restored::Profile(back) = s.restore_from_trash("p2", w("m1", "a"), |_, _| Ok(())).unwrap().unwrap() else {
             panic!("a profile comes back as one")
         };

@@ -180,6 +180,9 @@ struct State {
     browser: Option<crate::process::Spawned>,
     /// Its reaper, which holds the browser's job too (Windows).
     reaper: Option<super::reap::Reaper>,
+    /// When its browser started here, and whether the team has been told.
+    began: Option<std::time::Instant>,
+    told_launch: bool,
     /// Opened only to read or write its cookies: a close with nothing sent is
     /// not a lost session, and is not told as one.
     quiet: bool,
@@ -462,7 +465,7 @@ pub fn let_go_mine(only: Option<&str>) {
         s.unsync();
         super::live::spawn(async move {
             s.stop_watch().await;
-            s.give_back().await;
+            s.give_back(None).await;
         });
     }
 }
@@ -728,6 +731,7 @@ impl Session {
         let asked = {
             let mut st = self.state();
             st.tracked = true;
+            st.began = Some(std::time::Instant::now());
             if let Some(r) = st.reaper.as_ref() {
                 r.hold(&tie);
             }
@@ -738,6 +742,10 @@ impl Session {
         // Named for its reaper before its lock is: a launcher that dies now leaves it no orphan.
         if let Err(e) = self.mark() {
             eprintln!("[launcher] {}: its browser not marked: {e:#}", self.id);
+        }
+        // The next renewal, now, tells the team it was launched.
+        if !self.home.mine {
+            self.nudge.notify_one();
         }
         if asked {
             self.kill();
@@ -767,7 +775,20 @@ impl Session {
 
     async fn renew(&self) -> Result<(), TeamError> {
         let c = self.home.client().map_err(|e| TeamError::Garbled(e.to_string()))?;
-        c.call(Method::POST, &self.home.path(&self.id, "lease")?, None).await.map(|_| ())
+        let mut path = self.home.path(&self.id, "lease")?;
+        // A synced personal profile's runs are counted on each computer.
+        let launched = {
+            let st = self.state();
+            !self.home.mine && st.began.is_some() && !st.told_launch
+        };
+        if launched {
+            path.push_str("?launched=true");
+        }
+        c.call(Method::POST, &path, None).await?;
+        if launched {
+            self.state().told_launch = true;
+        }
+        Ok(())
     }
 
     /// The team's permission: a personal space has none to run out.
@@ -909,11 +930,12 @@ impl Session {
 
     /// As `finish`, with the upload and the lease's return cut off at `by`.
     async fn finish_by(self: Arc<Self>, by: Option<tokio::time::Instant>) -> Outcome {
-        let end = {
+        // Before the upload, which is not the browser's time.
+        let (end, ran) = {
             let mut st = self.state();
             // Gone by now: nothing marked from here names it.
             st.browser = None;
-            st.end.unwrap_or(End::Upload)
+            (st.end.unwrap_or(End::Upload), st.began.map(|b| b.elapsed()))
         };
         let outcome = match end {
             End::Upload => self.send_back(by).await,
@@ -925,9 +947,9 @@ impl Session {
         self.stop_watch().await;
         match (keep, by) {
             (true, _) => {}
-            (_, None) => self.give_back().await,
+            (_, None) => self.give_back(ran).await,
             (_, Some(_)) => {
-                let _ = tokio::time::timeout(GIVE_BACK_WITHIN, self.give_back()).await;
+                let _ = tokio::time::timeout(GIVE_BACK_WITHIN, self.give_back(ran)).await;
             }
         }
         let (ran, lost) = {
@@ -1062,13 +1084,17 @@ impl Session {
         }
     }
 
-    async fn give_back(&self) {
+    /// The lease goes back, with how long its browser ran, if one did.
+    async fn give_back(&self, ran: Option<Duration>) {
         if !std::mem::take(&mut self.state().leased) {
             return;
         }
-        let (Ok(c), Ok(path)) = (self.home.client(), self.home.path(&self.id, "lease")) else {
+        let (Ok(c), Ok(mut path)) = (self.home.client(), self.home.path(&self.id, "lease")) else {
             return;
         };
+        if let Some(ran) = ran.filter(|_| !self.home.mine) {
+            path.push_str(&format!("?ran_ms={}", ran.as_millis()));
+        }
         if let Err(e) = c.call(Method::DELETE, &path, None).await {
             eprintln!("[launcher] {}: lease not given back: {e}", self.id);
         }
