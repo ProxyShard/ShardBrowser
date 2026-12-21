@@ -144,7 +144,7 @@ impl Team {
     }
 
     fn copy(&self, id: &str) -> PathBuf {
-        self.root.path.join("team-open").join(&self.team_id).join(id)
+        self.root.path.join("team-open").join(Home::team(&self.team_id).folder()).join(short(id, cfg!(windows)))
     }
 
     fn udd(&self, id: &str) -> PathBuf {
@@ -217,6 +217,17 @@ impl Team {
         assert!(!self.is_open(id));
         assert!(!crate::process::Tracker::shared().is_running(id));
     }
+}
+
+#[test]
+fn an_open_copy_leaves_chromium_room_under_windows_path_limit() {
+    let (team, id) = ("6f1c0c7e-2f0b-4a53-9d1e-0c5a4b7f2e11", "0b9e6a52-7c1d-4f8e-8a37-d2f4c6b8e093");
+    // The longest account name Windows takes, in the default data folder.
+    let root = format!(r"C:\Users\{}\AppData\Roaming\shardx-launcher\team-open", "n".repeat(20));
+    let udd = format!(r"{root}\{}\{}\udd", short(team, true), short(id, true));
+    assert!(udd.len() <= crate::launch::PLAIN_UDD_MAX, "{} characters", udd.len());
+    assert_ne!(short(team, true), short(id, true));
+    assert_eq!(short(id, false), id, "elsewhere as it is");
 }
 
 fn a_cookie(domain: &str, name: &str, value: &str) -> cookies::Cookie {
