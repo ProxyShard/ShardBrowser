@@ -517,10 +517,11 @@ fn lock_holder_pid(udd: &Path) -> Option<u32> {
     // -match is case-insensitive and takes both shapes the switch is written
     // in: the whole argument quoted, or only its value. The trailing boundary
     // keeps one profile's folder from matching another's that starts with it.
+    // A long path is given in its `\\?\` form (see launch.rs).
     let script = format!(
         "$u=[regex]::Escape('{quoted}'); \
          Get-CimInstance Win32_Process | Where-Object {{ \
-         $_.CommandLine -match ('--user-data-dir=\"?' + $u + '\"?($|\\s)') \
+         $_.CommandLine -match ('--user-data-dir=\"?(\\\\\\\\\\?\\\\)?' + $u + '\"?($|\\s)') \
          -and $_.CommandLine -notmatch '--type=' }} | \
          ForEach-Object {{ $_.ProcessId }}"
     );

@@ -1202,6 +1202,21 @@ pub async fn change_ip_from_browser(profile_id: &str) -> serde_json::Value {
     }
 }
 
+/// The longest browser data path given to Chromium as it is on Windows. The
+/// deepest file it makes there, a CacheStorage index, is 139 characters below.
+pub(crate) const PLAIN_UDD_MAX: usize = 120;
+
+/// The browser data path as the engine is given it. One too long for Windows'
+/// 260 characters goes in the `\\?\` form, which has no such limit; else sites'
+/// CacheStorage fails, and pages served by a service worker with it (#263).
+fn udd_arg(udd: &str, windows: bool) -> String {
+    let on_drive = udd.as_bytes().get(1) == Some(&b':');
+    if windows && on_drive && udd.encode_utf16().count() > PLAIN_UDD_MAX {
+        return format!(r"\\?\{}", udd.replace('/', r"\"));
+    }
+    udd.to_string()
+}
+
 fn command_line(
     input: &LaunchInput,
     ready: &Ready,
@@ -1210,7 +1225,7 @@ fn command_line(
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     args.push(format!("--fingerprint-profile={}", ready.fp_file.display()));
-    args.push(format!("--user-data-dir={}", input.udd.display()));
+    args.push(format!("--user-data-dir={}", udd_arg(&input.udd.display().to_string(), cfg!(windows))));
     if let Some(icon) = ready.icon {
         args.push(format!("--shardx-profile-icon={}", icon.display()));
     }
@@ -2126,6 +2141,18 @@ mod tests {
     }
 
     /// #162: the in-browser Change IP and its shortcut, only for a proxy with a change-IP link.
+    #[test]
+    fn a_long_data_path_reaches_the_engine_without_windows_limit() {
+        let plain = r"C:\Users\Vera\AppData\Roaming\shardx-launcher\user-data\p-1";
+        assert_eq!(super::udd_arg(plain, true), plain);
+        let long = format!(r"D:\{}/user-data\p-1", "d".repeat(super::PLAIN_UDD_MAX));
+        assert_eq!(super::udd_arg(&long, true), format!(r"\\?\D:\{}\user-data\p-1", "d".repeat(super::PLAIN_UDD_MAX)));
+        // A network path has a form of its own, and nothing else has the limit.
+        let share = format!(r"\\nas\{long}");
+        assert_eq!(super::udd_arg(&share, true), share);
+        assert_eq!(super::udd_arg(&long, false), long);
+    }
+
     #[test]
     fn a_proxy_with_a_change_ip_link_gets_the_button_and_its_shortcut() {
         let p = input(json!({ "_meta": { "id": "p9", "rev": 1 }, "name": "Rotating" }), None);

@@ -85,9 +85,9 @@ impl Home {
     /// Its folder under `team-open`.
     fn folder(&self) -> String {
         if self.mine {
-            format!("{}.me", safe(&self.team))
+            format!("{}.me", short(&self.team, cfg!(windows)))
         } else {
-            safe(&self.team)
+            short(&self.team, cfg!(windows))
         }
     }
 }
@@ -549,7 +549,7 @@ impl Session {
     /// Take the profile's place on this device: its folder made fresh, marked,
     /// watched by a reaper, registered.
     fn claim(home: Home, id: &str, name: &str, cdp: bool, own: Option<PathBuf>) -> Result<Arc<Session>> {
-        let work = root()?.join(home.folder()).join(safe(id));
+        let work = root()?.join(home.folder()).join(short(id, cfg!(windows)));
         let mut all = open_now();
         if all.iter().any(|s| s.home == home && s.id == id) {
             bail!("{BUSY}");
@@ -1137,6 +1137,17 @@ pub(super) fn safe(s: &str) -> String {
     }
     use sha2::{Digest, Sha256};
     Sha256::digest(s.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// An id as a folder of an open copy. On Windows a digest: Chromium's own files
+/// go some 140 characters below the browser data, and past 260 in all sites'
+/// CacheStorage no longer opens (#263). Two ids in full would take 74 of them.
+fn short(s: &str, windows: bool) -> String {
+    if !windows {
+        return safe(s);
+    }
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// A folder wiped when it goes, and its parents once they are empty.
