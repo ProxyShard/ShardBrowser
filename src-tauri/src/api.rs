@@ -4,7 +4,7 @@
 use std::sync::{OnceLock, RwLock};
 
 use axum::{
-    extract::{Path, Query, Request},
+    extract::{DefaultBodyLimit, Path, Query, Request},
     http::{header::AUTHORIZATION, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -1566,6 +1566,10 @@ async fn export_project(Path(id): Path<String>) -> ApiResult {
     Ok(Json(serde_json::to_value(bundle).unwrap_or(Value::Null)))
 }
 
+/// A project bundle with thousands of blocks passes axum's 2 MB; a team's
+/// server takes as much in one item.
+const MAX_IMPORT: usize = 16 * 1024 * 1024;
+
 async fn import_project(Extension(t): Extension<Ticket>, Json(body): Json<Value>) -> ApiResult {
     let bundle: crate::space::automation::Bundle = serde_json::from_value(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a project bundle: {e}")))?;
@@ -1748,7 +1752,7 @@ fn router() -> Router {
         .route("/automation/projects/:id/run", post(run_project))
         .route("/automation/projects/:id/stop", post(stop_project))
         .route("/automation/projects/:id/status", get(project_status))
-        .route("/automation/import", post(import_project))
+        .route("/automation/import", post(import_project).layer(DefaultBodyLimit::max(MAX_IMPORT)))
         .route("/automation/runs", get(list_runs))
         .route("/automation/schedules", get(list_schedules))
         .route("/automation/modules", get(list_modules).post(install_module))
@@ -2295,6 +2299,17 @@ mod tests {
 
             assert_eq!(t.everything().await, before, "a refused write reached the team");
             drop(t.srv);
+        }
+
+        #[tokio::test]
+        async fn a_project_past_two_megabytes_is_read_and_a_huge_one_is_not() {
+            let t = Team::new(&[]).await;
+            // Not a bundle: 400 says its body was read, 413 that it was not.
+            for (mb, want) in [(3, StatusCode::BAD_REQUEST), (17, StatusCode::PAYLOAD_TOO_LARGE)] {
+                let body = json!({ "project": "x".repeat(mb * 1024 * 1024) });
+                let (status, _) = t.call("POST", "/automation/import", Some(body)).await;
+                assert_eq!(status, want, "{mb} MB");
+            }
         }
 
         #[tokio::test]

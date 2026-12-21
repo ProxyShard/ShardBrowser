@@ -1497,7 +1497,7 @@ paths:
     post:
       tags: [Automation]
       summary: Import a project bundle
-      description: The bundle arrives as a new project with a new id.
+      description: The bundle, at most 16 MB, arrives as a new project with a new id.
       requestBody:
         required: true
         content:
