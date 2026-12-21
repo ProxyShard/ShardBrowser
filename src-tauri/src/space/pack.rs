@@ -29,6 +29,8 @@ const KEEP: &[&str] = &[
     "Default/Preferences",
     "Default/Secure Preferences",
     "Default/Bookmarks",
+    // Saved tab groups; Chromium keeps them here with its own sync off too.
+    "Default/Sync Data/LevelDB",
     "Default/Cookies",
     "Default/Cookies-journal",
     "Default/Network/Cookies",
@@ -455,6 +457,7 @@ mod tests {
         put(&src.join("Default/Cache/Cache_Data/data_1"), b"cache");
         put(&src.join("Default/Service Worker/CacheStorage/x/1"), b"cache");
         put(&src.join("Default/Service Worker/Database/CURRENT"), b"registrations");
+        put(&src.join("Default/Sync Data/LevelDB/000003.log"), b"tab groups");
         put(&src.join("GPUCache/data_0"), b"cache");
         put(&src.join("fingerprint.json"), b"{}");
         let zip = dir.join("s.zip");
@@ -476,6 +479,7 @@ mod tests {
         }
         assert_eq!(cookies::export(&udd).unwrap().len(), 2);
         assert_eq!(fs::read(udd.join("Default/Local Storage/leveldb/000003.log")).unwrap(), b"site storage");
+        assert_eq!(fs::read(udd.join("Default/Sync Data/LevelDB/000003.log")).unwrap(), b"tab groups");
         fs::remove_dir_all(&dir).unwrap();
     }
 
