@@ -5957,7 +5957,7 @@ mod tests {
 
         // The limits, in characters, before anything is written.
         let bad = [
-            json!({ "notes": "n".repeat(2001) }),
+            json!({ "notes": "n".repeat(Card::MAX_NOTES + 1) }),
             json!({ "color": "c".repeat(33) }),
             json!({ "tags": vec!["t"; 51] }),
             json!({ "tags": ["t".repeat(65)] }),
@@ -5967,7 +5967,7 @@ mod tests {
             let (code, got) = answer(&st, mac(ask("PUT", "/profiles/p1", &vera)), Some(with_card(c.clone(), Some(3)))).await;
             assert_eq!((code, got["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{c}");
         }
-        let full = json!({ "proxy_id": "x1", "notes": "н".repeat(2000), "color": "c".repeat(32), "tags": vec!["т".repeat(64); 50] });
+        let full = json!({ "proxy_id": "x1", "notes": "н".repeat(Card::MAX_NOTES), "color": "c".repeat(32), "tags": vec!["т".repeat(64); 50] });
         let (code, _) = answer(&st, mac(ask("PUT", "/profiles/p1", &vera)), Some(with_card(full, Some(3)))).await;
         assert_eq!(code, StatusCode::OK, "right at the limits");
         // A blank binding is none.

@@ -202,7 +202,7 @@ pub struct Card {
 
 impl Card {
     /// Limits, in characters.
-    pub const MAX_NOTES: usize = 2000;
+    pub const MAX_NOTES: usize = 10_000;
     pub const MAX_TAGS: usize = 50;
     pub const MAX_TAG: usize = 64;
     pub const MAX_COLOR: usize = 32;
@@ -216,7 +216,7 @@ impl Card {
         } else if long(&self.color, Self::MAX_COLOR) {
             Some("a colour is at most 32 characters")
         } else if long(&self.notes, Self::MAX_NOTES) {
-            Some("notes are at most 2000 characters")
+            Some("notes are at most 10000 characters")
         } else if self.tags.len() > Self::MAX_TAGS {
             Some("at most 50 tags")
         } else if self.tags.iter().any(|t| long(t, Self::MAX_TAG)) {
@@ -394,14 +394,14 @@ mod tests {
         let ok = Card {
             proxy_id: Some("x".repeat(128)),
             color: "ц".repeat(32),
-            notes: "н".repeat(2000),
+            notes: "н".repeat(Card::MAX_NOTES),
             tags: vec!["т".repeat(64); 50],
         };
         assert_eq!(ok.problem(), None, "multi-byte text counts by characters");
         let bad = [
             Card { proxy_id: Some("x".repeat(129)), ..Card::default() },
             Card { color: "c".repeat(33), ..Card::default() },
-            Card { notes: "n".repeat(2001), ..Card::default() },
+            Card { notes: "n".repeat(Card::MAX_NOTES + 1), ..Card::default() },
             Card { tags: vec!["t".into(); 51], ..Card::default() },
             Card { tags: vec!["t".repeat(65)], ..Card::default() },
         ];
