@@ -247,16 +247,43 @@ async fn get_profile(Path(id): Path<String>) -> ApiResult {
 // ---- get-new-fingerprint ----
 
 /// Uniquified fingerprint without persisting; create-profile stores verbatim.
-async fn new_fingerprint() -> ApiResult {
-    new_fingerprint_impl(None).await
+/// `?gpu=compatible`: only one this machine's GPU can back, as the library's
+/// "GPU mismatch" badge judges it.
+#[derive(Deserialize, Default)]
+struct NewFingerprintQuery {
+    gpu: Option<String>,
 }
 
-async fn new_fingerprint_for(Path(platform): Path<String>) -> ApiResult {
-    new_fingerprint_impl(Some(platform)).await
+async fn new_fingerprint(Query(q): Query<NewFingerprintQuery>) -> ApiResult {
+    new_fingerprint_impl(None, q).await
 }
 
-async fn new_fingerprint_impl(platform: Option<String>) -> ApiResult {
-    let fid = random_fingerprint_for(platform.as_deref())?;
+async fn new_fingerprint_for(Path(platform): Path<String>, Query(q): Query<NewFingerprintQuery>) -> ApiResult {
+    new_fingerprint_impl(Some(platform), q).await
+}
+
+async fn new_fingerprint_impl(platform: Option<String>, q: NewFingerprintQuery) -> ApiResult {
+    let caps = match q.gpu.as_deref() {
+        None | Some("any") => None,
+        Some("compatible") => Some(
+            crate::gpu_caps::probe(false)
+                .await
+                .map_err(|e| err(StatusCode::SERVICE_UNAVAILABLE, format!("this machine's GPU could not be read: {e:#}")))?,
+        ),
+        Some(other) => return Err(err(StatusCode::BAD_REQUEST, format!("`gpu` is `any` or `compatible`, not `{other}`"))),
+    };
+    let fid = match &caps {
+        None => random_fingerprint_for(platform.as_deref())?,
+        Some(caps) => {
+            let all = crate::fingerprints::list_all().map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
+            let want = platform.as_deref().map(normalize_platform).unwrap_or_else(crate::host_platform);
+            let pool = backed_by(all, &want, caps);
+            let Some(pick) = pool.get(uuid::Uuid::new_v4().as_u128() as usize % pool.len().max(1)) else {
+                return Err(err(StatusCode::NOT_FOUND, format!("no {want} fingerprint in the library fits this machine's GPU")));
+            };
+            pick.id.clone()
+        }
+    };
     let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     cfg.remove("_meta");
@@ -1437,6 +1464,17 @@ fn normalize_platform(p: &str) -> String {
     }
 }
 
+/// The platform's fingerprints that claim nothing this machine's GPU lacks.
+fn backed_by(
+    all: Vec<crate::fingerprints::LibraryEntry>,
+    platform: &str,
+    caps: &crate::gpu_caps::HostGlCaps,
+) -> Vec<crate::fingerprints::LibraryEntry> {
+    all.into_iter()
+        .filter(|e| e.platform.eq_ignore_ascii_case(platform) && crate::gpu_caps::compat(&e.payload, caps).compatible)
+        .collect()
+}
+
 /// Random fingerprint id for platform (host OS when None); falls back to all.
 fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     let want = platform
@@ -1778,6 +1816,26 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn only_fingerprints_this_gpu_can_back_are_picked_when_asked() {
+        let entry = |id: &str, platform: &str, ext: &str| crate::fingerprints::LibraryEntry {
+            id: id.into(),
+            label: String::new(),
+            platform: platform.into(),
+            chrome: String::new(),
+            gpu: String::new(),
+            tag_color: String::new(),
+            builtin: true,
+            payload: json!({ "webgl": { "extensions": [ext], "extensions_v2": [] } }),
+        };
+        let caps = crate::gpu_caps::HostGlCaps { webgl1: vec!["HAS".into()], ..Default::default() };
+        let all = vec![entry("fits", "Windows", "HAS"), entry("lacks", "Windows", "HAS_NOT"), entry("mac", "macOS", "HAS")];
+        let ids: Vec<String> = backed_by(all.clone(), "windows", &caps).into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, ["fits"]);
+        // None that fits is none, never another platform's.
+        assert!(backed_by(all, "Linux", &caps).is_empty());
+    }
 
     /// Two routes on one path panic when the router is built, so building it
     /// is the whole test.

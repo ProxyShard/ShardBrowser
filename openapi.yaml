@@ -139,6 +139,16 @@ paths:
         Returns a fully uniquified fingerprint for the **host** operating
         system, without persisting it. Equivalent to
         `/fingerprint/new/{platform}` with the launcher host's platform.
+      parameters:
+        - name: gpu
+          in: query
+          required: false
+          description: |
+            `compatible` picks only a fingerprint whose WebGL extensions and WebGPU
+            features this machine's GPU has, as the library's "GPU mismatch" badge
+            judges it. The first such call may take seconds: the engine is asked once.
+            404 when none fits, 503 when the GPU could not be read.
+          schema: { type: string, enum: [any, compatible], default: any }
       responses:
         "200":
           description: A uniquified, unsaved fingerprint.
@@ -173,6 +183,15 @@ paths:
           schema:
             type: string
             enum: [Windows, macOS, Linux]
+        - name: gpu
+          in: query
+          required: false
+          description: |
+            `compatible` picks only a fingerprint whose WebGL extensions and WebGPU
+            features this machine's GPU has, as the library's "GPU mismatch" badge
+            judges it. The first such call may take seconds: the engine is asked once.
+            404 when none fits, 503 when the GPU could not be read.
+          schema: { type: string, enum: [any, compatible], default: any }
       responses:
         "200":
           description: A uniquified, unsaved fingerprint.
