@@ -210,7 +210,7 @@ pub fn has_profile(team: &str, id: &str) -> bool {
 pub fn profile(team: &str, id: &str) -> Option<StoredProfile> {
     with(team, |s| {
         let row = s.profiles.iter().find(|r| r.id == id)?;
-        Some(s.detail(row).cloned().unwrap_or_else(|| remote::stored(row, None)))
+        Some(s.detail(row).cloned().map_or_else(|| remote::stored(row, None), |d| remote::with_runs(d, row)))
     })
     .flatten()
 }
@@ -284,7 +284,7 @@ pub async fn profile_detail(team: &str, id: &str) -> Result<StoredProfile> {
     let missing = || super::CmdError::Missing(format!("no profile {id} in this team"));
     let Some((row, cached)) = found else { return Err(missing().into()) };
     if let Some(d) = cached {
-        return Ok(d);
+        return Ok(remote::with_runs(d, &row));
     }
     if !reads_settings(&perm::rights(team, &row.id, &row.folder)) {
         return Ok(remote::stored(&row, None));

@@ -38,6 +38,12 @@ pub struct ProfileRow {
     /// Unix seconds; None from an older server, or for a row it kept from before.
     #[serde(default)]
     pub created_at: Option<u64>,
+    /// Unix seconds; None from an older server, or before its first run.
+    #[serde(default)]
+    pub last_launched_at: Option<u64>,
+    /// Over the runs that ended.
+    #[serde(default)]
+    pub total_runtime_ms: u64,
 }
 
 /// Who has a profile open, and on which device.
@@ -141,6 +147,18 @@ fn open_on(lease: &Lease, device_id: &str) -> OpenOn {
     }
 }
 
+/// Open now, or as the server keeps it: an older one keeps only who has it open.
+fn last_launched(row: &ProfileRow) -> Option<String> {
+    row.open_on.as_ref().map(|l| l.acquired_at).max(row.last_launched_at).map(|t| format!("@{t}"))
+}
+
+/// The row's runs over settings read before: a run moves no revision.
+pub fn with_runs(mut s: StoredProfile, row: &ProfileRow) -> StoredProfile {
+    s.meta.last_launched_at = last_launched(row);
+    s.meta.total_runtime_ms = row.total_runtime_ms;
+    s
+}
+
 /// A row as the profile list shows it; the settings fill in what only they know.
 pub fn meta(team: &str, row: &ProfileRow, detail: Option<&StoredProfile>, device_id: &str) -> ProfileMeta {
     ProfileMeta {
@@ -148,13 +166,12 @@ pub fn meta(team: &str, row: &ProfileRow, detail: Option<&StoredProfile>, device
         name: row.name.clone(),
         notes: row.card.notes.clone(),
         proxy_id: row.card.bound_proxy().map(str::to_owned),
-        // Last launched is the lease: no count is kept for a team's profile.
-        last_launched_at: row.open_on.as_ref().map(|l| format!("@{}", l.acquired_at)),
+        last_launched_at: last_launched(row),
         // The server's date, else what this device read in the settings.
         created_at: row.created_at.map(|t| format!("@{t}")).or_else(|| detail.and_then(|d| d.meta.created_at.clone())),
         pinned: false,
         folder: row.folder.clone(),
-        total_runtime_ms: 0,
+        total_runtime_ms: row.total_runtime_ms,
         color: some_text(&row.card.color),
         extensions: detail.map(|d| d.meta.extensions.clone()).unwrap_or_default(),
         mobile: detail.is_some_and(|d| claims_mobile(&d.config)),
@@ -181,13 +198,11 @@ pub fn stored(row: &ProfileRow, data: Option<&str>) -> StoredProfile {
     s.meta.proxy_id = row.card.bound_proxy().map(str::to_owned);
     s.meta.color = some_text(&row.card.color);
     s.meta.pinned = false;
-    s.meta.last_launched_at = row.open_on.as_ref().map(|l| format!("@{}", l.acquired_at));
-    s.meta.total_runtime_ms = 0;
     s.meta.inline_proxy = None;
     s.meta.temporary = false;
     s.config.insert("name".into(), Value::String(row.name.clone()));
     s.config.insert("notes".into(), Value::String(row.card.notes.clone()));
-    s
+    with_runs(s, row)
 }
 
 fn kind(raw: &str) -> Option<ProxyKind> {
@@ -388,6 +403,8 @@ pub fn row_after(w: &Written, card: Option<Card>, before: Option<&ProfileRow>) -
         session_rev: before.map_or(0, |b| b.session_rev),
         open_on: before.and_then(|b| b.open_on.clone()),
         created_at: w.created_at.or_else(|| before.and_then(|b| b.created_at)),
+        last_launched_at: before.and_then(|b| b.last_launched_at),
+        total_runtime_ms: before.map_or(0, |b| b.total_runtime_ms),
     }
 }
 
@@ -683,6 +700,25 @@ mod tests {
         assert_eq!(shown["origin"], "team");
         assert_eq!(shown["open_on"]["this_device"], false);
         assert_eq!(shown["rights"]["take_out"], false);
+    }
+
+    #[test]
+    fn a_closed_profile_keeps_its_last_launch_and_run_time() {
+        let mut r = row("p1");
+        r.last_launched_at = Some(70);
+        r.total_runtime_ms = 5_000;
+        assert_eq!(meta("t1", &r, None, "").last_launched_at.as_deref(), Some("@100"), "open since");
+        r.open_on = None;
+        let m = meta("t1", &r, None, "");
+        assert_eq!((m.last_launched_at.as_deref(), m.total_runtime_ms), (Some("@70"), 5_000));
+        let s = stored(&r, None);
+        assert_eq!((s.meta.last_launched_at.as_deref(), s.meta.total_runtime_ms), (Some("@70"), 5_000));
+        // An edit from here does not take it back to never.
+        let w: Written = serde_json::from_value(json!({ "id": "p1", "name": "x", "revision": 5 })).unwrap();
+        let after = row_after(&w, None, Some(&r));
+        assert_eq!((after.last_launched_at, after.total_runtime_ms), (Some(70), 5_000));
+        // Nor is it sent as the team's settings.
+        assert!(opened(&profile_data(&s)).unwrap()["_meta"]["last_launched_at"].is_null());
     }
 
     #[test]

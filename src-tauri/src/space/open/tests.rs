@@ -140,6 +140,14 @@ impl Team {
         let before = self.started().len();
         let out = crate::launch::launch_with(self.engine.clone(), id, false).await?;
         until("the browser up", Duration::from_secs(30), || self.started().len() > before).await;
+        // And the renewal that tells the team is over: a test that ages the lease next must not meet it.
+        // Not told at all where the server is out of reach.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5)
+            && find(&Home::team(&self.team_id), id).is_some_and(|s| !s.state().told_launch)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         Ok(out)
     }
 
@@ -221,6 +229,39 @@ impl Team {
 
 fn a_cookie(domain: &str, name: &str, value: &str) -> cookies::Cookie {
     serde_json::from_value(json!({ "domain": domain, "name": name, "value": value, "expires": 4_000_000_000.0 })).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_profile_keeps_its_last_launch_and_run_time() {
+    let t = Team::new(&everything()).await;
+    let id = t.profile().await;
+    t.read().await;
+    // Its cookies read under a lease: no launch.
+    export_cookies(&t.team_id, &id).await.unwrap();
+    assert!(t.row(&id).await["last_launched_at"].is_null());
+
+    t.launch(&id).await.unwrap();
+    let start = std::time::Instant::now();
+    while t.row(&id).await["last_launched_at"].is_null() {
+        assert!(start.elapsed() < Duration::from_secs(10), "the team was not told of the launch");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    t.stop(&id).await;
+    let row = t.row(&id).await;
+    assert!(row["open_on"].is_null());
+    assert!(row["total_runtime_ms"].as_u64().unwrap() > 0, "{row}");
+
+    // The list and the one profile both show it, the settings read before or not.
+    t.read().await;
+    let at = format!("@{}", row["last_launched_at"]);
+    for _ in 0..2 {
+        let one = cache::profile_detail(&t.team_id, &id).await.unwrap();
+        assert_eq!(one.meta.last_launched_at.as_deref(), Some(at.as_str()));
+        assert_eq!(Some(one.meta.total_runtime_ms), row["total_runtime_ms"].as_u64());
+    }
+    let shown = cache::profiles(&t.team_id).into_iter().find(|m| m.id == id).unwrap();
+    assert_eq!(shown.last_launched_at.as_deref(), Some(at.as_str()));
 }
 
 #[cfg(unix)]
