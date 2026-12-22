@@ -366,10 +366,10 @@ server.tool(
 
 server.tool(
   "start_profile",
-  "Launch a profile with CDP. Returns { pid, cdp:{ web_socket_debugger_url, http_url } }. The call waits up to 30s for the endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window, or \"light\" for headless in one process (about half the memory; a page crash closes the browser). lean starts a window without the browser's idle pages. A password-protected profile needs its password.",
-  { id: z.string(), headless: z.union([z.boolean(), z.literal("light")]).optional(), lean: z.boolean().optional(), password: z.string().optional() },
-  async ({ id, headless, lean, password }) =>
-    text(await api(`/profiles/${id}/start`, { method: "POST", body: { headless: headless === "light" ? "light" : !!headless, lean, password } })),
+  "Launch a profile with CDP. Returns { pid, cdp:{ web_socket_debugger_url, http_url } }. The call waits up to 30s for the endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window, or \"light\" for headless in one process (about half the memory; a page crash closes the browser). lean starts a window without the browser's idle pages. A password-protected profile needs its password. launch_args: browser switches for this start only, e.g. [\"--use-angle=swiftshader\"].",
+  { id: z.string(), headless: z.union([z.boolean(), z.literal("light")]).optional(), lean: z.boolean().optional(), password: z.string().optional(), launch_args: z.array(z.string()).optional() },
+  async ({ id, headless, lean, password, launch_args }) =>
+    text(await api(`/profiles/${id}/start`, { method: "POST", body: { headless: headless === "light" ? "light" : !!headless, lean, password, launch_args } })),
 );
 
 server.tool(

@@ -411,6 +411,17 @@ paths:
                     The password of a password-protected profile. Without it, or
                     with a wrong one, the start is refused with 401. Its data is
                     unsealed for this start and sealed again when the browser closes.
+                launch_args:
+                  type: array
+                  items: { type: string }
+                  example: ["--use-angle=swiftshader"]
+                  description: |
+                    Browser switches for this start only, each as `--name` or
+                    `--name=value`. They go after "Extra start arguments" from
+                    Settings, so a repeat wins. Refused with 400: anything that
+                    is not a switch, and switches for the proxy, remote
+                    debugging, the data folder, extensions, the fingerprint,
+                    or running a program.
       responses:
         "200":
           description: Launched.
@@ -431,6 +442,11 @@ paths:
                     nullable: true
                     description: >
                       Why `cdp` is null, when it is. Absent otherwise.
+        "400":
+          description: A `launch_args` entry or `headless` value that is not allowed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "500":
           description: Binary not configured / spawn failed.
