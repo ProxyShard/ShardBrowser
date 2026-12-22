@@ -424,6 +424,22 @@ fn opens_a_shut_door(arg: &str) -> bool {
         )
 }
 
+/// The first of `args` a start may not bring over the API: one of the switches
+/// above, or one that has the browser run a program. Also anything that is no
+/// switch, which the browser would open as an address.
+pub fn refused_start_arg(args: &[String]) -> Option<&str> {
+    args.iter().map(String::as_str).find(|a| {
+        let Some(body) = a.strip_prefix("--") else { return true };
+        let name = body.split('=').next().unwrap_or("").to_ascii_lowercase();
+        name.is_empty()
+            || a.chars().any(char::is_control)
+            || a.trim() != *a
+            || opens_a_shut_door(a)
+            || name.ends_with("-cmd-prefix")
+            || matches!(name.as_str(), "gpu-launcher" | "browser-subprocess-path")
+    })
+}
+
 /// How a start shows itself: a window (lean or not), headless, or light headless.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Look {
@@ -449,6 +465,8 @@ struct LaunchOpts<'a> {
     space: Option<&'a crate::space::Ticket>,
     /// A protected profile's password (#127).
     password: Option<&'a str>,
+    /// Switches for this start only, after the ones in Settings (#272).
+    args: &'a [String],
     /// TLS to an HTTP proxy that takes it: asked, answered, or no one to ask.
     proxy_tls: ProxyTls,
 }
@@ -489,7 +507,7 @@ pub async fn launch_for_run(
     bus_port: u16,
     bus_token: &str,
 ) -> Result<LaunchOutcome> {
-    let opts = LaunchOpts { enable_cdp: true, headless: false, light: false, lean: None, sync_group: None, bus_port, bus_token, space: Some(space), password: None, proxy_tls: ProxyTls::Unattended };
+    let opts = LaunchOpts { enable_cdp: true, headless: false, light: false, lean: None, sync_group: None, bus_port, bus_token, space: Some(space), password: None, args: &[], proxy_tls: ProxyTls::Unattended };
     launch_using(resolve_binary, profile_id, &opts).await
 }
 
@@ -507,10 +525,11 @@ pub async fn launch_profile_unlocked(
     bus_port: u16,
     bus_token: &str,
     password: Option<&str>,
+    args: &[String],
     proxy_tls: ProxyTls,
 ) -> Result<LaunchOutcome> {
     let (headless, light, lean) = (look.headless, look.light, look.lean);
-    let opts = LaunchOpts { enable_cdp, headless, light, lean, sync_group: None, bus_port, bus_token, space: None, password, proxy_tls };
+    let opts = LaunchOpts { enable_cdp, headless, light, lean, sync_group: None, bus_port, bus_token, space: None, password, args, proxy_tls };
     launch_using(resolve_binary, profile_id, &opts).await
 }
 
@@ -537,7 +556,7 @@ pub async fn launch_profile_synced_as(
     bus_token: &str,
     proxy_tls: ProxyTls,
 ) -> Result<LaunchOutcome> {
-    let opts = LaunchOpts { enable_cdp, headless, light: false, lean: None, sync_group, bus_port, bus_token, space: None, password: None, proxy_tls };
+    let opts = LaunchOpts { enable_cdp, headless, light: false, lean: None, sync_group, bus_port, bus_token, space: None, password: None, args: &[], proxy_tls };
     launch_using(resolve_binary, profile_id, &opts).await
 }
 
@@ -652,7 +671,7 @@ async fn team_input(team: &str, start: &Granted<Start>, cdp: Option<&Granted<Coo
 /// A launch with an engine of the test's own.
 #[cfg(test)]
 pub(crate) async fn launch_with(engine: PathBuf, profile_id: &str, enable_cdp: bool) -> Result<LaunchOutcome> {
-    let opts = LaunchOpts { enable_cdp, headless: false, light: false, lean: None, sync_group: None, bus_port: 0, bus_token: "", space: None, password: None, proxy_tls: ProxyTls::Unattended };
+    let opts = LaunchOpts { enable_cdp, headless: false, light: false, lean: None, sync_group: None, bus_port: 0, bus_token: "", space: None, password: None, args: &[], proxy_tls: ProxyTls::Unattended };
     launch_using(|| Ok(engine), profile_id, &opts).await
 }
 
@@ -1367,7 +1386,8 @@ fn command_line(
         args.push("--shardx-lean".into());
     }
 
-    let extra = settings::parse_extra_args(&s.extra_args);
+    let mut extra = settings::parse_extra_args(&s.extra_args);
+    extra.extend(opts.args.iter().cloned());
     let extra = if input.team { team_extra_args(extra) } else { extra };
 
     // Pin X11 (XWayland under Wayland): a Wayland client may not place its own windows,
@@ -2283,7 +2303,7 @@ mod tests {
         assert!(!argv(&p, &refused, &lean_set).iter().any(|a| a == "--shardx-lean"));
     }
 
-    const UI: LaunchOpts = LaunchOpts { enable_cdp: false, headless: false, light: false, lean: None, sync_group: None, bus_port: 4242, bus_token: "tok", space: None, password: None, proxy_tls: ProxyTls::Unattended };
+    const UI: LaunchOpts = LaunchOpts { enable_cdp: false, headless: false, light: false, lean: None, sync_group: None, bus_port: 4242, bus_token: "tok", space: None, password: None, args: &[], proxy_tls: ProxyTls::Unattended };
 
     /// What the engine was started with before the launch was split up, for
     /// an ordinary profile started from the list. It must not move.
@@ -2336,7 +2356,7 @@ mod tests {
                          "username": "u s", "password": "p@ss" })),
         );
         p.cdp = true;
-        let opts = LaunchOpts { enable_cdp: true, headless: true, light: false, lean: None, sync_group: Some("grp"), bus_port: 4243, bus_token: "tok2", space: None, password: None, proxy_tls: ProxyTls::Unattended };
+        let opts = LaunchOpts { enable_cdp: true, headless: true, light: false, lean: None, sync_group: Some("grp"), bus_port: 4243, bus_token: "tok2", space: None, password: None, args: &[], proxy_tls: ProxyTls::Unattended };
         let s = crate::settings::Settings { extra_args: "--lang=de".into(), ..settings() };
         let human_type = format!("--shardx-human-type-key={}", crate::settings::default_human_type_hotkey());
         assert_eq!(
@@ -2473,6 +2493,33 @@ mod tests {
         let team = argv(&p, &UI, &s);
         assert!(!team.iter().any(|a| a.contains("9222")), "{team:?}");
         assert_eq!(team.last().map(String::as_str), Some("--lang=de"));
+    }
+
+    /// #272: a start's own switches go after the ones in Settings, so they win.
+    #[test]
+    fn a_start_brings_its_own_switches() {
+        let p = input(json!({ "_meta": { "id": "p5" } }), None);
+        let s = crate::settings::Settings { extra_args: "--lang=de".into(), ..settings() };
+        let own = ["--lang=pl".to_string(), "--use-angle=swiftshader".to_string()];
+        let args = argv(&p, &LaunchOpts { args: &own, ..UI }, &s);
+        assert_eq!(args[args.len() - 3..], ["--lang=de", "--lang=pl", "--use-angle=swiftshader"]);
+        assert_eq!(super::refused_start_arg(&own), None);
+        for bad in [
+            "--proxy-server=http://1.2.3.4:8080",
+            "--Remote-Debugging-Port=9222",
+            "--user-data-dir=/tmp/x",
+            "--load-extension=/tmp/ext",
+            "--renderer-cmd-prefix=sh",
+            "--gpu-launcher=sh",
+            "--browser-subprocess-path=/tmp/x",
+            "https://example.com",
+            "-lang=pl",
+            "--",
+            " --lang=pl",
+            "--lang=pl\n",
+        ] {
+            assert_eq!(super::refused_start_arg(&["--disable-gpu".into(), bad.into()]), Some(bad));
+        }
     }
 
     #[test]

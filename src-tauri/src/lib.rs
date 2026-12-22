@@ -1974,7 +1974,7 @@ async fn launch(profile_id: String, password: Option<String>, proxy_tls: Option<
     }
     let b = bus().await?;
     let tls = launch::ProxyTls::from_answer(proxy_tls.as_deref());
-    launch::launch_profile_unlocked(&profile_id, false, launch::Look::default(), b.port, &b.token, password.as_deref(), tls)
+    launch::launch_profile_unlocked(&profile_id, false, launch::Look::default(), b.port, &b.token, password.as_deref(), &[], tls)
         .await
         .map(|o| o.pid)
         .map_err(|e| e.to_string())
