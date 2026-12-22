@@ -427,7 +427,7 @@ export const handlers: Record<string, Handler> = {
     const update_available = engineMode() === "update" && !engineDownloaded;
     return {
       installed: engineInstalled(), binary_path: `${DATA_ROOT}/engine/ShardX.app`, installed_browser_etag: engineDownloaded ? remoteEtag() : "e2f22d25", remote_browser_etag: remoteEtag(),
-      update_available, spec: { browser: { key: "ShardX-Mac-arm64.zip", label: "macOS (Apple Silicon)" } },
+      update_available, update_held: false, spec: { browser: { key: "ShardX-Mac-arm64.zip", label: "macOS (Apple Silicon)" } },
       fingerprints_installed: engineInstalled(), needs_newer_launcher: false, min_launcher_version: "2.0.1", launcher_version: "2.0.3",
       install_error: update_available || !engineInstalled() ? lastEngineError() : null,
       update_staged: update_available && engineIsStaged(),

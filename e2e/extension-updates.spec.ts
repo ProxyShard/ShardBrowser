@@ -525,6 +525,17 @@ test.describe("elsewhere", () => {
     await expect.poll(() => page.evaluate(() => (window as unknown as { __shardxMockSettingsSaves?: { ext_update_check?: boolean }[] }).__shardxMockSettingsSaves?.at(-1)?.ext_update_check)).toBe(false);
   });
 
+  test("Settings: the browser engine's own update can be turned off", async ({ page }) => {
+    await openApp(page, { section: "settings" });
+    const row = page.locator("[data-setting='engine-auto-update']");
+    await expect(row).toContainText("Update the browser engine automatically");
+    const sw = row.getByRole("switch");
+    await expect(sw).toBeChecked();
+    await sw.click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __shardxMockSettingsSaves?: { engine_auto_update?: boolean }[] }).__shardxMockSettingsSaves?.at(-1)?.engine_auto_update)).toBe(false);
+  });
+
   test("the profile form's extensions say which one has an update, in words", async ({ page }) => {
     await records(page, { "cookie-editor": AVAILABLE });
     await openApp(page);

@@ -711,6 +711,7 @@ export function seed(): MockState {
       minimize_to_tray: false,
       extra_args: "",
       ext_update_check: true,
+      engine_auto_update: true,
       api_enabled: true,
       api_port: 40325,
       api_secret: "mock-signing-key-0000000000000000",
