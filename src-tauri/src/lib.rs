@@ -27,6 +27,8 @@ mod team;
 mod space;
 mod ext_updates;
 mod launcher_update;
+#[cfg(windows)]
+mod webview_watch;
 // A live end-to-end check against a real team server and engine, run by hand (macOS, Linux).
 #[cfg(all(test, unix))]
 mod live_e2e;
@@ -342,6 +344,7 @@ pub(crate) fn randomize_device_claims(payload: &mut serde_json::Map<String, Valu
 
 /// The primary display, else the window's own, read on the main thread: tauri 2.11 reads the
 /// GDK monitor on the caller's thread, and Xlib off it aborts the launcher on X11 (#177).
+/// None when that thread does not answer: a profile starts without it.
 pub fn display_of(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
     fn read(w: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
         w.primary_monitor().ok().flatten().or_else(|| w.current_monitor().ok().flatten())
@@ -352,7 +355,7 @@ pub fn display_of(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
     let (tx, rx) = std::sync::mpsc::channel();
     let w = window.clone();
     window.run_on_main_thread(move || drop(tx.send(read(&w)))).ok()?;
-    rx.recv().ok().flatten()
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok().flatten()
 }
 
 /// Xlib made thread-safe before GTK opens the display, for any X11 use off the main thread (#177).
@@ -3237,6 +3240,8 @@ pub fn run() {
                     let _ = w.set_decorations(false);
                 }
             }
+            #[cfg(windows)]
+            webview_watch::start(app.handle());
 
             // An engine update the launcher died in the middle of: the previous
             // engine is put back before the window asks for it (#122).
@@ -3333,6 +3338,11 @@ pub fn run() {
             }
             // Mid-reset nothing ends the app but its own restart.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                #[cfg(windows)]
+                if code.is_none() && webview_watch::rebuilding() {
+                    api.prevent_exit();
+                    return;
+                }
                 if reset::active() && code != Some(tauri::RESTART_EXIT_CODE) {
                     api.prevent_exit();
                     notify_warning(reset::WAIT);
