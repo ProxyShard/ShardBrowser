@@ -2445,6 +2445,8 @@
   "settings.dataLocationTitle": "Папка данных профилей",
   "settings.directAsk": "Спрашивать перед запуском профиля без прокси",
   "settings.directHelp": "Такой профиль подключится с IP этого компьютера. Вопрос появляется, только если у вас есть прокси.",
+  "settings.engineAutoUpdateHelp": "При запуске ShardBrowser. Если выключить, профили останутся на текущем движке, пока вы не включите обновление снова.",
+  "settings.engineAutoUpdateLabel": "Обновлять движок браузера автоматически",
   "settings.extUpdateCheckHelp": "Раз в 5 часов, через прокси для Web Store ниже. Без него проверки нет.",
   "settings.extUpdateCheckLabel": "Проверять обновления расширений в Web Store",
   "settings.storeProxyGone": "Удалённый прокси",

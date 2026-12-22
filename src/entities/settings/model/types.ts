@@ -35,6 +35,8 @@ export type Settings = {
   extra_args?: string;
   /** Ask the Web Store about linked extensions every 5 h (on when absent). */
   ext_update_check?: boolean;
+  /** Install a new browser engine when the launcher starts (on when absent). */
+  engine_auto_update?: boolean;
   /** #154: the saved proxy the launcher reaches the Web Store through; none, it does not. */
   store_proxy?: string | null;
 };

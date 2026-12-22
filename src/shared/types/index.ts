@@ -79,6 +79,8 @@ export type RtStatus = {
   installed_browser_etag: string | null;
   remote_browser_etag: string | null;
   update_available: boolean;
+  /** A newer engine is out, and Settings keeps the one installed. */
+  update_held: boolean;
   spec: RtSpec | null;
   fingerprints_installed: boolean;
   /** The published engine wants a newer launcher; no engine update is offered. */

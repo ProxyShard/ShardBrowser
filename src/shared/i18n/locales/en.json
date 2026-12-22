@@ -2445,6 +2445,8 @@
   "settings.dataLocationTitle": "Profile data location",
   "settings.directAsk": "Ask before starting a profile without a proxy",
   "settings.directHelp": "It would connect with this computer’s own IP. Asked only while you have proxies.",
+  "settings.engineAutoUpdateHelp": "When ShardBrowser starts. Off: profiles stay on the engine you have until you turn this back on.",
+  "settings.engineAutoUpdateLabel": "Update the browser engine automatically",
   "settings.extUpdateCheckHelp": "Every 5 hours, through the Web Store proxy below. Without one, no check is made.",
   "settings.extUpdateCheckLabel": "Check the Web Store for extension updates",
   "settings.storeProxyGone": "Deleted proxy",

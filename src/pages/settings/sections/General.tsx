@@ -44,6 +44,14 @@ export function GeneralSection({ s, setS, p, setP }: SettingsProps) {
           <Switch aria-labelledby={labelId} aria-describedby={helpId} checked={s.minimize_to_tray ?? true} onChange={(on) => setS({ ...s, minimize_to_tray: on })} />
         )}
       />
+      <SettingRow
+        id="engine-auto-update"
+        title={t("settings.engineAutoUpdateLabel")}
+        help={t("settings.engineAutoUpdateHelp")}
+        control={({ labelId, helpId }) => (
+          <Switch aria-labelledby={labelId} aria-describedby={helpId} checked={s.engine_auto_update ?? true} onChange={(on) => setS({ ...s, engine_auto_update: on })} />
+        )}
+      />
       {/* Its help says plainly where the request goes from (owner, §3.8). */}
       <SettingRow
         id="ext-update-check"

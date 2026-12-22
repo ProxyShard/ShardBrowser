@@ -76,6 +76,10 @@ pub struct Settings {
     /// straight from this computer's IP, not through a profile's proxy.
     #[serde(default = "default_true")]
     pub ext_update_check: bool,
+    /// Install a newly published engine when the launcher starts. Off keeps
+    /// the engine that is there, and the version its profiles report.
+    #[serde(default = "default_true")]
+    pub engine_auto_update: bool,
 
     // ---- Local automation HTTP API (axum + JWT bearer) ----
     /// Whether the local API server listens on 127.0.0.1:`api_port`.
@@ -143,6 +147,7 @@ fn defaults() -> Settings {
         extra_args: String::new(),
         data_root: None,
         ext_update_check: default_true(),
+        engine_auto_update: default_true(),
         api_enabled: default_api_enabled(),
         api_port: default_api_port(),
         api_secret: String::new(),

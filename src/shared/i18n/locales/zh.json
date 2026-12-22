@@ -2445,6 +2445,8 @@
   "settings.dataLocationTitle": "配置数据位置",
   "settings.directAsk": "启动没有代理的配置前先询问",
   "settings.directHelp": "它会使用这台电脑自己的 IP 连接。仅在你已有代理时询问。",
+  "settings.engineAutoUpdateHelp": "在 ShardBrowser 启动时更新。关闭后，配置会一直使用当前的浏览器引擎，直到重新开启。",
+  "settings.engineAutoUpdateLabel": "自动更新浏览器引擎",
   "settings.extUpdateCheckHelp": "每 5 小时一次，通过下面的 Web Store 代理。未设置则不检查。",
   "settings.extUpdateCheckLabel": "在 Web Store 中检查扩展更新",
   "settings.storeProxyGone": "已删除的代理",

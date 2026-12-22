@@ -314,6 +314,21 @@ struct Failed<'a> {
 mod install_error_tests {
     use super::*;
 
+    /// Settings keep an engine only when told to; a file from before the switch updates.
+    #[test]
+    fn an_engine_is_held_only_when_settings_say_so() {
+        let _root = crate::store::test_root("engine-held").with_config();
+        assert!(!engine_held());
+        let mut s = serde_json::to_value(crate::settings::load().unwrap()).unwrap();
+        let path = crate::store::settings_path().unwrap();
+        s.as_object_mut().unwrap().remove("engine_auto_update");
+        fs::write(&path, s.to_string()).unwrap();
+        assert!(!engine_held());
+        s["engine_auto_update"] = serde_json::json!(false);
+        fs::write(&path, s.to_string()).unwrap();
+        assert!(engine_held());
+    }
+
     #[test]
     fn a_record_from_before_reads_no_start_and_the_event_says_what_is_staged() {
         let old = r#"{"stage":"busy","message":"m","running_browsers":2,"engine_kept":true,"target":"e1","at_ms":1}"#;
@@ -413,6 +428,8 @@ pub struct RuntimeStatus {
     pub installed_browser_etag: Option<String>,
     pub remote_browser_etag: Option<String>,
     pub update_available: bool,
+    /// A newer engine is out, and Settings keeps the one installed.
+    pub update_held: bool,
     pub spec: Option<PlatformSpec>,
     /// True once the fingerprint library bundle has been extracted.
     pub fingerprints_installed: bool,
@@ -1644,6 +1661,10 @@ pub async fn ensure_profiles_migrated() {
     if on_disk && effective_installed_version(&local).is_some_and(|v| v != target) {
         return;
     }
+    // Nor for a new build of the same version while Settings keeps the engine.
+    if on_disk && engine_held() && host_spec().is_some_and(|s| engine_outdated(&local, &m, &s.browser.key)) {
+        return;
+    }
     let n = migrate_all_to(
         &target,
         m.grease_brand.as_deref(),
@@ -1719,6 +1740,11 @@ fn engine_outdated(local: &Manifest, remote: &RemoteManifest, browser_key: &str)
     version_moved || build_moved || hash_moved
 }
 
+/// Whether Settings keeps the installed engine when a newer one is out.
+fn engine_held() -> bool {
+    crate::settings::load().is_ok_and(|s| !s.engine_auto_update)
+}
+
 #[tauri::command]
 pub async fn runtime_status() -> Result<RuntimeStatus, String> {
     let spec = host_spec();
@@ -1751,11 +1777,13 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
         }
     }
 
-    let update_available = installed
+    let outdated = installed
         && !needs_newer_launcher
         && spec
             .as_ref()
             .is_some_and(|s| engine_outdated(&m, &manifest, &s.browser.key));
+    let update_held = outdated && engine_held();
+    let update_available = outdated && !update_held;
     // Stamp present AND dir has ≥1 .json (catches user-nuked dir).
     let fingerprints_installed = m.fingerprints_etag.is_some()
         && crate::store::fingerprints_dir()
@@ -1783,6 +1811,7 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
         installed_browser_etag: m.browser_etag,
         remote_browser_etag: remote,
         update_available,
+        update_held,
         spec,
         fingerprints_installed,
         needs_newer_launcher,
@@ -1818,9 +1847,24 @@ pub async fn runtime_install(window: Window, force: bool) -> Result<RuntimeStatu
     let _ = blocking(move || recover_swap(&l)).await;
     let mut local = load_manifest();
     let installed_now = binary_path().map(|p| p.exists()).unwrap_or(false);
+    let outdated = engine_outdated(&local, &manifest, &spec.browser.key);
+    let fp_remote = manifest.archives.get(FINGERPRINTS_ARCHIVE_KEY).map(|s| s.as_str());
+    // Kept by Settings: only a missing fingerprint library is still fetched, and
+    // the profiles stay on the version of the engine that runs them.
+    if installed_now && outdated && !force && engine_held() {
+        if let Some(etag) = install_fingerprints(&window, false, local.fingerprints_etag.as_deref(), fp_remote)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            local.fingerprints_etag = Some(etag);
+            save_manifest(&local).map_err(|e| e.to_string())?;
+        }
+        drop(one);
+        let _ = window.emit("runtime:done", ());
+        return runtime_status().await;
+    }
     // Manifest unreachable → don't force a re-download.
-    let need_browser =
-        force || !installed_now || engine_outdated(&local, &manifest, &spec.browser.key);
+    let need_browser = force || !installed_now || outdated;
     let target_ver = manifest
         .chromium_version
         .clone()
@@ -1872,7 +1916,6 @@ pub async fn runtime_install(window: Window, force: bool) -> Result<RuntimeStatu
 
     // Fingerprint seed: overwrites bundled templates, leaves user-added files;
     // skipped when the etag matches. User-added FP get version-migrated below.
-    let fp_remote = manifest.archives.get(FINGERPRINTS_ARCHIVE_KEY).map(|s| s.as_str());
     let fp_etag = install_fingerprints(&window, force, local.fingerprints_etag.as_deref(), fp_remote)
         .await
         .map_err(|e| e.to_string())?
