@@ -26,6 +26,9 @@ const STORE_FROM: u64 = 8 * 1024 * 1024;
 /// What of the browser data travels; the rest is cache, made again on the next start.
 const KEEP: &[&str] = &[
     "Local State",
+    // The engine's mark that its start page was shown. Without it every start opens
+    // that page again, next to the restored tabs, and the session keeps one more each time.
+    "ShardXWelcomeSeen",
     "Default/Preferences",
     "Default/Secure Preferences",
     "Default/Bookmarks",
@@ -456,11 +459,12 @@ mod tests {
         put(&src.join("Default/Service Worker/CacheStorage/x/1"), b"cache");
         put(&src.join("Default/Service Worker/Database/CURRENT"), b"registrations");
         put(&src.join("GPUCache/data_0"), b"cache");
+        put(&src.join("ShardXWelcomeSeen"), b"");
         put(&src.join("fingerprint.json"), b"{}");
         let zip = dir.join("s.zip");
         pack(&src, &zip, 1 << 30).unwrap();
         let listed = names(&zip);
-        for n in ["manifest.json", "cookies.json", "passwords.json", "udd/Default/Cookies", "udd/Default/Service Worker/Database/CURRENT"] {
+        for n in ["manifest.json", "cookies.json", "passwords.json", "udd/Default/Cookies", "udd/Default/Service Worker/Database/CURRENT", "udd/ShardXWelcomeSeen"] {
             assert!(listed.iter().any(|l| l == n), "{n} missing: {listed:?}");
         }
         for n in ["Cache", "CacheStorage", "GPUCache", "fingerprint.json"] {
